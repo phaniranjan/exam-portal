@@ -1,8 +1,12 @@
 import { Suspense } from 'react';
 import TestExamClient from '@/components/exam/TestExamClient';
+import { getTestPaperBySlug } from '@/lib/examService';
 
 export function generateStaticParams() {
-  return [{ paperId: 'aissee-2024-class-6' }];
+  return [
+    { paperId: 'aissee-2024-class-6' },
+    { paperId: 'aissee' },
+  ];
 }
 
 interface PageProps {
@@ -11,6 +15,7 @@ interface PageProps {
 
 export default async function TestPage({ params }: PageProps) {
   const { paperId } = await params;
+  const bundle = await getTestPaperBySlug(paperId);
 
   return (
     <Suspense
@@ -25,7 +30,12 @@ export default async function TestPage({ params }: PageProps) {
         </div>
       }
     >
-      <TestExamClient paperId={paperId} />
+      <TestExamClient
+        paperId={paperId}
+        initialPaper={bundle.paper}
+        initialQuestions={bundle.questions}
+        initialPassages={bundle.passages}
+      />
     </Suspense>
   );
 }
