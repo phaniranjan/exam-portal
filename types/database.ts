@@ -18,6 +18,7 @@ export type QuestionOptionMap = Record<string, string>;
  */
 export type QuestionAttemptStatus =
   | 'not_visited'
+  | 'unanswered'
   | 'not_answered'
   | 'answered'
   | 'marked_for_review'
@@ -38,12 +39,13 @@ export type AttemptStatus = 'in_progress' | 'completed' | 'abandoned' | 'timed_o
  */
 export interface Exam {
   id: string;
+  slug: string;
   name: string;
-  code: ExamType;
-  description: string | null;
+  code?: ExamType;
+  description?: string | null;
   target_classes: number[];
   created_at: string;
-  updated_at: string;
+  updated_at?: string;
 }
 
 export type ExamInsert = Omit<Exam, 'id' | 'created_at' | 'updated_at'> & {
@@ -62,15 +64,17 @@ export interface TestPaper {
   exam_id: string;
   title: string;
   year: number;
-  class_level: number;
-  total_questions: number;
+  target_class: number;
+  /** Backwards compatibility alias */
+  class_level?: number;
+  total_questions?: number;
   total_marks: number;
   duration_minutes: number;
   sections: string[];
-  instructions: string[] | null;
+  instructions?: string[] | null;
   is_published: boolean;
   created_at: string;
-  updated_at: string;
+  updated_at?: string;
 }
 
 export type TestPaperInsert = Omit<TestPaper, 'id' | 'created_at' | 'updated_at'> & {
@@ -86,7 +90,7 @@ export type TestPaperUpdate = Partial<TestPaperInsert>;
  */
 export interface Passage {
   id: string;
-  paper_id: string;
+  paper_id?: string | null;
   title: string | null;
   content: string;
   created_at: string;
@@ -109,13 +113,15 @@ export interface Question {
   question_number: number;
   passage_id: string | null;
   question_text: string;
-  question_image_url: string | null;
+  diagram_url: string | null;
+  /** Backwards compatibility alias */
+  question_image_url?: string | null;
   options: QuestionOptionMap;
   correct_option: string;
   marks: number;
   negative_marks: number;
   explanation: string | null;
-  explanation_image_url: string | null;
+  explanation_image_url?: string | null;
   created_at: string;
 }
 
@@ -133,20 +139,25 @@ export interface UserAttempt {
   id: string;
   paper_id: string;
   user_id: string | null;
-  status: AttemptStatus;
-  score: number;
-  total_marks: number;
-  correct_count: number;
-  incorrect_count: number;
-  unanswered_count: number;
-  accuracy: number | null;
-  time_spent_seconds: number;
-  answers: Record<string, string>;
-  question_states: Record<string, QuestionAttemptStatus>;
   started_at: string;
   completed_at: string | null;
+  score: number;
+  max_score: number;
+  responses: Record<string, string>;
+  palette_status: Record<string, string>;
+  is_submitted: boolean;
+  /** Backwards compatibility aliases */
+  status?: AttemptStatus;
+  total_marks?: number;
+  correct_count?: number;
+  incorrect_count?: number;
+  unanswered_count?: number;
+  accuracy?: number | null;
+  time_spent_seconds?: number;
+  answers?: Record<string, string>;
+  question_states?: Record<string, QuestionAttemptStatus>;
   created_at: string;
-  updated_at: string;
+  updated_at?: string;
 }
 
 export type UserAttemptInsert = Omit<UserAttempt, 'id' | 'created_at' | 'updated_at'> & {

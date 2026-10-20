@@ -214,7 +214,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({ paperId }) => {
       {/* Timer / Navigation Header */}
       <TimerHeader
         paperTitle={paper.title}
-        classLevel={paper.class_level}
+        classLevel={paper.target_class ?? paper.class_level ?? 6}
         secondsRemaining={secondsRemaining}
         onSubmitClick={() => setIsSubmitModalOpen(true)}
         isSubmitted={isSubmitted}

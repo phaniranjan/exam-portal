@@ -2,6 +2,7 @@ import type { Exam, TestPaper, Passage, Question } from '@/types/database';
 
 export const mockExam: Exam = {
   id: 'exam-aissee',
+  slug: 'aissee',
   name: 'All India Sainik Schools Entrance Examination (AISSEE)',
   code: 'AISSEE',
   description: 'Entrance test for admission to Class VI and Class IX in 33 Sainik Schools across India.',
@@ -15,6 +16,7 @@ export const mockTestPaper: TestPaper = {
   exam_id: 'exam-aissee',
   title: 'AISSEE 2024 Official Model Paper - Class 6',
   year: 2024,
+  target_class: 6,
   class_level: 6,
   total_questions: 5,
   total_marks: 13,
@@ -55,6 +57,7 @@ export const mockQuestions: Question[] = [
     passage_id: null,
     question_text:
       'Simplify the following fractional expression to its lowest terms:\n\n$$ \\frac{5}{8} + \\frac{3}{4} - \\frac{1}{2} $$',
+    diagram_url: null,
     question_image_url: null,
     options: {
       A: '$ \\frac{7}{8} $',
@@ -78,6 +81,7 @@ export const mockQuestions: Question[] = [
     passage_id: null,
     question_text:
       'Evaluate the following exponent expression and determine its exact integer value:\n\n$$ 2^4 \\times 3^2 - 5^2 \\times 2^1 $$',
+    diagram_url: null,
     question_image_url: null,
     options: {
       A: '84',
@@ -101,6 +105,7 @@ export const mockQuestions: Question[] = [
     passage_id: null,
     question_text:
       'Identify the logical pattern and determine the missing number that replaces the question mark (**?**):\n\n**3, 7, 15, 31, 63, ?**',
+    diagram_url: null,
     question_image_url: null,
     options: {
       A: '125',
@@ -124,6 +129,7 @@ export const mockQuestions: Question[] = [
     passage_id: 'passage-swift-01',
     question_text:
       'Based on the reading passage, when is the **ONLY** occasion that common swifts intentionally touch solid ground?',
+    diagram_url: null,
     question_image_url: null,
     options: {
       A: 'To shelter from fierce winter storms and predators',
@@ -147,6 +153,7 @@ export const mockQuestions: Question[] = [
     passage_id: 'passage-swift-01',
     question_text:
       'According to the passage, which specific term refers to **scientists who systematically study birds**?',
+    diagram_url: null,
     question_image_url: null,
     options: {
       A: 'Geolocators',
