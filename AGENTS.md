@@ -1,9 +1,20 @@
-<!-- BEGIN:nextjs-agent-rules -->
+# AGENTS.md - Exam Portal MVP
 
-## This is NOT the Next.js you know
+## Overview
+A fast, clean examination portal for AISSEE (Sainik School) and JNVST (Navodaya) entrance exams (Class 6 & 9).
+- Frontend: Next.js 15 (App Router), TypeScript, Tailwind CSS, Lucide Icons, KaTeX (for math notation).
+- Backend / DB: PostgreSQL via Supabase (`@supabase/supabase-js`), Next.js Route Handlers.
+- Ingestion: Python 3 (`pdf2image`, `psycopg2-binary`, `google-genai`).
 
-This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` (resolved from this file's directory; in monorepos the `next` package may not be visible from the repo root) before writing any code. Heed deprecation notices.
+## Directory Layout
+- `/app`: Pages (`/dashboard`, `/test/[paperId]`, `/results/[attemptId]`) and API routes.
+- `/components/exam`: QuestionCard, QuestionPalette, TimerHeader, SubmitModal.
+- `/lib`: Supabase client, test store / state, scoring helpers.
+- `/types`: TypeScript interfaces (`database.ts`).
+- `/ingestion`: Python parsing scripts.
 
-This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
-
-<!-- END:nextjs-agent-rules -->
+## Rules
+- CBT test state must save to `localStorage` to survive refreshes.
+- Zero ads inside active exam sessions.
+- Keep the interface clean and responsive for students aged 10–14.
+- Always use the WSL / bash terminal to execute commands. Do not use Windows PowerShell or CMD.
