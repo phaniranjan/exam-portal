@@ -1,0 +1,267 @@
+-- Seed Data: supabase/seed.sql
+-- Description: Initial seed data for AISSEE 2024 Class 6 Mock Examination
+
+-- 1. Insert Exam: AISSEE
+INSERT INTO public.exams (id, slug, name, target_classes)
+VALUES (
+  'a0000000-0000-0000-0000-000000000001',
+  'aissee',
+  'All India Sainik Schools Entrance Examination',
+  '{6, 9}'
+)
+ON CONFLICT (slug) DO UPDATE
+SET
+  name = EXCLUDED.name,
+  target_classes = EXCLUDED.target_classes;
+
+-- 2. Insert Test Paper: AISSEE 2024 Class 6 Official Model Paper
+INSERT INTO public.test_papers (
+  id,
+  exam_id,
+  title,
+  year,
+  target_class,
+  duration_minutes,
+  total_marks,
+  sections,
+  is_published
+)
+VALUES (
+  'b0000000-0000-0000-0000-000000000001',
+  'a0000000-0000-0000-0000-000000000001',
+  'AISSEE 2024 Official Model Paper - Class 6',
+  2024,
+  6,
+  25,
+  13,
+  '{Mathematics, Intelligence, Language}',
+  true
+)
+ON CONFLICT (id) DO UPDATE
+SET
+  title = EXCLUDED.title,
+  duration_minutes = EXCLUDED.duration_minutes,
+  total_marks = EXCLUDED.total_marks,
+  sections = EXCLUDED.sections,
+  is_published = EXCLUDED.is_published;
+
+-- 3. Insert Reading Passage: The Common Swift
+INSERT INTO public.passages (
+  id,
+  paper_id,
+  title,
+  content
+)
+VALUES (
+  'c0000000-0000-0000-0000-000000000001',
+  'b0000000-0000-0000-0000-000000000001',
+  'The Marvelous Flying Wonder: The Common Swift',
+  $passage$The Common Swift is one of nature's most astounding aerial acrobats. Once young swifts fledge from their rocky crags or historic stone towers, they spend almost their entire lives high up on the wing.
+
+Ornithologists tracking these tiny feathered migrants using miniature geolocators discovered that swifts can remain continuously airborne for ten whole months without ever touching solid ground! They catch flying insects in their wide beaks, drink raindrops mid-air while skimming swiftly across lake surfaces, and even take power naps while gliding smoothly on high-altitude thermal updrafts at dusk.
+
+Only when the annual breeding season arrives do adult swifts finally land on solid ground to construct their delicate nests beneath the eaves of buildings or high rocky ledges.$passage$
+)
+ON CONFLICT (id) DO UPDATE
+SET
+  title = EXCLUDED.title,
+  content = EXCLUDED.content;
+
+-- 4. Insert 5 Sample Questions
+-- Q1: Mathematics - Fraction Simplification
+INSERT INTO public.questions (
+  id,
+  paper_id,
+  passage_id,
+  section,
+  question_number,
+  question_text,
+  diagram_url,
+  options,
+  correct_option,
+  marks,
+  negative_marks,
+  explanation
+)
+VALUES (
+  'd0000000-0000-0000-0000-000000000001',
+  'b0000000-0000-0000-0000-000000000001',
+  NULL,
+  'Mathematics',
+  1,
+  $q$Simplify the following fractional expression to its lowest terms:
+
+$$ \frac{5}{8} + \frac{3}{4} - \frac{1}{2} $$
+$q$,
+  NULL,
+  '{"A": "$ \\frac{7}{8} $", "B": "$ \\frac{9}{8} $", "C": "$ \\frac{5}{4} $", "D": "$ \\frac{3}{8} $"}'::jsonb,
+  'A',
+  3,
+  0,
+  $exp$Find the common denominator of 8: $ \frac{5}{8} + \frac{6}{8} - \frac{4}{8} = \frac{5 + 6 - 4}{8} = \frac{7}{8} $.$exp$
+)
+ON CONFLICT (paper_id, question_number) DO UPDATE
+SET
+  question_text = EXCLUDED.question_text,
+  options = EXCLUDED.options,
+  correct_option = EXCLUDED.correct_option,
+  marks = EXCLUDED.marks,
+  negative_marks = EXCLUDED.negative_marks,
+  explanation = EXCLUDED.explanation;
+
+-- Q2: Mathematics - Exponent Expression
+INSERT INTO public.questions (
+  id,
+  paper_id,
+  passage_id,
+  section,
+  question_number,
+  question_text,
+  diagram_url,
+  options,
+  correct_option,
+  marks,
+  negative_marks,
+  explanation
+)
+VALUES (
+  'd0000000-0000-0000-0000-000000000002',
+  'b0000000-0000-0000-0000-000000000001',
+  NULL,
+  'Mathematics',
+  2,
+  $q$Evaluate the following exponent expression and determine its exact integer value:
+
+$$ 2^4 \times 3^2 - 5^2 \times 2^1 $$
+$q$,
+  NULL,
+  '{"A": "84", "B": "94", "C": "114", "D": "74"}'::jsonb,
+  'B',
+  3,
+  0,
+  $exp$First calculate exponents: $ 2^4 = 16 $, $ 3^2 = 9 $, so $ 16 \times 9 = 144 $. Then $ 5^2 = 25 $, $ 25 \times 2 = 50 $. Finally: $ 144 - 50 = 94 $.$exp$
+)
+ON CONFLICT (paper_id, question_number) DO UPDATE
+SET
+  question_text = EXCLUDED.question_text,
+  options = EXCLUDED.options,
+  correct_option = EXCLUDED.correct_option,
+  marks = EXCLUDED.marks,
+  negative_marks = EXCLUDED.negative_marks,
+  explanation = EXCLUDED.explanation;
+
+-- Q3: Intelligence - Number Pattern Series
+INSERT INTO public.questions (
+  id,
+  paper_id,
+  passage_id,
+  section,
+  question_number,
+  question_text,
+  diagram_url,
+  options,
+  correct_option,
+  marks,
+  negative_marks,
+  explanation
+)
+VALUES (
+  'd0000000-0000-0000-0000-000000000003',
+  'b0000000-0000-0000-0000-000000000001',
+  NULL,
+  'Intelligence',
+  3,
+  $q$Identify the logical pattern and determine the missing number that replaces the question mark (**?**):
+
+**3, 7, 15, 31, 63, ?**$q$,
+  NULL,
+  '{"A": "125", "B": "127", "C": "129", "D": "131"}'::jsonb,
+  'B',
+  2,
+  0,
+  $exp$Every successive term is generated by multiplying the preceding number by 2 and adding 1: $ (3 \times 2) + 1 = 7 $, $ (7 \times 2) + 1 = 15 $, $ (15 \times 2) + 1 = 31 $, $ (31 \times 2) + 1 = 63 $. Next term = $ (63 \times 2) + 1 = 126 + 1 = 127 $.$exp$
+)
+ON CONFLICT (paper_id, question_number) DO UPDATE
+SET
+  question_text = EXCLUDED.question_text,
+  options = EXCLUDED.options,
+  correct_option = EXCLUDED.correct_option,
+  marks = EXCLUDED.marks,
+  negative_marks = EXCLUDED.negative_marks,
+  explanation = EXCLUDED.explanation;
+
+-- Q4: Language (English) - Passage Comprehension Factual Detail
+INSERT INTO public.questions (
+  id,
+  paper_id,
+  passage_id,
+  section,
+  question_number,
+  question_text,
+  diagram_url,
+  options,
+  correct_option,
+  marks,
+  negative_marks,
+  explanation
+)
+VALUES (
+  'd0000000-0000-0000-0000-000000000004',
+  'b0000000-0000-0000-0000-000000000001',
+  'c0000000-0000-0000-0000-000000000001',
+  'Language',
+  4,
+  $q$Based on the reading passage, when is the **ONLY** occasion that common swifts intentionally touch solid ground?$q$,
+  NULL,
+  '{"A": "To shelter from fierce winter storms and predators", "B": "During the breeding season to build nests and rear chicks", "C": "Every evening at twilight to sleep safely", "D": "When descending to drink fresh water from mountain lakes"}'::jsonb,
+  'B',
+  2,
+  0,
+  $exp$The final paragraph states: "Only when the annual breeding season arrives do adult swifts finally land on solid ground to construct their delicate nests".$exp$
+)
+ON CONFLICT (paper_id, question_number) DO UPDATE
+SET
+  question_text = EXCLUDED.question_text,
+  options = EXCLUDED.options,
+  correct_option = EXCLUDED.correct_option,
+  marks = EXCLUDED.marks,
+  negative_marks = EXCLUDED.negative_marks,
+  explanation = EXCLUDED.explanation;
+
+-- Q5: Language (English) - Contextual Vocabulary
+INSERT INTO public.questions (
+  id,
+  paper_id,
+  passage_id,
+  section,
+  question_number,
+  question_text,
+  diagram_url,
+  options,
+  correct_option,
+  marks,
+  negative_marks,
+  explanation
+)
+VALUES (
+  'd0000000-0000-0000-0000-000000000005',
+  'b0000000-0000-0000-0000-000000000001',
+  'c0000000-0000-0000-0000-000000000001',
+  'Language',
+  5,
+  $q$According to the passage, which specific term refers to **scientists who systematically study birds**?$q$,
+  NULL,
+  '{"A": "Geolocators", "B": "Aerial acrobats", "C": "Ornithologists", "D": "Thermal navigators"}'::jsonb,
+  'C',
+  2,
+  0,
+  $exp$"Ornithologists" is the scientific term for zoologists who specialize in the study of birds.$exp$
+)
+ON CONFLICT (paper_id, question_number) DO UPDATE
+SET
+  question_text = EXCLUDED.question_text,
+  options = EXCLUDED.options,
+  correct_option = EXCLUDED.correct_option,
+  marks = EXCLUDED.marks,
+  negative_marks = EXCLUDED.negative_marks,
+  explanation = EXCLUDED.explanation;
