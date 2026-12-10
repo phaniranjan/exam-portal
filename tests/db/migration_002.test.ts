@@ -97,6 +97,19 @@ describe('Phase 1 PR 4 migration 002 verification', () => {
       expect(sql).toMatch(/uq_user_attempts_user_submit_key/i);
     });
 
+    it('guards submitted/evaluated score, legacy result fields, and concurrency assumptions', () => {
+      const sql = readMigrationSql();
+
+      expect(sql).toMatch(/LOCK TABLE public\.questions IN SHARE ROW EXCLUSIVE MODE/i);
+      expect(sql).toMatch(/NOT EXISTS\s*\(\s*SELECT 1 FROM public\.questions q/i);
+      expect(sql).toMatch(/NEW\.score IS DISTINCT FROM OLD\.score/i);
+      expect(sql).toMatch(/NEW\.max_score IS DISTINCT FROM OLD\.max_score/i);
+      expect(sql).toMatch(/NEW\.completed_at IS DISTINCT FROM OLD\.completed_at/i);
+      expect(sql).toMatch(/NEW\.is_submitted IS DISTINCT FROM OLD\.is_submitted/i);
+      expect(sql).toMatch(/NEW\.evaluated_at IS DISTINCT FROM OLD\.evaluated_at/i);
+      expect(sql).toMatch(/NEW\.palette_status IS DISTINCT FROM OLD\.palette_status/i);
+    });
+
     it('synchronizes expired unsubmitted legacy attempts with TIME_EXPIRED and legacy flags', () => {
       const sql = readMigrationSql();
 
@@ -132,14 +145,25 @@ describe('Phase 1 PR 4 migration 002 verification', () => {
   });
 
   describe('operational safety and non-destructive rollback', () => {
-    it('sets explicit lock/statement timeouts and keeps rollback non-destructive when live evaluations exist', () => {
+    it('sets explicit lock/statement timeouts and guards rollback against lifecycle, session, idempotency, and evaluation data', () => {
       const sql = readMigrationSql();
       const rollbackSql = readRollbackSql();
+      const integrationSql = readFileSync(
+        path.join(repoRoot, 'tests/db/migration_002_postgres_integration.sql'),
+        'utf8'
+      );
 
       expect(sql).toMatch(/SET LOCAL lock_timeout/i);
       expect(sql).toMatch(/SET LOCAL statement_timeout/i);
       expect(rollbackSql).toMatch(/legacy-001-%/);
+      expect(rollbackSql).toMatch(/active_session_token IS NOT NULL/i);
+      expect(rollbackSql).toMatch(/submit_idempotency_key IS NOT NULL/i);
+      expect(rollbackSql).toMatch(/submit_request_hash IS NOT NULL/i);
+      expect(rollbackSql).toMatch(/last_sync_version\s*>\s*0/i);
+      expect(rollbackSql).toMatch(/revision_number\s*>\s*1/i);
       expect(rollbackSql).toMatch(/RAISE EXCEPTION/i);
+      expect(integrationSql).not.toMatch(/EXCEPTION\s+WHEN\s+OTHERS/i);
+      expect(integrationSql).toMatch(/SET LOCAL ROLE service_role/i);
     });
   });
 

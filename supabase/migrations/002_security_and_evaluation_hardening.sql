@@ -160,6 +160,12 @@ CREATE CONSTRAINT TRIGGER trg_question_answer_keys_exactly_one_current
 ALTER TABLE public.question_answer_keys ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.question_answer_keys FROM anon, authenticated;
 
+-- Write-freeze assumption for question-to-answer-key backfill:
+-- Acquire SHARE ROW EXCLUSIVE lock on public.questions (allows concurrent SELECT reads while blocking
+-- concurrent INSERT/UPDATE/DELETE writes during backfill) so no question can be added mid-backfill
+-- without receiving its initial current revision in public.question_answer_keys.
+LOCK TABLE public.questions IN SHARE ROW EXCLUSIVE MODE;
+
 -- Idempotent backfill of revision 1 from public.questions (system backfill: NULL actor fields)
 INSERT INTO public.question_answer_keys (
   question_id,
@@ -363,6 +369,7 @@ RETURNS TRIGGER
 LANGUAGE plpgsql
 AS $$
 BEGIN
+  -- Always immutable across all lifecycle states
   IF NEW.id IS DISTINCT FROM OLD.id
     OR NEW.user_id IS DISTINCT FROM OLD.user_id
     OR NEW.paper_id IS DISTINCT FROM OLD.paper_id
@@ -370,6 +377,7 @@ BEGIN
     RAISE EXCEPTION 'Attempt identity and ownership columns are immutable';
   END IF;
 
+  -- Once started (beyond CREATED), started_at and expires_at are permanently frozen
   IF OLD.status <> 'CREATED' AND (
     NEW.started_at IS DISTINCT FROM OLD.started_at
     OR NEW.expires_at IS DISTINCT FROM OLD.expires_at
@@ -377,6 +385,7 @@ BEGIN
     RAISE EXCEPTION 'Attempt started_at and expires_at cannot be altered once started';
   END IF;
 
+  -- Monotonic lifecycle transition graph
   IF OLD.status = 'CREATED' AND NEW.status NOT IN ('CREATED', 'IN_PROGRESS') THEN
     RAISE EXCEPTION 'Invalid attempt transition from CREATED to %', NEW.status;
   ELSIF OLD.status = 'IN_PROGRESS' AND NEW.status NOT IN ('IN_PROGRESS', 'SUBMITTED') THEN
@@ -387,8 +396,37 @@ BEGIN
     RAISE EXCEPTION 'Invalid attempt transition from EVALUATED to %', NEW.status;
   END IF;
 
+  -- Score, max_score, and evaluated_at may ONLY change during SUBMITTED -> EVALUATED.
+  -- Subsequent re-evaluations append revisions to attempt_evaluations without mutating user_attempts.
+  IF NOT (OLD.status = 'SUBMITTED' AND NEW.status = 'EVALUATED') THEN
+    IF NEW.score IS DISTINCT FROM OLD.score
+      OR NEW.max_score IS DISTINCT FROM OLD.max_score
+      OR NEW.evaluated_at IS DISTINCT FROM OLD.evaluated_at THEN
+      IF OLD.status = 'EVALUATED' THEN
+        RAISE EXCEPTION 'Evaluated attempt result and legacy summary fields are immutable';
+      ELSE
+        RAISE EXCEPTION 'Result columns cannot be modified before SUBMITTED -> EVALUATED';
+      END IF;
+    END IF;
+  END IF;
+
+  -- Legacy completion fields (is_submitted, completed_at) may ONLY change during IN_PROGRESS -> SUBMITTED
+  IF NOT (OLD.status = 'IN_PROGRESS' AND NEW.status = 'SUBMITTED') THEN
+    IF NEW.is_submitted IS DISTINCT FROM OLD.is_submitted
+      OR NEW.completed_at IS DISTINCT FROM OLD.completed_at THEN
+      IF OLD.status IN ('SUBMITTED', 'EVALUATED') THEN
+        RAISE EXCEPTION 'Submitted attempt responses and submission metadata are immutable';
+      ELSE
+        RAISE EXCEPTION 'Completion fields cannot be modified outside IN_PROGRESS -> SUBMITTED';
+      END IF;
+    END IF;
+  END IF;
+
+  -- Once SUBMITTED or EVALUATED, all responses, palette state, sync counters, session tokens,
+  -- idempotency keys, and submission timestamps/reasons are permanently immutable.
   IF OLD.status IN ('SUBMITTED', 'EVALUATED') AND (
     NEW.responses IS DISTINCT FROM OLD.responses
+    OR NEW.palette_status IS DISTINCT FROM OLD.palette_status
     OR NEW.submitted_at IS DISTINCT FROM OLD.submitted_at
     OR NEW.submission_reason IS DISTINCT FROM OLD.submission_reason
     OR NEW.last_sync_version IS DISTINCT FROM OLD.last_sync_version
@@ -751,17 +789,37 @@ END $$;
 -- 6. Post-Backfill Verification Assertions
 -- ============================================================================
 
-DO $$
+CREATE OR REPLACE FUNCTION public.assert_all_questions_have_current_answer_key()
+RETURNS void
+LANGUAGE plpgsql
+AS $$
 DECLARE
   v_q_count INT;
   v_k_count INT;
-  v_null_status INT;
 BEGIN
+  IF EXISTS (
+    SELECT 1 FROM public.questions q
+    WHERE NOT EXISTS (
+      SELECT 1 FROM public.question_answer_keys k
+      WHERE k.question_id = q.id AND k.is_current = true
+    )
+  ) THEN
+    RAISE EXCEPTION 'Question-to-answer-key invariant violated: one or more questions are missing a current question_answer_keys revision';
+  END IF;
+
   SELECT COUNT(*) INTO v_q_count FROM public.questions;
   SELECT COUNT(*) INTO v_k_count FROM public.question_answer_keys WHERE is_current = true;
   IF v_q_count <> v_k_count THEN
     RAISE EXCEPTION 'Backfill mismatch: % questions vs % current question_answer_keys', v_q_count, v_k_count;
   END IF;
+END;
+$$;
+
+DO $$
+DECLARE
+  v_null_status INT;
+BEGIN
+  PERFORM public.assert_all_questions_have_current_answer_key();
 
   SELECT COUNT(*) INTO v_null_status FROM public.user_attempts WHERE status IS NULL;
   IF v_null_status <> 0 THEN

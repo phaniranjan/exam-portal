@@ -1,17 +1,21 @@
 -- PostgreSQL integration test suite for 002_security_and_evaluation_hardening.sql
 -- Expected execution order on a fresh Postgres DB:
---   1. Supabase auth/role shim
+--   1. tests/db/fixtures/000_supabase_auth_shim.sql
 --   2. supabase/migrations/001_initial_schema.sql
 --   3. supabase/seed.sql
 --   4. tests/db/fixtures/001_legacy_attempts.sql
 --   5. supabase/migrations/002_security_and_evaluation_hardening.sql
 --   6. This file (migration_002_postgres_integration.sql)
+--
+-- Note: Negative tests avoid catch-all exception handlers and instead assert exact SQLSTATE
+-- plus MESSAGE_TEXT or CONSTRAINT_NAME, keeping the expected-failure check OUTSIDE the EXCEPTION block.
 
 DO $$
 DECLARE
   v_question_count INT;
   v_key_count INT;
   v_mismatch_count INT;
+  v_missing_key_count INT;
   v_item_count INT;
   v_status TEXT;
   v_reason TEXT;
@@ -21,13 +25,28 @@ DECLARE
   v_session_token TEXT;
   v_eval RECORD;
   v_new_eval_id UUID;
+  v_rev2_eval_id UUID;
   v_key_id UUID;
+  v_created_attempt_id UUID := 'e0000000-0000-0000-0000-000000000020';
+  v_threw BOOLEAN;
+  v_msg TEXT;
+  v_constraint TEXT;
 BEGIN
-  -- 1. Answer-key backfill parity
+  -- 1. Answer-key backfill parity and row-by-row set-difference invariant
   SELECT COUNT(*) INTO v_question_count FROM public.questions;
   SELECT COUNT(*) INTO v_key_count FROM public.question_answer_keys WHERE is_current = true;
   IF v_question_count <> 5 OR v_key_count <> v_question_count THEN
     RAISE EXCEPTION 'Expected 5 questions and 5 current answer keys, got q=% k=%', v_question_count, v_key_count;
+  END IF;
+
+  SELECT COUNT(*) INTO v_missing_key_count
+  FROM public.questions q
+  WHERE NOT EXISTS (
+    SELECT 1 FROM public.question_answer_keys k
+    WHERE k.question_id = q.id AND k.is_current = true
+  );
+  IF v_missing_key_count <> 0 THEN
+    RAISE EXCEPTION 'Found % questions missing a current answer key', v_missing_key_count;
   END IF;
 
   SELECT COUNT(*) INTO v_mismatch_count
@@ -39,6 +58,34 @@ BEGIN
      OR k.explanation IS DISTINCT FROM q.explanation;
   IF v_mismatch_count <> 0 THEN
     RAISE EXCEPTION 'Found % mismatched backfilled answer keys', v_mismatch_count;
+  END IF;
+
+  -- Verify missing-key invariant catches a newly inserted question without a current answer key (rolled back cleanly)
+  v_threw := false;
+  BEGIN
+    INSERT INTO public.questions (
+      id, paper_id, section, question_number, question_text, options, correct_option, marks
+    ) VALUES (
+      'd0000000-0000-0000-0000-000000000099',
+      'b0000000-0000-0000-0000-000000000001',
+      'Mathematics',
+      99,
+      'Invariant probe',
+      '{"A": "1", "B": "2"}'::jsonb,
+      'A',
+      1
+    );
+
+    PERFORM public.assert_all_questions_have_current_answer_key();
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+    IF v_msg NOT LIKE '%missing a current question_answer_keys revision%' THEN
+      RAISE EXCEPTION 'Unexpected missing-key invariant message: %', v_msg;
+    END IF;
+    v_threw := true;
+  END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected assert_all_questions_have_current_answer_key() to fail when a question lacks a current key';
   END IF;
 
   -- 2. Historical evaluation backfill classification & zero fabricated items
@@ -85,21 +132,38 @@ BEGIN
     RAISE EXCEPTION 'Active legacy attempt handling failed: status=% reason=% sub=% token=%', v_status, v_reason, v_is_submitted, v_session_token;
   END IF;
 
-  -- 4. Answer-key immutability & four-eyes approval constraints
+  -- 4. Answer-key immutability & four-eyes approval constraints (precise SQLSTATE + message/constraint checks)
+  v_threw := false;
   BEGIN
     UPDATE public.question_answer_keys SET correct_option = 'D'
     WHERE question_id = 'd0000000-0000-0000-0000-000000000001';
-    RAISE EXCEPTION 'Expected answer-key content update to fail';
-  EXCEPTION WHEN OTHERS THEN NULL;
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+    IF v_msg NOT LIKE '%question_answer_keys revision content is immutable%' THEN
+      RAISE EXCEPTION 'Unexpected answer-key update error: %', v_msg;
+    END IF;
+    v_threw := true;
   END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected answer-key content update to fail';
+  END IF;
 
+  v_threw := false;
   BEGIN
     DELETE FROM public.question_answer_keys WHERE question_id = 'd0000000-0000-0000-0000-000000000001';
-    RAISE EXCEPTION 'Expected answer-key delete to fail';
-  EXCEPTION WHEN OTHERS THEN NULL;
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+    IF v_msg NOT LIKE '%question_answer_keys revisions are immutable and cannot be deleted directly%' THEN
+      RAISE EXCEPTION 'Unexpected answer-key delete error: %', v_msg;
+    END IF;
+    v_threw := true;
   END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected answer-key delete to fail';
+  END IF;
 
-  -- Self-approval must fail check constraint
+  -- Self-approval must fail exact check constraint
+  v_threw := false;
   BEGIN
     INSERT INTO public.question_answer_keys (
       question_id, revision_number, is_current, correct_option, marks, negative_marks, prepared_by, approved_by, approved_at
@@ -107,11 +171,19 @@ BEGIN
       'd0000000-0000-0000-0000-000000000001', 99, false, 'C', 3, 0,
       'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', now()
     );
-    RAISE EXCEPTION 'Expected four-eyes self-approval check to fail';
-  EXCEPTION WHEN check_violation THEN NULL;
+  EXCEPTION WHEN check_violation THEN
+    GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+    IF v_constraint <> 'chk_question_answer_keys_approval_consistency' THEN
+      RAISE EXCEPTION 'Unexpected constraint for self-approval: %', v_constraint;
+    END IF;
+    v_threw := true;
   END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected four-eyes self-approval check to fail';
+  END IF;
 
-  -- Partial approval metadata (approved_by without approved_at) must fail
+  -- Partial approval metadata (approved_by without approved_at) must fail exact check constraint
+  v_threw := false;
   BEGIN
     INSERT INTO public.question_answer_keys (
       question_id, revision_number, is_current, correct_option, marks, negative_marks, prepared_by, approved_by, approved_at
@@ -119,9 +191,16 @@ BEGIN
       'd0000000-0000-0000-0000-000000000001', 98, false, 'C', 3, 0,
       'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', NULL
     );
-    RAISE EXCEPTION 'Expected approval timestamp consistency check to fail';
-  EXCEPTION WHEN check_violation THEN NULL;
+  EXCEPTION WHEN check_violation THEN
+    GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+    IF v_constraint <> 'chk_question_answer_keys_approval_consistency' THEN
+      RAISE EXCEPTION 'Unexpected constraint for partial approval metadata: %', v_constraint;
+    END IF;
+    v_threw := true;
   END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected approval timestamp consistency check to fail';
+  END IF;
 
   -- Controlled transactional supersession (rev 1 -> false, rev 2 -> true with four-eyes) succeeds
   UPDATE public.question_answer_keys SET is_current = false
@@ -135,63 +214,220 @@ BEGIN
   )
   RETURNING id INTO v_key_id;
 
-  -- 5. Lifecycle guard & evaluation revision preservation
-  BEGIN
-    UPDATE public.user_attempts SET status = 'IN_PROGRESS'
-    WHERE id = 'e0000000-0000-0000-0000-000000000001';
-    RAISE EXCEPTION 'Expected backward EVALUATED -> IN_PROGRESS transition to fail';
-  EXCEPTION WHEN OTHERS THEN NULL;
-  END;
-
-  -- Submit_idempotency_key reuse across attempts for same user fails unique index
+  -- 5. Full legitimate lifecycle flow: CREATED -> IN_PROGRESS -> SUBMITTED -> EVALUATED + re-evaluation rev 2
   INSERT INTO public.user_attempts (
-    id, user_id, paper_id, status, started_at, expires_at, submitted_at, submission_reason,
-    submit_idempotency_key, submit_request_hash, responses, is_submitted, completed_at
+    id, user_id, paper_id, status, started_at, created_at
   ) VALUES (
-    'e0000000-0000-0000-0000-000000000010',
-    '33333333-3333-3333-3333-333333333333',
+    v_created_attempt_id,
+    '44444444-4444-4444-4444-444444444444',
     'b0000000-0000-0000-0000-000000000001',
-    'SUBMITTED',
-    now() - interval '10 minutes',
-    now() + interval '15 minutes',
-    now(),
-    'USER_SUBMITTED',
-    'idem-key-unique-test',
-    'hash-1',
-    '{"d0000000-0000-0000-0000-000000000001": "A"}'::jsonb,
-    true,
-    now()
+    'CREATED',
+    NULL,
+    now() - interval '15 minutes'
   );
 
+  -- CREATED -> IN_PROGRESS
+  UPDATE public.user_attempts
+  SET
+    status = 'IN_PROGRESS',
+    started_at = now() - interval '14 minutes',
+    expires_at = now() + interval '11 minutes',
+    active_session_token = 'sess-live-1'
+  WHERE id = v_created_attempt_id;
+
+  -- IN_PROGRESS response sync + prohibited result mutation check while IN_PROGRESS
+  UPDATE public.user_attempts
+  SET responses = '{"d0000000-0000-0000-0000-000000000001": "A"}'::jsonb, last_sync_version = 1
+  WHERE id = v_created_attempt_id;
+
+  v_threw := false;
+  BEGIN
+    UPDATE public.user_attempts SET score = 100 WHERE id = v_created_attempt_id;
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+    IF v_msg NOT LIKE '%Result columns cannot be modified before SUBMITTED -> EVALUATED%' THEN
+      RAISE EXCEPTION 'Unexpected IN_PROGRESS result mutation error: %', v_msg;
+    END IF;
+    v_threw := true;
+  END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected IN_PROGRESS score mutation to fail';
+  END IF;
+
+  -- IN_PROGRESS -> SUBMITTED
+  UPDATE public.user_attempts
+  SET
+    status = 'SUBMITTED',
+    submitted_at = now() - interval '2 minutes',
+    submission_reason = 'USER_SUBMITTED',
+    submit_idempotency_key = 'idem-live-1',
+    submit_request_hash = 'sha256-live-1',
+    is_submitted = true,
+    completed_at = now() - interval '2 minutes'
+  WHERE id = v_created_attempt_id;
+
+  -- SUBMITTED -> SUBMITTED tampering (score, is_submitted, completed_at) must fail
+  v_threw := false;
+  BEGIN
+    UPDATE public.user_attempts SET score = 99 WHERE id = v_created_attempt_id;
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+    IF v_msg NOT LIKE '%Result columns cannot be modified before SUBMITTED -> EVALUATED%' THEN
+      RAISE EXCEPTION 'Unexpected SUBMITTED score mutation error: %', v_msg;
+    END IF;
+    v_threw := true;
+  END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected SUBMITTED score mutation without EVALUATED transition to fail';
+  END IF;
+
+  v_threw := false;
+  BEGIN
+    UPDATE public.user_attempts SET is_submitted = false WHERE id = v_created_attempt_id;
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+    IF v_msg NOT LIKE '%Submitted attempt responses and submission metadata are immutable%' THEN
+      RAISE EXCEPTION 'Unexpected SUBMITTED is_submitted mutation error: %', v_msg;
+    END IF;
+    v_threw := true;
+  END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected SUBMITTED is_submitted tampering to fail';
+  END IF;
+
+  -- SUBMITTED -> EVALUATED permitted to set evaluated_at, score, max_score
+  UPDATE public.user_attempts
+  SET
+    status = 'EVALUATED',
+    evaluated_at = now() - interval '1 minute',
+    score = 3,
+    max_score = 12
+  WHERE id = v_created_attempt_id;
+
+  -- EVALUATED -> IN_PROGRESS backward transition must fail
+  v_threw := false;
+  BEGIN
+    UPDATE public.user_attempts SET status = 'IN_PROGRESS' WHERE id = v_created_attempt_id;
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+    IF v_msg NOT LIKE '%Invalid attempt transition from EVALUATED%' THEN
+      RAISE EXCEPTION 'Unexpected backward transition error: %', v_msg;
+    END IF;
+    v_threw := true;
+  END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected backward EVALUATED -> IN_PROGRESS transition to fail';
+  END IF;
+
+  -- EVALUATED attempt result & legacy field tampering (score, max_score, completed_at, is_submitted, evaluated_at, palette_status) must all fail
+  v_threw := false;
+  BEGIN
+    UPDATE public.user_attempts SET score = 12 WHERE id = v_created_attempt_id;
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+    IF v_msg NOT LIKE '%Evaluated attempt result and legacy summary fields are immutable%' THEN
+      RAISE EXCEPTION 'Unexpected EVALUATED score tamper error: %', v_msg;
+    END IF;
+    v_threw := true;
+  END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected EVALUATED score mutation to fail';
+  END IF;
+
+  v_threw := false;
+  BEGIN
+    UPDATE public.user_attempts SET max_score = 50 WHERE id = v_created_attempt_id;
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+    IF v_msg NOT LIKE '%Evaluated attempt result and legacy summary fields are immutable%' THEN
+      RAISE EXCEPTION 'Unexpected EVALUATED max_score tamper error: %', v_msg;
+    END IF;
+    v_threw := true;
+  END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected EVALUATED max_score mutation to fail';
+  END IF;
+
+  v_threw := false;
+  BEGIN
+    UPDATE public.user_attempts SET completed_at = now() WHERE id = v_created_attempt_id;
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+    IF v_msg NOT LIKE '%Submitted attempt responses and submission metadata are immutable%' THEN
+      RAISE EXCEPTION 'Unexpected EVALUATED completed_at tamper error: %', v_msg;
+    END IF;
+    v_threw := true;
+  END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected EVALUATED completed_at mutation to fail';
+  END IF;
+
+  v_threw := false;
+  BEGIN
+    UPDATE public.user_attempts SET evaluated_at = now() WHERE id = v_created_attempt_id;
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+    IF v_msg NOT LIKE '%Evaluated attempt result and legacy summary fields are immutable%' THEN
+      RAISE EXCEPTION 'Unexpected EVALUATED evaluated_at tamper error: %', v_msg;
+    END IF;
+    v_threw := true;
+  END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected EVALUATED evaluated_at mutation to fail';
+  END IF;
+
+  v_threw := false;
+  BEGIN
+    UPDATE public.user_attempts SET palette_status = '{"q1": "answered"}'::jsonb WHERE id = v_created_attempt_id;
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+    IF v_msg NOT LIKE '%Submitted attempt responses and submission metadata are immutable%' THEN
+      RAISE EXCEPTION 'Unexpected EVALUATED palette_status tamper error: %', v_msg;
+    END IF;
+    v_threw := true;
+  END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected EVALUATED palette_status mutation to fail';
+  END IF;
+
+  -- Submit_idempotency_key reuse across attempts for same user fails exact unique index
+  v_threw := false;
   BEGIN
     INSERT INTO public.user_attempts (
       id, user_id, paper_id, status, started_at, expires_at, submitted_at, submission_reason,
       submit_idempotency_key, submit_request_hash, responses, is_submitted, completed_at
     ) VALUES (
-      'e0000000-0000-0000-0000-000000000011',
-      '33333333-3333-3333-3333-333333333333',
+      'e0000000-0000-0000-0000-000000000021',
+      '44444444-4444-4444-4444-444444444444',
       'b0000000-0000-0000-0000-000000000001',
       'SUBMITTED',
       now() - interval '8 minutes',
       now() + interval '17 minutes',
       now(),
       'USER_SUBMITTED',
-      'idem-key-unique-test',
-      'hash-1',
+      'idem-live-1',
+      'sha256-live-1',
       '{}'::jsonb,
       true,
       now()
     );
-    RAISE EXCEPTION 'Expected duplicate user submit_idempotency_key to fail';
-  EXCEPTION WHEN unique_violation THEN NULL;
+  EXCEPTION WHEN unique_violation THEN
+    GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+    IF v_constraint <> 'uq_user_attempts_user_submit_key' THEN
+      RAISE EXCEPTION 'Unexpected unique constraint for duplicate submit key: %', v_constraint;
+    END IF;
+    v_threw := true;
   END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected duplicate user submit_idempotency_key to fail';
+  END IF;
 
-  -- Create real domain evaluation + evaluation item and verify append-only immutability
+  -- Evaluation revision workflow (rev 1 -> rev 2 supersession preserves rev 1 without touching EVALUATED user_attempts)
   INSERT INTO public.attempt_evaluations (
     attempt_id, evaluation_revision, is_current, evaluation_reason, scoring_algorithm_version,
     total_score, raw_score, max_score, percentage, accuracy, correct_count, incorrect_count, unanswered_count
   ) VALUES (
-    'e0000000-0000-0000-0000-000000000010', 1, true, 'INITIAL_SUBMISSION', 'assessment-v1',
+    v_created_attempt_id, 1, true, 'INITIAL_SUBMISSION', 'assessment-v1',
     3, 3, 12, 25, 100, 1, 0, 4
   )
   RETURNING id INTO v_new_eval_id;
@@ -202,52 +438,91 @@ BEGIN
     v_new_eval_id, 'd0000000-0000-0000-0000-000000000001', v_key_id, 2, 'A', 'correct', true, 3, 3
   );
 
+  UPDATE public.attempt_evaluations SET is_current = false WHERE id = v_new_eval_id;
+  INSERT INTO public.attempt_evaluations (
+    attempt_id, evaluation_revision, is_current, supersedes_evaluation_id, evaluation_reason, scoring_algorithm_version,
+    total_score, raw_score, max_score, percentage, accuracy, correct_count, incorrect_count, unanswered_count
+  ) VALUES (
+    v_created_attempt_id, 2, true, v_new_eval_id, 'ANSWER_KEY_REVISION', 'assessment-v1',
+    3, 3, 12, 25, 100, 1, 0, 4
+  )
+  RETURNING id INTO v_rev2_eval_id;
+
+  v_threw := false;
   BEGIN
     UPDATE public.attempt_evaluation_items SET marks_awarded = 0 WHERE evaluation_id = v_new_eval_id;
-    RAISE EXCEPTION 'Expected attempt_evaluation_items update to fail';
-  EXCEPTION WHEN OTHERS THEN NULL;
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+    IF v_msg NOT LIKE '%attempt_evaluation_items rows are strictly append-only%' THEN
+      RAISE EXCEPTION 'Unexpected item mutation error: %', v_msg;
+    END IF;
+    v_threw := true;
   END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected attempt_evaluation_items update to fail';
+  END IF;
 
-  -- 6. Historical deletion semantics (ON DELETE RESTRICT)
+  -- 6. Historical deletion semantics (exact ON DELETE RESTRICT constraint names)
+  v_threw := false;
   BEGIN
     DELETE FROM public.test_papers WHERE id = 'b0000000-0000-0000-0000-000000000001';
-    RAISE EXCEPTION 'Expected test_papers delete to be blocked by ON DELETE RESTRICT';
-  EXCEPTION WHEN foreign_key_violation THEN NULL;
+  EXCEPTION WHEN foreign_key_violation THEN
+    GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+    IF v_constraint NOT IN ('questions_paper_id_fkey', 'user_attempts_paper_id_fkey', 'passages_paper_id_fkey') THEN
+      RAISE EXCEPTION 'Unexpected FK constraint on test_papers delete: %', v_constraint;
+    END IF;
+    v_threw := true;
   END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected test_papers delete to fail with ON DELETE RESTRICT';
+  END IF;
 
+  v_threw := false;
   BEGIN
-    DELETE FROM public.user_attempts WHERE id = 'e0000000-0000-0000-0000-000000000010';
-    RAISE EXCEPTION 'Expected user_attempts delete to be blocked by ON DELETE RESTRICT';
-  EXCEPTION WHEN foreign_key_violation THEN NULL;
+    DELETE FROM public.user_attempts WHERE id = v_created_attempt_id;
+  EXCEPTION WHEN foreign_key_violation THEN
+    GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+    IF v_constraint <> 'attempt_evaluations_attempt_id_fkey' THEN
+      RAISE EXCEPTION 'Unexpected FK constraint on user_attempts delete: %', v_constraint;
+    END IF;
+    v_threw := true;
   END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected user_attempts delete to fail with ON DELETE RESTRICT';
+  END IF;
 END $$;
 
--- 7. Stage A RLS Checks under anon and authenticated JWT roles
+-- 7. Stage A RLS Checks under anon, authenticated, and privileged service_role
+-- Note: service_role has BYPASSRLS; HTTP route handlers MUST authenticate callers and authorize
+-- attempt/role ownership before calling service_role queries.
 BEGIN;
   SELECT set_config('request.jwt.claim.sub', '', true);
   SET LOCAL ROLE anon;
 
   DO $$
-  DECLARE v_cnt INT;
+  DECLARE
+    v_cnt INT;
+    v_threw BOOLEAN;
   BEGIN
-    -- Anon can still read published questions in Stage A (prototype compatibility)
     SELECT COUNT(*) INTO v_cnt FROM public.questions;
     IF v_cnt <> 5 THEN
       RAISE EXCEPTION 'Stage A anon should still read 5 questions, got %', v_cnt;
     END IF;
 
-    -- Anon CANNOT read private user_attempts (even legacy user_id IS NULL rows)
     SELECT COUNT(*) INTO v_cnt FROM public.user_attempts;
     IF v_cnt <> 0 THEN
       RAISE EXCEPTION 'Anon read % user_attempts rows, expected 0', v_cnt;
     END IF;
 
-    -- Anon CANNOT read question_answer_keys
+    v_threw := false;
     BEGIN
       PERFORM 1 FROM public.question_answer_keys LIMIT 1;
-      RAISE EXCEPTION 'Anon was permitted to read question_answer_keys';
-    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    EXCEPTION WHEN insufficient_privilege THEN
+      v_threw := true;
     END;
+    IF NOT v_threw THEN
+      RAISE EXCEPTION 'Anon was permitted to read question_answer_keys';
+    END IF;
   END $$;
 ROLLBACK;
 
@@ -256,9 +531,10 @@ BEGIN;
   SET LOCAL ROLE authenticated;
 
   DO $$
-  DECLARE v_cnt INT;
+  DECLARE
+    v_cnt INT;
+    v_threw BOOLEAN;
   BEGIN
-    -- Student 1 sees only Student 1 attempts (2 rows: e...01 and e...04), never Student 2 or NULL
     SELECT COUNT(*) INTO v_cnt FROM public.user_attempts;
     IF v_cnt <> 2 THEN
       RAISE EXCEPTION 'Expected 2 own user_attempts for Student 1, got %', v_cnt;
@@ -269,11 +545,52 @@ BEGIN;
       RAISE EXCEPTION 'Expected 1 own attempt_evaluations for Student 1, got %', v_cnt;
     END IF;
 
-    -- Authenticated student CANNOT read question_answer_keys
+    v_threw := false;
     BEGIN
       PERFORM 1 FROM public.question_answer_keys LIMIT 1;
-      RAISE EXCEPTION 'Authenticated student was permitted to read question_answer_keys';
-    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    EXCEPTION WHEN insufficient_privilege THEN
+      v_threw := true;
     END;
+    IF NOT v_threw THEN
+      RAISE EXCEPTION 'Authenticated student was permitted to read question_answer_keys';
+    END IF;
+  END $$;
+ROLLBACK;
+
+BEGIN;
+  SET LOCAL ROLE service_role;
+
+  DO $$
+  DECLARE
+    v_key_cnt INT;
+    v_attempt_cnt INT;
+    v_threw BOOLEAN;
+    v_msg TEXT;
+  BEGIN
+    -- Privileged server role bypasses RLS to read protected keys and cross-user attempts
+    SELECT COUNT(*) INTO v_key_cnt FROM public.question_answer_keys WHERE is_current = true;
+    IF v_key_cnt <> 5 THEN
+      RAISE EXCEPTION 'Expected service_role to read 5 current answer keys, got %', v_key_cnt;
+    END IF;
+
+    SELECT COUNT(*) INTO v_attempt_cnt FROM public.user_attempts;
+    IF v_attempt_cnt < 6 THEN
+      RAISE EXCEPTION 'Expected service_role to see all attempts via BYPASSRLS, got %', v_attempt_cnt;
+    END IF;
+
+    -- Immutability triggers still enforce integrity even for service_role
+    v_threw := false;
+    BEGIN
+      UPDATE public.user_attempts SET score = 999 WHERE id = 'e0000000-0000-0000-0000-000000000020';
+    EXCEPTION WHEN raise_exception THEN
+      GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+      IF v_msg NOT LIKE '%Evaluated attempt result and legacy summary fields are immutable%' THEN
+        RAISE EXCEPTION 'Unexpected service_role trigger error: %', v_msg;
+      END IF;
+      v_threw := true;
+    END;
+    IF NOT v_threw THEN
+      RAISE EXCEPTION 'Expected immutability trigger to protect evaluated score even from service_role';
+    END IF;
   END $$;
 ROLLBACK;

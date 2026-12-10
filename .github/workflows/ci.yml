@@ -90,6 +90,20 @@ jobs:
           fi
 
           psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE DATABASE exam_portal_lifecycle_guard_test;"
+          psql -h 127.0.0.1 -U postgres -d exam_portal_lifecycle_guard_test -v ON_ERROR_STOP=1 \
+            -f tests/db/fixtures/000_supabase_auth_shim.sql \
+            -f supabase/migrations/001_initial_schema.sql \
+            -f supabase/seed.sql \
+            -f supabase/migrations/002_security_and_evaluation_hardening.sql \
+            -c "INSERT INTO public.user_attempts (user_id, paper_id, status, started_at, expires_at, last_sync_version, active_session_token) VALUES ('55555555-5555-5555-5555-555555555555', 'b0000000-0000-0000-0000-000000000001', 'IN_PROGRESS', now(), now() + interval '25 minutes', 2, 'live-session-tok');"
+          if psql -h 127.0.0.1 -U postgres -d exam_portal_lifecycle_guard_test -v ON_ERROR_STOP=1 \
+            -f supabase/rollbacks/002_security_and_evaluation_hardening_rollback.sql; then
+            echo "Rollback should have refused because post-migration lifecycle/session/sync data exists"
+            exit 1
+          fi
+
+          psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 \
             -c "CREATE DATABASE exam_portal_rollback_test;"
           psql -h 127.0.0.1 -U postgres -d exam_portal_rollback_test -v ON_ERROR_STOP=1 \
             -f tests/db/fixtures/000_supabase_auth_shim.sql \

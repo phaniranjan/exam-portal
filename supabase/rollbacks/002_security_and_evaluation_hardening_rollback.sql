@@ -14,8 +14,25 @@ BEGIN
     WHERE scoring_algorithm_version NOT LIKE 'legacy-001-%'
   ) OR EXISTS (
     SELECT 1 FROM public.attempt_evaluation_items
+  ) OR EXISTS (
+    SELECT 1 FROM public.question_answer_keys
+    WHERE revision_number > 1
+      OR prepared_by IS NOT NULL
+      OR approved_by IS NOT NULL
+  ) OR EXISTS (
+    SELECT 1 FROM public.user_attempts
+    WHERE status = 'CREATED'
+      OR started_at IS NULL
+      OR active_session_token IS NOT NULL
+      OR submit_idempotency_key IS NOT NULL
+      OR submit_request_hash IS NOT NULL
+      OR last_sync_version > 0
+      OR submission_reason IS NOT NULL
+      OR submitted_at IS NOT NULL
+      OR evaluated_at IS NOT NULL
+      OR expires_at IS NOT NULL
   ) THEN
-    RAISE EXCEPTION 'Refusing destructive rollback: live non-legacy evaluation records exist. Recover forward or restore from PITR snapshot.';
+    RAISE EXCEPTION 'Refusing destructive rollback: non-reconstructable post-migration lifecycle, session, idempotency, answer-key, or evaluation data exists. Recover forward or restore from PITR snapshot.';
   END IF;
 END $$;
 
@@ -36,6 +53,7 @@ CREATE POLICY "Allow candidates to update their own attempts"
   USING (auth.uid() = user_id OR user_id IS NULL);
 
 -- 2. Drop triggers & functions introduced by 002
+DROP FUNCTION IF EXISTS public.assert_all_questions_have_current_answer_key();
 DROP TRIGGER IF EXISTS trg_attempt_evaluation_items_append_only ON public.attempt_evaluation_items;
 DROP FUNCTION IF EXISTS public.prevent_attempt_evaluation_item_mutation();
 
