@@ -156,6 +156,10 @@ CREATE CONSTRAINT TRIGGER trg_question_answer_keys_exactly_one_current
   FOR EACH ROW
   EXECUTE FUNCTION public.ensure_one_current_answer_key();
 
+-- Lock down privileges & RLS immediately before backfill (avoids ALTER TABLE with pending deferred trigger events)
+ALTER TABLE public.question_answer_keys ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.question_answer_keys FROM anon, authenticated;
+
 -- Idempotent backfill of revision 1 from public.questions (system backfill: NULL actor fields)
 INSERT INTO public.question_answer_keys (
   question_id,
@@ -562,6 +566,43 @@ CREATE TRIGGER trg_attempt_evaluation_items_append_only
   FOR EACH ROW
   EXECUTE FUNCTION public.prevent_attempt_evaluation_item_mutation();
 
+-- Enable RLS & policies before backfill so deferred constraint triggers do not block ALTER TABLE
+ALTER TABLE public.attempt_evaluations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.attempt_evaluation_items ENABLE ROW LEVEL SECURITY;
+
+REVOKE INSERT, UPDATE, DELETE ON public.attempt_evaluations, public.attempt_evaluation_items FROM anon, authenticated;
+GRANT SELECT ON public.attempt_evaluations, public.attempt_evaluation_items TO authenticated;
+
+DROP POLICY IF EXISTS "Allow users to read own attempt evaluations" ON public.attempt_evaluations;
+CREATE POLICY "Allow users to read own attempt evaluations"
+  ON public.attempt_evaluations
+  FOR SELECT
+  TO authenticated
+  USING (
+    EXISTS (
+      SELECT 1 FROM public.user_attempts ua
+      WHERE ua.id = attempt_evaluations.attempt_id
+        AND ua.user_id IS NOT NULL
+        AND auth.uid() = ua.user_id
+    )
+  );
+
+DROP POLICY IF EXISTS "Allow users to read own attempt evaluation items" ON public.attempt_evaluation_items;
+CREATE POLICY "Allow users to read own attempt evaluation items"
+  ON public.attempt_evaluation_items
+  FOR SELECT
+  TO authenticated
+  USING (
+    EXISTS (
+      SELECT 1
+      FROM public.attempt_evaluations ae
+      JOIN public.user_attempts ua ON ua.id = ae.attempt_id
+      WHERE ae.id = attempt_evaluation_items.evaluation_id
+        AND ua.user_id IS NOT NULL
+        AND auth.uid() = ua.user_id
+    )
+  );
+
 -- ============================================================================
 -- 5. Honest Historical Evaluation Backfill (Aggregate Only, Zero Fabricated Items)
 -- ============================================================================
@@ -729,49 +770,8 @@ BEGIN
 END $$;
 
 -- ============================================================================
--- 7. Stage A Transitional RLS & Privileges (Stage B deferred until PR 5 & PR 6)
+-- 7. Stage A Transitional RLS on user_attempts (Stage B deferred until PR 5 & PR 6)
 -- ============================================================================
-
-ALTER TABLE public.question_answer_keys ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.attempt_evaluations ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.attempt_evaluation_items ENABLE ROW LEVEL SECURITY;
-
--- Zero client access to protected answer keys
-REVOKE ALL ON public.question_answer_keys FROM anon, authenticated;
-
--- Evaluation tables: authenticated owner read-only via RLS; zero client writes
-REVOKE INSERT, UPDATE, DELETE ON public.attempt_evaluations, public.attempt_evaluation_items FROM anon, authenticated;
-GRANT SELECT ON public.attempt_evaluations, public.attempt_evaluation_items TO authenticated;
-
-DROP POLICY IF EXISTS "Allow users to read own attempt evaluations" ON public.attempt_evaluations;
-CREATE POLICY "Allow users to read own attempt evaluations"
-  ON public.attempt_evaluations
-  FOR SELECT
-  TO authenticated
-  USING (
-    EXISTS (
-      SELECT 1 FROM public.user_attempts ua
-      WHERE ua.id = attempt_evaluations.attempt_id
-        AND ua.user_id IS NOT NULL
-        AND auth.uid() = ua.user_id
-    )
-  );
-
-DROP POLICY IF EXISTS "Allow users to read own attempt evaluation items" ON public.attempt_evaluation_items;
-CREATE POLICY "Allow users to read own attempt evaluation items"
-  ON public.attempt_evaluation_items
-  FOR SELECT
-  TO authenticated
-  USING (
-    EXISTS (
-      SELECT 1
-      FROM public.attempt_evaluations ae
-      JOIN public.user_attempts ua ON ua.id = ae.attempt_id
-      WHERE ae.id = attempt_evaluation_items.evaluation_id
-        AND ua.user_id IS NOT NULL
-        AND auth.uid() = ua.user_id
-    )
-  );
 
 -- Harden user_attempts SELECT/UPDATE to eliminate anonymous user_id IS NULL exposure.
 -- Note: transitional INSERT policy stays intact until PR 6 introduces server-side submission.
