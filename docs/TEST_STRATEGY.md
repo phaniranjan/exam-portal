@@ -1,8 +1,8 @@
 # Test Strategy & Quality Assurance — Exam Portal
 
-**Version:** 1.1  
-**Status:** Draft for Review  
-**Methodology:** Test-Driven Development (TDD) with Risk-Based Coverage
+**Version:** 1.2
+**Status:** Draft for Review
+**Methodology:** Test-Driven Development (TDD) with Risk-Based Coverage (Web MVP & Future Multi-Client Readiness)
 
 ---
 
@@ -36,9 +36,10 @@ Rather than chasing an artificial universal `100%` line-coverage metric across U
 - **Attempt Lifecycle Domain:** State transitions (`CREATED -> IN_PROGRESS -> SUBMITTED -> EVALUATED`), `submission_reason` (`USER_SUBMITTED | TIME_EXPIRED`), exact `now >= expires_at` server UTC boundary (zero grace period), session token conflict checks, evaluation revision creation.
 - **Sync & Validation:** Debounced diff batching, version ordering, idempotency key handling, Zod/JSON schema validation, `MathText` KaTeX parsing safety (`trust: false`).
 
-### 2.2 API & Integration Tests (`Vitest` + Local/Staging Supabase — Planned Phase 1–2)
-- `POST /api/attempts`: Creates attempt with server-computed `expires_at`; blocks unauthenticated callers; handles resume/tab takeover (`409`).
-- `PATCH /api/attempts/[id]/sync`: Persists changed responses with acknowledgement; rejects already-submitted attempts, post-deadline edits, and stale session tokens.
+### 2.2 API, Contract & Integration Tests (`Vitest` + Local/Staging Supabase — Planned Phase 1–2)
+- **OpenAPI & JSON Schema Contract Tests:** Validate API requests, DTO responses (separate from DB models), and structured error envelopes against OpenAPI/JSON Schema contracts so Web and future Android/iOS clients stay strictly compatible.
+- `POST /api/attempts`: Creates attempt with server-computed `expires_at`; validates `selected_locale` against permitted paper languages (`ADR-009`); blocks unauthenticated callers; handles resume/device/tab takeover (`409`).
+- `PATCH /api/attempts/[id]/sync`: Persists changed responses with acknowledgement; enforces `(attempt_id, idempotency_key)` + `request_hash` checks; rejects already-submitted attempts, post-deadline edits (`now >= expires_at`), and stale `active_session_token` (`409`).
 - `POST /api/attempts/[id]/submit` & Expiry Worker: Transactionally scores against `question_answer_keys`, writes `attempt_evaluations` (`evaluation_revision = 1`) + per-question `attempt_evaluation_items` (`question_version_id` + `answer_key` revision), verifies retries with matching `(attempt_id, idempotencyKey)` + `request_hash` return the identical result without creating a second evaluation, and verifies reusing the same key with a different payload is rejected (`422` / `409`).
 - `GET /api/papers/[id]` & `GET /api/results/[attemptId]`: Verifies `correct_option` and `explanation` are **never** present prior to evaluation and **only** visible to the owning student afterward; verifies approved answer-key edits do **not** auto-mutate historical evaluations and explicit policy-approved re-evaluation preserves revision `1` while adding revision `2`.
 
@@ -86,9 +87,10 @@ Rather than chasing an artificial universal `100%` line-coverage metric across U
 - **Profile 4 (Expansion Validation — Phase 9):** `5,000+` concurrent sessions supporting progression toward `100,000` registered students.
 
 ### 3.3 Security, Compatibility & Accessibility Testing
-- **Security Checks:** Automated check asserting `correct_option` / `SUPABASE_SERVICE_ROLE_KEY` never appear in Next.js client bundles or pre-submit API responses; rate-limit (`429`) verification; XSS/LaTeX injection tests (`<script>`, `onerror=`, KaTeX `trust: false`); malicious non-PDF upload rejection.
-- **Browser & Device Matrix:** Chrome, Firefox, Safari (desktop + iOS), Android Chrome at `360px` mobile, `768px` tablet, and `1280px+` desktop viewports.
-- **Accessibility:** Automated `axe-core` audit (WCAG 2.1 AA target), keyboard-only navigation through options and palette, screen-reader aria-labels on color-coded Question Palette buttons (`NFR-009`).
+- **Cross-Client Offline & Sync Failure Scenario Matrix (Web Phase 2 & Mobile Phase 9):** Verify network loss during sync, app crash/restart recovery, duplicate sync retries, delayed acks, multi-device/multi-tab `409` conflicts, deadline expiry while offline (`now >= expires_at` submitting last server-acknowledged answers), and submission timeout retries.
+- **Security Checks:** Automated check asserting `correct_option` / `SUPABASE_SERVICE_ROLE_KEY` never appear in Next.js client bundles, mobile binaries (`Phase 9`), or pre-submit API responses; rate-limit (`429`) verification; XSS/LaTeX injection tests (`<script>`, `onerror=`, KaTeX `trust: false`); malicious non-PDF upload rejection; PKCE + Keystore/Keychain token lifecycle & remote device revocation (`Phase 9`).
+- **Browser & Device Matrix:** Chrome, Firefox, Safari (desktop + iOS), Android Chrome at `360px` mobile, `768px` tablet, and `1280px+` desktop viewports; future Phase 9 testing across Android & iOS physical/emulated devices under low-bandwidth (`3G` / packet loss) profiles.
+- **Accessibility:** Automated `axe-core` audit (WCAG 2.1 AA target), keyboard-only navigation through options and palette, screen-reader aria-labels on color-coded Question Palette buttons (`NFR-009`), and future mobile TalkBack/VoiceOver audits (`Phase 9`).
 
 ---
 
