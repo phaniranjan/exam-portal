@@ -7,11 +7,11 @@
 
 ## Context
 
-Exam Portal must evolve from an early Next.js MVP into a multi-examination platform supporting AISSEE, JNVST, an admin review portal, and AI-assisted PDF ingestion, scaling from 500 concurrent users to 100,000 registered students without slowing down delivery for a small engineering team.
+Exam Portal must evolve from an early Next.js MVP into a multi-examination platform supporting AISSEE, JNVST, an admin review portal, and AI-assisted PDF ingestion, scaling from an initial **500 concurrent students** toward **100,000 registered students** and **5,000+ concurrent sessions** without slowing down delivery for a small engineering team.
 
 ## Decision
 
-Adopt a **Scalable Modular Monolith** inside a single deployable Next.js application organized by business domains (`examination`, `question-bank`, `assessment`, `attempts`, `results`, `identity`, `content-management`) with strict layer separation (Presentation → Application → Domain ← Infrastructure), paired with **separate asynchronous Python workers** for PDF/AI/OMR workloads and deadline expiry processing.
+Adopt a **Scalable Modular Monolith** inside a single deployable Next.js application organized by business domains (`examination`, `question-bank`, `assessment`, `attempts`, `results`, `identity`, `content-management`) with strict layer separation (Presentation → Application → Domain ← Infrastructure), paired with **separate asynchronous Python workers** for PDF/AI/OMR workloads and background deadline-expiry auto-submission.
 
 ## Alternatives Considered
 

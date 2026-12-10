@@ -13,9 +13,9 @@ The repository already establishes a working baseline using Next.js (`16.4.2`), 
 
 Standardize on the existing core stack:
 - **Web & API:** Next.js App Router, React, TypeScript (strict mode), Tailwind CSS v4, KaTeX (`trust: false`).
-- **Database & Initial BaaS:** PostgreSQL via Supabase (`@supabase/supabase-js`) with standard SQL migrations so the schema remains portable.
+- **Database & Initial BaaS Candidate:** PostgreSQL via Supabase (`@supabase/supabase-js`) with standard SQL migrations so the schema remains cloud-agnostic and portable.
 - **Background AI/PDF Ingestion:** Python 3 workers using `pdf2image` and `google-genai` (Gemini API).
-- **Testing (to be added in Phase 1):** Vitest (unit/integration), Playwright (E2E), `pytest` (Python ingestion).
+- **Testing & CI (Planned — Not Yet Configured):** Vitest (Phase 1 unit/integration), Playwright (Phase 2+ E2E), `pytest` (Phase 4 Python ingestion), and GitHub Actions CI gates.
 
 ## Alternatives Considered
 
@@ -29,7 +29,7 @@ Standardize on the existing core stack:
 
 ## Risks
 
-- Node.js / `commander` engine warning observed in baseline (`commander@15` expects Node >= 22.12 while local WSL ran Node 20.20) must be aligned in CI and deployment environments.
+- Node.js / `commander` engine warning observed in baseline (`package-lock.json` includes `commander@15.0.0` requiring Node `>= 22.12.0` while baseline runtime used Node `v20.20.2`) must be aligned in CI and deployment environments.
 - Reliance on Supabase-specific auth/storage helpers must be wrapped behind infrastructure adapters to preserve cloud portability (`ADR-008`).
 
 ## Revisit Conditions
