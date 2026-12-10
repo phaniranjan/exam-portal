@@ -17,29 +17,34 @@ Exam Portal starts as a responsive Next.js web application (`Phases 1–6`), wit
    - Keep `src/application/` and `src/domains/` strictly independent of React, Next.js, browser APIs (`localStorage`, `window`), and client UI.
    - No mobile client may access PostgreSQL or Supabase privileged functionality (`service_role`) directly.
 
-2. **API-First Contracts, DTO Separation & Conservative Versioning:**
-   - Document backend HTTP APIs with **OpenAPI** as the contract across Web, Android, and iOS.
-   - Retain **JSON Schema** as the source of truth for shared question, response sync, and extraction payloads, deriving/generating TypeScript types where appropriate.
-   - Keep API DTOs strictly separate from database row models, enforce server-side request validation and consistent structured error responses, and avoid premature URI versioning (`/v2`) until breaking contract changes justify it.
+2. **Complementary API Contract Responsibilities & DTO Separation:**
+   - **OpenAPI** defines the HTTP API surface: endpoints, HTTP methods, authentication/authorization requirements, endpoint-level request/response DTOs, and standard error responses.
+   - **JSON Schema** defines reusable payload structures (question content, response sync diffs, extraction payloads, and shared domain sub-schemas) referenced by OpenAPI rather than acting as a competing source of truth.
+   - **Generated Client Types:** Derive/generate client types from the relevant OpenAPI and JSON Schema contracts (`TypeScript` for Web/React Native; target-language models such as `Dart` if an alternative mobile stack is chosen).
+   - **API DTOs:** Keep API request/response DTOs strictly independent of database row models, enforce server-side request validation, and avoid premature URI versioning (`/v2`) until breaking contract changes justify it.
 
 3. **Strict Client vs. Backend Boundary (No UI Component Reuse Assumption):**
    - Backend remains authoritative for auth/RBAC, exam rules & permitted languages (`ADR-009`), paper/question versions, answer validation, scoring, attempt lifecycle, deadlines (`now >= expires_at` UTC), sync/idempotency, results, and audit history.
    - Clients own platform UI/navigation, local recovery buffer, device secure storage, connectivity detection, display-only countdown, camera/upload UX (`Phase 8+`), accessibility, and advisory push handling (push notifications are **never** authoritative for timing or submission).
    - Share **only** API contracts, generated types, and suitable pure non-UI utilities—Next.js UI components are web-only and cannot be reused in native mobile applications.
 
-4. **Mobile Authentication, Security & Offline Sync Parity:**
-   - Future mobile clients use **OAuth 2.0 / OIDC Authorization Code Flow with PKCE** (where supported by the identity provider), storing sensitive tokens in **Android Keystore-backed encrypted storage** and **iOS Keychain**, with refresh rotation, logout, and remote device/session revocation.
-   - Never embed `service_role` keys, database credentials, or internal secrets in mobile binaries (`APK`/`IPA`).
-   - Mobile clients follow the same cross-client synchronization contract (`ADR-004`): changed-only delta syncs, idempotency keys + `request_hash`, authoritative server acknowledgements, `409 Conflict` multi-device/tab protection, zero grace period at `now >= expires_at`, and completely ad-free child-safe experience (`SEC-011`).
+4. **Separated Authentication Sessions vs. Examination Attempt Sessions:**
+   - **Authentication / Device Session (Identity Layer):** Future mobile clients use **OAuth 2.0 / OIDC Authorization Code Flow with PKCE** (where supported by the identity provider), storing tokens in **Android Keystore-backed encrypted storage** and **iOS Keychain**. Supports refresh rotation, logout, and remote device/session revocation so revoked devices cannot make further authenticated API calls. Never embed `service_role` keys, database credentials, or internal secrets in mobile binaries (`APK`/`IPA`).
+   - **Examination Attempt Session (`active_session_token`, Attempt Concurrency Layer per `ADR-004`):** Controls synchronization ownership for a specific attempt, prevents stale tabs/devices from overwriting newer responses (`409 Conflict` for stale tokens), and supports explicit attempt-session takeover with audit history (`TAB_TAKEOVER`).
+   - **Lifecycle Isolation:** Authentication/device sessions and examination attempt sessions have distinct token lifecycles. Remote device revocation blocks further API calls from that device without silently rewriting, extending, or bypassing an attempt's server-authoritative UTC deadline (`now >= expires_at`, zero grace period), idempotency rules, or automatic submission (`TIME_EXPIRED`) of the last successfully synchronized answers (`ADR-004`).
+   - Mobile clients uphold the same completely ad-free, child-safe experience (`SEC-011`).
 
 5. **Recommended Future Mobile Technology Direction (Reversible Candidate):**
    - **Preferred Candidate:** **React Native with Expo**.
    - **Alternative:** **Flutter**.
    - **Trade-Off Evaluation:**
-     - *React/TypeScript Ecosystem & Shared Contracts:* React Native + Expo aligns directly with the team's React/TypeScript skills and directly consumes OpenAPI/JSON Schema-generated TypeScript types and pure non-UI domain/validation helpers; Flutter uses Dart, requiring separate Dart codegen and tooling.
-     - *Developer Productivity & Native Capabilities:* Expo provides rapid iteration, OTA/build workflows, and mature native modules for Android Keystore / iOS Keychain, encrypted local storage, camera/document picker, push notifications, and native accessibility (`TalkBack`/`VoiceOver`); Flutter also has strong native plugins and consistent custom canvas rendering.
-     - *Offline Sync, Performance & Accessibility:* Both frameworks handle SQLite/encrypted offline buffers and smooth 60fps scrolling well; React Native leverages native platform UI widgets for accessibility out of the box, while Flutter renders consistently across OS versions via its own engine (with slightly larger baseline binary size and Dart bridge overhead for JS-ecosystem teams).
-   - **No Premature Commitment or Monorepo Now:** Mobile technology selection remains `Proposed` (reversible until Phase 9). Do **not** create a mobile monorepo or add React Native/Flutter dependencies during Web MVP Phases 1–6.
+     - *Language & Ecosystem:* React Native + Expo uses TypeScript/React, aligning directly with the existing Next.js codebase and team ecosystem; Flutter uses Dart, introducing a separate language and package ecosystem alongside the TypeScript backend/web stack.
+     - *Sharing Generated API Contracts & Types:* React Native + Expo directly consumes TypeScript types generated from OpenAPI/JSON Schema as well as pure non-UI TypeScript utilities (validators, formatters); Flutter requires generating Dart DTOs/clients separately from the same OpenAPI/JSON Schema contracts and cannot directly reuse TypeScript utilities.
+     - *Native Platform Integration:* Both provide mature access to Android Keystore, iOS Keychain, encrypted local storage, camera/document uploads, and push notifications (React Native via Expo SDK/native modules; Flutter via platform channels and official/community plugins).
+     - *Development Tooling & Team Familiarity:* React Native + Expo leverages existing JavaScript/TypeScript tooling, IDE workflows, and team familiarity; Flutter offers cohesive first-party SDK tooling and hot reload, requiring team ramp-up in Dart.
+     - *Accessibility & Offline Capabilities:* Both support encrypted local storage/SQLite recovery buffers and native platform accessibility (`TalkBack` on Android, `VoiceOver` on iOS)—React Native maps directly to native UI accessibility primitives, while Flutter exposes a dedicated semantics tree to `TalkBack`/`VoiceOver`.
+     - *Performance & Maintainability:* Both deliver responsive native mobile UX suitable for CBT exams, reading passages, and math rendering; React Native + Expo offers stronger cross-team maintainability with a unified TypeScript stack, while Flutter remains a strong alternative if uniform custom UI rendering across OS versions or Dart expertise becomes a priority.
+   - **No Premature Commitment or Monorepo Now:** Mobile technology selection remains `Proposed` and reversible until **Phase 9**. Do **not** create a mobile monorepo or add React Native/Flutter dependencies during Web MVP Phases 1–6.
 
 ## Alternatives Considered
 
@@ -49,13 +54,13 @@ Exam Portal starts as a responsive Next.js web application (`Phases 1–6`), wit
 
 ## Consequences
 
-- **Positive:** Single source of truth for exam logic and security; smooth future onboarding of Android/iOS apps in Phase 9 via OpenAPI/JSON Schema contracts; zero disruption to MVP Phases 1–6.
-- **Negative:** Requires discipline in Phases 1–6 to avoid leaking Next.js/browser assumptions into `src/domains/` and `src/application/` or coupling Route Handler DTOs directly to Supabase row shapes.
+- **Positive:** Single source of truth for exam logic and security; clean separation between device auth tokens and attempt concurrency locks; smooth future onboarding of Android/iOS apps in Phase 9 via OpenAPI/JSON Schema contracts; zero disruption to MVP Phases 1–6.
+- **Negative:** Requires discipline in Phases 1–6 to keep `src/domains/` and `src/application/` framework-independent and keep API DTOs independent of database row shapes.
 
 ## Risks
 
-- Accidental API contract drift if Route Handlers evolve without OpenAPI/JSON Schema validation tests.
-- Replicating UI components or `hooks/useCBT.ts` web assumptions if client vs. backend boundaries blur.
+- Accidental API contract drift if Route Handlers evolve without OpenAPI/JSON Schema contract tests.
+- Conflating auth/device revocation with attempt-session state if `active_session_token` and auth tokens are not modeled independently.
 
 ## Revisit Conditions
 

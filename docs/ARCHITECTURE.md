@@ -103,8 +103,9 @@ flowchart LR
 ## 5. API-First Architecture & Client Boundaries (`ADR-010`)
 
 ### 5.1 API Contracts, DTOs & Versioning
-- **OpenAPI as HTTP Contract:** Backend HTTP endpoints (`/api/*`) shall be documented via an OpenAPI specification serving as the shared contract for Next.js Web and future Android/iOS clients.
-- **JSON Schema Source of Truth:** JSON Schema remains the authoritative specification for shared question payloads, response sync diffs, and AI extraction schemas. TypeScript types for web and future mobile clients are generated or derived from these shared contracts alongside suitable non-UI utilities (validators, formatters, type guards).
+- **OpenAPI (HTTP API Contract):** Defines backend HTTP endpoints (`/api/*`), HTTP methods, authentication and RBAC requirements, endpoint-level request/response DTOs, and standard structured error responses (`{ error: { code, message, details?, requestId } }`) across Web and future Android/iOS clients.
+- **JSON Schema (Reusable Payload Structures):** Defines reusable question, response, extraction, and shared domain payload structures referenced by OpenAPI definitions—complementing OpenAPI rather than serving as a competing source of truth.
+- **Generated Client Types:** Client types (`TypeScript` for Web and React Native; target-language types such as `Dart` if an alternative mobile stack is chosen) are generated or derived from the relevant OpenAPI and JSON Schema contracts alongside suitable pure non-UI utilities (validators, formatters, type guards).
 - **DTO Separation:** API request/response DTOs are strictly separated from PostgreSQL database row models so internal schema evolutions (such as `attempt_evaluations` or `question_answer_keys`) do not leak internal columns or break clients.
 - **Request Validation & Standard Error Format:** Every API handler validates inputs strictly against schema (returning `400`/`422` validation details), enforces authentication (`401`) and RBAC/ownership (`403`), and returns consistent structured errors (`{ error: { code, message, details?, requestId } }`).
 - **Compatibility & Versioning Principles:** Maintain backward-compatible additive changes (optional fields) across existing routes. Avoid premature URI versioning (`/api/v2/...`) until breaking contract changes genuinely justify parallel version maintenance.
@@ -113,10 +114,10 @@ flowchart LR
 
 | Responsibility Area | Shared Backend (`Next.js API + Workers`) — Authoritative | Client (`Web` / Future `Android & iOS`) — Non-Authoritative |
 | :--- | :--- | :--- |
-| **Identity & Sessions** | OAuth 2.0 / OIDC verification, RBAC, session & device revocation. | PKCE login flow, secure token storage (`HTTP-only cookies` on Web; `Keystore`/`Keychain` on Mobile). |
+| **Identity & Auth Sessions** | OAuth 2.0 / OIDC verification, RBAC, access/refresh token lifecycle, device/session revocation. | PKCE login flow, secure token storage (`HTTP-only cookies` on Web; `Keystore`/`Keychain` on Mobile). |
 | **Exams & Content** | Exam catalog, permitted languages (`ADR-009`), immutable paper/question versions, signed media URLs. | Fetching & rendering paper payloads, platform-native navigation & accessibility. |
 | **Exam Timing & State** | Attempt creation, `started_at`/`expires_at` (UTC), `now >= expires_at` deadline enforcement, `TIME_EXPIRED` sweep. | Display-only countdown timer synchronized to server offset; network connectivity detection. |
-| **Responses & Sync** | Version checks, idempotency validation, durable persistence, authoritative acks, session lock (`409`). | Local recovery buffer (`localStorage` on Web; local encrypted store on Mobile) for unsynced deltas. |
+| **Attempt Sessions & Sync** | `active_session_token` attempt lock (`409`), version checks, idempotency, durable persistence, acks. | Local recovery buffer (`localStorage` on Web; encrypted store on Mobile) for unsynced deltas. |
 | **Scoring & Results** | Answer validation, negative marking, `attempt_evaluations` revision history, analytics. | Rendering post-evaluation scorecard, review explanations, and history. |
 | **Media & Notifications** | Signed upload URL generation, AV/magic-byte checks, enqueueing advisory push alerts. | Camera/document capture & upload (`Phase 8+`), handling advisory push notifications. |
 
@@ -146,7 +147,10 @@ stateDiagram-v2
 - **Server-Authoritative Deadline (Zero Grace Period):** Server computes `expires_at = started_at + duration_minutes` (or scheduled exam end window, whichever is earlier) using the server's authoritative UTC clock. Browser and mobile timers are display-only (`now` offset synced from server). When `now >= expires_at` (including at the exact `expires_at` boundary), offline activity never extends the deadline or grants a grace period: sync requests are rejected, and any late submit or the background expiry worker transitions `IN_PROGRESS -> SUBMITTED` with `submission_reason = TIME_EXPIRED` using the **last successfully synchronized responses**.
 - **Authoritative Acknowledgements & Recovery Buffer:** Clients may retain unsynced changed responses locally (`localStorage` on Web; device-local encrypted storage on Mobile) during network drops or app restarts, but **responses never acknowledged by the backend must not be presented as server-persisted answers** (UI shows `"Pending sync"` / `"Offline"` until server ack).
 - **Version Checks, Idempotency & Concurrency:** Sync requests (`PATCH /api/attempts/[id]/sync`) carry `{ activeSessionToken, clientVersion, idempotencyKey, changes }`. Idempotency keys are scoped uniquely per `(attempt_id, sync_idempotency_key)` and `(attempt_id, submit_idempotency_key)` with a canonical `request_hash`: matching retries return the stored ack/result (`200 OK`) without creating a second evaluation, while reusing a key with a mismatched payload returns `422` / `409`. Submission/expiry locks the attempt row (`FOR UPDATE`) and executes `WHERE status = 'IN_PROGRESS'`.
-- **Multi-Tab / Multi-Device Conflict Handling:** `StartAttempt` issues an `active_session_token`. A stale tab or second device sending a stale token receives `409 Conflict` and cannot silently overwrite newer server responses; explicit session takeover rotates `active_session_token` and records a `TAB_TAKEOVER` audit event.
+- **Separated Auth/Device Sessions vs. Examination Attempt Sessions:**
+  - **Authentication / Device Session:** Identifies the authenticated user and device, manages access/refresh tokens, and supports logout and remote device/session revocation (preventing revoked devices from making further authenticated API calls).
+  - **Examination Attempt Session (`active_session_token`, `ADR-004`):** Controls synchronization ownership for a specific attempt, prevents stale tabs or devices from overwriting newer responses (`409 Conflict` for stale tokens), and supports explicit attempt-session takeover with audit history (`TAB_TAKEOVER`).
+  - Remote device revocation never silently rewrites, extends, or bypasses an examination attempt's server-authoritative UTC deadline (`now >= expires_at`), zero grace period, idempotency rules, or automatic submission (`TIME_EXPIRED`) of the last successfully synchronized answers.
 
 #### Synchronization Failure Scenarios Matrix
 
@@ -172,7 +176,7 @@ stateDiagram-v2
 ## 8. Future Mobile Technology Direction (`ADR-010`)
 
 - **Preferred Candidate:** **React Native with Expo** (`TypeScript` continuity with Next.js, shared OpenAPI/JSON Schema generated types and pure non-UI utilities, mature native Keystore/Keychain, offline storage, push, and accessibility bindings).
-- **Alternative:** **Flutter** (strong cross-platform rendering performance, but introduces a separate Dart codebase unable to share TypeScript contracts directly).
+- **Alternative:** **Flutter** (cohesive Dart SDK with cross-platform UI rendering and native platform channels/plugins, while requiring separate Dart contract codegen and Dart ramp-up alongside the TypeScript stack).
 - **Scope Guard:** Detailed in `ADR-010` (`Status: Proposed`, reversible prior to Phase 9). Do **not** create a mobile monorepo or install mobile packages during Web MVP Phases 1–6.
 
 ---
