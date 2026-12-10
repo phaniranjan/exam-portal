@@ -1,19 +1,19 @@
 # Architecture Specification — Exam Portal
 
-**Version:** 1.1  
-**Status:** Draft for Review  
-**Architecture Style:** Scalable Modular Monolith with Asynchronous Background Workers
+**Version:** 1.2
+**Status:** Draft for Review
+**Architecture Style:** Scalable Modular Monolith with Asynchronous Background Workers (API-First, Multi-Client Ready)
 
 ---
 
 ## 1. Architecture Overview & Rationale
 
-Exam Portal adopts a **Modular Monolith** centered on a stateless **Next.js (App Router)** web application paired with **asynchronous Python background workers** for compute- and AI-heavy tasks (PDF rasterization, Gemini extraction, image cropping, and future OMR/OCR).
+Exam Portal adopts a **Modular Monolith** centered on a stateless **Next.js (App Router)** web application and API layer paired with **asynchronous Python background workers** for compute- and AI-heavy tasks (PDF rasterization, Gemini extraction, image cropping, and future OMR/OCR).
 
 ### Why Modular Monolith + Async Workers?
-- **No Premature Microservices:** Keeps deployment, local development, transactional scoring, and type safety simple for a small engineering team while enforcing strict internal domain boundaries.
+- **No Premature Microservices or Duplicate Backends:** Keeps deployment, local development, transactional scoring, and type safety simple for a small engineering team while serving Web today and future Android/iOS clients tomorrow through the **same backend APIs**. Do not introduce microservices or a separate FastAPI backend exclusively to support mobile clients.
 - **Independent Worker Scaling:** PDF/image/AI workloads and deadline-expiry processing run outside Next.js request lifecycles, preventing timeouts or memory spikes during student exams.
-- **Cloud-Agnostic Boundaries:** Domain logic stays pure TypeScript without cloud vendor lock-in; Supabase serves as the initial PostgreSQL/Auth/Storage candidate behind infrastructure adapters.
+- **Cloud-Agnostic Boundaries:** Domain and application logic stay pure TypeScript—independent of React, Next.js, browser APIs, and client UI—with Supabase as the initial PostgreSQL/Auth/Storage candidate behind infrastructure adapters.
 
 ---
 
@@ -21,27 +21,31 @@ Exam Portal adopts a **Modular Monolith** centered on a stateless **Next.js (App
 
 ```mermaid
 flowchart TB
-    Student["Student Browser (Mobile / Desktop)"]
+    StudentWeb["Student Web Browser (Next.js App)"]
+    MobileFuture["Future Mobile Clients (Android / iOS - Phase 9)"]
     Admin["Admin / Reviewer Browser"]
     Edge["CDN + WAF + Load Balancer"]
-    NextApp["Next.js Modular Monolith (App Router + Route Handlers)"]
-    Auth["Auth Provider (JWT / Session)"]
+    NextApp["Next.js Modular Monolith (Web SSR + API-First Route Handlers)"]
+    Auth["Auth Provider (OAuth 2.0 / OIDC + PKCE / JWT)"]
     DB[("PostgreSQL (Supabase Candidate + Pooler)")]
     ObjStore[("Object Storage (PDFs & Diagrams)")]
     Queue["Durable Job Queue"]
     PyWorker["Python Async Workers (pdf2image + Gemini)"]
     TimerWorker["Expiry & Auto-Submit Worker"]
+    PushFuture["Advisory Push Gateway (Future Phase 9)"]
 
-    Student -->|"HTTPS (Web / API)"| Edge
+    StudentWeb -->|"HTTPS (Web / API)"| Edge
+    MobileFuture -->|"Authenticated HTTPS APIs Only (No Direct DB)"| Edge
     Admin -->|"HTTPS (Admin / Review)"| Edge
     Edge --> NextApp
 
     NextApp -->|"User JWT / Session Auth"| Auth
     NextApp -->|"User-Scoped JWT & Privileged Server Queries"| DB
     NextApp -->|"Signed URLs / Uploads"| ObjStore
-    NextApp -->|"Enqueue Ingestion / Re-eval"| Queue
+    NextApp -->|"Enqueue Ingestion / Re-eval / Alerts"| Queue
 
     Queue --> PyWorker
+    Queue -.->|"Advisory Reminders & Alerts"| PushFuture
     PyWorker -->|"Fetch PDF / Store Diagrams"| ObjStore
     PyWorker -->|"Store Drafts & Job Status"| DB
     TimerWorker -->|"Idempotent Auto-Submit on Expiry"| DB
@@ -53,12 +57,12 @@ flowchart TB
 
 | Layer / Capability | `[Current]` Repository Baseline | `[Proposed]` Target Architecture |
 | :--- | :--- | :--- |
-| **Presentation** | `app/page.tsx`, `app/test/[paperId]/page.tsx`, `components/exam/*` (`TestExamClient`, `QuestionCard`, `QuestionPalette`, `TimerHeader`, `SubmitModal`, `MathText`). | Add `(student)/dashboard`, `(student)/results/[attemptId]`, and `(admin)/admin/*` route groups; render diagrams; keep components purely presentational. |
-| **Client State & Sync** | `hooks/useCBT.ts` stores full state and countdown timer in `localStorage` (`cbt_attempt_[paperId]`). | `localStorage` holds offline recovery buffer only; `useCBT` synchronizes changed responses every 10–15s (debounced) with server acknowledgements and single-tab lock. |
-| **Application / API** | `app/api/submit-test/route.ts` evaluates answers; `lib/examService.ts` fetches paper bundle with mock fallback. | Dedicated API endpoints (`/api/exams`, `/api/attempts`, `/api/attempts/[id]/sync`, `/api/attempts/[id]/submit`, `/api/results/[id]`, `/api/admin/*`) calling application use-cases. |
-| **Domain Logic** | Scoring inline in `app/api/submit-test/route.ts` and duplicated locally in `components/exam/TestExamClient.tsx`. | Pure, framework-free domain modules (`assessment/`, `attempts/`, `question-bank/`, `content-management/`) using TDD and risk-based coverage with exhaustive tests on critical business rules. |
-| **Answer-Key Security** | `questions` table holds `correct_option` & `explanation`; `lib/examService.ts` uses `select('*')` and sends keys to client props. | Answer keys isolated in `question_answer_keys` with zero public RLS access; browser never receives keys or scoring metadata before submission. |
-| **Database Access** | Direct `supabase` anon client in `lib/supabaseClient.ts`; permissive guest `user_attempts` RLS (`user_id IS NULL`). | Browser calls Next.js APIs only; Next.js uses user-scoped JWT client for student-owned reads (RLS-enforced) and `service_role` server client (`lib/supabaseServer.ts`, bypassing RLS) strictly after explicit app-layer auth/RBAC/ownership checks. |
+| **Presentation** | `app/page.tsx`, `app/test/[paperId]/page.tsx`, `components/exam/*` (`TestExamClient`, `QuestionCard`, `QuestionPalette`, `TimerHeader`, `SubmitModal`, `MathText`). | Add `(student)/dashboard`, `(student)/results/[attemptId]`, and `(admin)/admin/*` route groups; render diagrams; keep components purely presentational. Future native Android/iOS UI (`Phase 9`) consumes the same HTTP APIs (Next.js UI components are not reused natively). |
+| **Client State & Sync** | `hooks/useCBT.ts` stores full state and countdown timer in `localStorage` (`cbt_attempt_[paperId]`). | Client storage (`localStorage` on web; encrypted local storage on future mobile) acts strictly as a recovery buffer; clients follow a common incremental sync contract (`10–15s` + debounced) with server acknowledgements and session locks. |
+| **Application / API** | `app/api/submit-test/route.ts` evaluates answers; `lib/examService.ts` fetches paper bundle with mock fallback. | API-first HTTP endpoints (`/api/exams`, `/api/attempts`, `/api/attempts/[id]/sync`, `/api/attempts/[id]/submit`, `/api/results/[id]`, `/api/admin/*`) documented with OpenAPI, returning validated DTOs separate from DB models. |
+| **Domain Logic** | Scoring inline in `app/api/submit-test/route.ts` and duplicated locally in `components/exam/TestExamClient.tsx`. | Pure, framework-free domain modules (`assessment/`, `attempts/`, `question-bank/`, `content-management/`) independent of React, Next.js, and browser APIs, using TDD and risk-based coverage with exhaustive tests on critical business rules. |
+| **Answer-Key Security** | `questions` table holds `correct_option` & `explanation`; `lib/examService.ts` uses `select('*')` and sends keys to client props. | Answer keys isolated in `question_answer_keys` with zero public RLS access; clients never receive keys or scoring metadata before submission. |
+| **Database Access** | Direct `supabase` anon client in `lib/supabaseClient.ts`; permissive guest `user_attempts` RLS (`user_id IS NULL`). | Clients (web and future mobile) call HTTPS backend APIs only—never direct privileged DB access. Next.js uses user-scoped JWT clients for student-owned reads (RLS-enforced) and `service_role` server client (`lib/supabaseServer.ts`, bypassing RLS) strictly after explicit app-layer auth/RBAC/ownership checks. |
 | **Ingestion & Expiry** | Not yet implemented (`AGENTS.md` lists `/ingestion` as planned). | Standalone Python worker consuming durable queue jobs for PDF parsing, Gemini extraction, diagram cropping, plus background worker handling `TIME_EXPIRED` auto-submissions. |
 
 ---
@@ -69,61 +73,115 @@ All application code under `src/` (migrated incrementally from `lib/`, `app/`, a
 
 ```mermaid
 flowchart LR
-    P["Presentation Layer (App Router Pages, Components, Hooks)"] --> A["Application Layer (Use Cases, DTOs, Auth Guards)"]
+    P["Presentation Clients (Next.js Web / Future Android & iOS)"] --> API["API Boundary (OpenAPI Contracts & DTO Validation)"]
+    API --> A["Application Layer (Use Cases, DTOs, Auth Guards)"]
     A --> D["Domain Layer (Pure Entities, Scoring, Lifecycle Rules)"]
     A --> I["Infrastructure Layer (Repositories, Storage, Queue, Auth)"]
     I --> D
 ```
 
 ### Layer Responsibilities & Boundaries
-1. **Presentation Layer (`app/`, `components/`, `hooks/`):**
-   - Renders UI, manages local interaction state, formats KaTeX, and invokes Next.js APIs.
-   - **Rule:** Zero direct Supabase/database calls, `service_role` imports, or authoritative scoring logic in client components.
+1. **Presentation Layer (Web: `app/`, `components/`, `hooks/`; Future Mobile: Phase 9):**
+   - Renders platform-specific UI, manages local recovery buffer, formats KaTeX/math, detects network connectivity, and invokes authenticated HTTPS APIs.
+   - **Rule:** Zero direct PostgreSQL/`service_role` access or authoritative scoring/deadline logic in any web or mobile client. Next.js UI components are web-only and are not assumed reusable in native mobile apps.
 2. **Application Layer (`src/application/`):**
-   - Orchestrates use cases (`StartAttempt`, `SyncResponses`, `SubmitAttempt`, `ProcessExpiredAttempts`, `PublishPaper`, `EnqueueIngestion`, `ReEvaluateAttempts`), enforces explicit authentication, RBAC & resource ownership checks before any privileged (`service_role`) call, manages transactions/idempotency, and maps domain objects to safe DTOs.
+   - Framework-agnostic use cases (`StartAttempt`, `SyncResponses`, `SubmitAttempt`, `ProcessExpiredAttempts`, `PublishPaper`, `EnqueueIngestion`, `ReEvaluateAttempts`), enforcing explicit authentication, RBAC & resource ownership checks before any privileged (`service_role`) call, managing transactions/idempotency, and mapping domain entities to versioned API DTOs.
 3. **Domain Layer (`src/domains/`):**
-   - Pure TypeScript rules independent of Next.js and Supabase:
+   - Pure TypeScript rules completely independent of React, Next.js, browser APIs, and Supabase:
      - `examination`: Exam/paper metadata, configuration rules, section distribution.
      - `question-bank`: Public question shapes, passages, immutable versions, per-paper language display rules (`ADR-009`).
      - `assessment`: Extensible Question Type Registry (`SingleChoice` for MVP 1.0; future types including `MultipleChoice`, `TrueFalse`, `Numerical`, `Matching`) and evaluation strategies.
      - `attempts`: Attempt state machine (`CREATED -> IN_PROGRESS -> SUBMITTED -> EVALUATED`), deadline checks (zero grace period), `submission_reason` (`USER_SUBMITTED | TIME_EXPIRED`), and session conflict validation.
      - `results`: Immutable evaluation revisions (`attempt_evaluations` + per-question `attempt_evaluation_items`), score aggregation, subject/topic analytics, traced re-evaluation snapshots.
      - `content-management`: Draft review workflow, four-eyes validation (`preparer !== reviewer`), immutable publishing rules.
-     - `identity`: Role permissions and guardian-consent domain rules.
+     - `identity`: Role permissions, device/session revocation policies, and guardian-consent domain rules.
 4. **Infrastructure Layer (`src/infrastructure/`):**
-   - Implements repository interfaces against PostgreSQL/Supabase (separating user-scoped JWT clients from privileged `service_role` server clients), object storage adapters (signed URLs), job queue publisher, structured logging/metrics, and rate limiting.
+   - Implements repository interfaces against PostgreSQL/Supabase (separating user-scoped JWT clients from privileged `service_role` server clients), object storage adapters (short-lived signed URLs), job queue publisher, push notification dispatchers (future), structured logging/metrics, and rate limiting.
 
 ---
 
-## 5. Key Runtime Flows
+## 5. API-First Architecture & Client Boundaries (`ADR-010`)
 
-### 5.1 Question Delivery & Answer-Key Protection (`SEC-001` / `FR-011`)
-1. Student requests `GET /api/papers/[paperVersionId]` (or RSC loads via application service).
+### 5.1 API Contracts, DTOs & Versioning
+- **OpenAPI (HTTP API Contract):** Defines backend HTTP endpoints (`/api/*`), HTTP methods, authentication and RBAC requirements, endpoint-level request/response DTOs, and standard structured error responses (`{ error: { code, message, details?, requestId } }`) across Web and future Android/iOS clients.
+- **JSON Schema (Reusable Payload Structures):** Defines reusable question, response, extraction, and shared domain payload structures referenced by OpenAPI definitions—complementing OpenAPI rather than serving as a competing source of truth.
+- **Generated Client Types:** Client types (`TypeScript` for Web and React Native; target-language types such as `Dart` if an alternative mobile stack is chosen) are generated or derived from the relevant OpenAPI and JSON Schema contracts alongside suitable pure non-UI utilities (validators, formatters, type guards).
+- **DTO Separation:** API request/response DTOs are strictly separated from PostgreSQL database row models so internal schema evolutions (such as `attempt_evaluations` or `question_answer_keys`) do not leak internal columns or break clients.
+- **Request Validation & Standard Error Format:** Every API handler validates inputs strictly against schema (returning `400`/`422` validation details), enforces authentication (`401`) and RBAC/ownership (`403`), and returns consistent structured errors (`{ error: { code, message, details?, requestId } }`).
+- **Compatibility & Versioning Principles:** Maintain backward-compatible additive changes (optional fields) across existing routes. Avoid premature URI versioning (`/api/v2/...`) until breaking contract changes genuinely justify parallel version maintenance.
+
+### 5.2 Shared Backend Capabilities vs. Client Responsibilities
+
+| Responsibility Area | Shared Backend (`Next.js API + Workers`) — Authoritative | Client (`Web` / Future `Android & iOS`) — Non-Authoritative |
+| :--- | :--- | :--- |
+| **Identity & Auth Sessions** | OAuth 2.0 / OIDC verification, RBAC, access/refresh token lifecycle, device/session revocation. | PKCE login flow, secure token storage (`HTTP-only cookies` on Web; `Keystore`/`Keychain` on Mobile). |
+| **Exams & Content** | Exam catalog, permitted languages (`ADR-009`), immutable paper/question versions, signed media URLs. | Fetching & rendering paper payloads, platform-native navigation & accessibility. |
+| **Exam Timing & State** | Attempt creation, `started_at`/`expires_at` (UTC), `now >= expires_at` deadline enforcement, `TIME_EXPIRED` sweep. | Display-only countdown timer synchronized to server offset; network connectivity detection. |
+| **Attempt Sessions & Sync** | `active_session_token` attempt lock (`409`), version checks, idempotency, durable persistence, acks. | Local recovery buffer (`localStorage` on Web; encrypted store on Mobile) for unsynced deltas. |
+| **Scoring & Results** | Answer validation, negative marking, `attempt_evaluations` revision history, analytics. | Rendering post-evaluation scorecard, review explanations, and history. |
+| **Media & Notifications** | Signed upload URL generation, AV/magic-byte checks, enqueueing advisory push alerts. | Camera/document capture & upload (`Phase 8+`), handling advisory push notifications. |
+
+---
+
+## 6. Key Runtime Flows
+
+### 6.1 Question Delivery & Answer-Key Protection (`SEC-001` / `FR-011`)
+1. Client (web or mobile) requests `GET /api/papers/[paperVersionId]` (or web RSC loads via application service).
 2. Application layer queries **only public question projection** (`question_versions` + `passages` + `diagrams`) excluding `question_answer_keys`.
-3. Published paper payload is immutable and cacheable at CDN/application cache (`< 1 MB` compressed JSON excluding diagram images, `NFR-003`).
-4. Diagrams are served via short-lived signed URLs or immutable versioned CDN URLs from Object Storage.
+3. Published paper payload is immutable, compact (`< 1 MB` compressed JSON excluding media, `NFR-003`), and cacheable at CDN/application cache.
+4. Diagram images are served via short-lived signed URLs or immutable versioned CDN URLs from Object Storage.
 
-### 5.2 Attempt Lifecycle, Expiry & Response Synchronization (`FR-007`, `FR-008`, `FR-009`, `FR-010`)
+### 6.2 Attempt Lifecycle & Common Cross-Client Synchronization Contract (`FR-007`, `FR-008`, `FR-009`, `FR-010`)
 
 ```mermaid
 stateDiagram-v2
     [*] --> CREATED: "POST /api/attempts"
-    CREATED --> IN_PROGRESS: "Session initialized with expires_at"
-    IN_PROGRESS --> IN_PROGRESS: "PATCH /api/attempts/[id]/sync (10-15s / debounced)"
+    CREATED --> IN_PROGRESS: "Session initialized with expires_at (UTC)"
+    IN_PROGRESS --> IN_PROGRESS: "PATCH /api/attempts/[id]/sync (debounced + 10-15s)"
     IN_PROGRESS --> SUBMITTED: "Manual submit (now < expires_at: USER_SUBMITTED) or Deadline reached/passed (now >= expires_at: TIME_EXPIRED)"
     SUBMITTED --> EVALUATED: "Transactional evaluation creates attempt_evaluations revision"
     EVALUATED --> [*]
 ```
 
-- **Server-Authoritative Deadline (Zero Grace Period):** Server computes `expires_at = started_at + duration_minutes` (or scheduled exam end window, whichever is earlier) using the server's authoritative UTC clock. Browser countdown is display-only (`now` offset synced from server). There is **no grace period** on expiry.
-- **Expiry as an Auto-Submit Event:** When `now >= expires_at` (including at the exact `expires_at` boundary), any late client submit or the background expiry worker transitions `IN_PROGRESS -> SUBMITTED` with `submission_reason = TIME_EXPIRED`, using the **last successfully synchronized responses** even when the student's browser is closed. Only requests arriving strictly when `now < expires_at` qualify as `USER_SUBMITTED`.
-- **Concurrency-Safe & Idempotent Submission:** Submission and expiry workers acquire a row lock (`SELECT ... FOR UPDATE`) and perform an atomic conditional transition (`WHERE status = 'IN_PROGRESS'`). Idempotency keys are scoped uniquely per `(attempt_id, submit_idempotency_key)` (with canonical `request_hash`): a retry with the same key and payload returns the existing evaluated result (`200 OK`) without creating a second evaluation, while reusing the same key with a different payload is rejected (`422` / `409`). If a manual submit and background expiry sweep collide, only one transitions the attempt to `SUBMITTED`.
-- **Multi-Tab Session Lock:** `StartAttempt` issues an `active_session_token` stored on the attempt and client session. Syncing with a stale token returns `409 Conflict`, preventing silent overwrite across tabs.
-- **Debounced Incremental Sync:** Client buffers unsynced edits locally (`localStorage` recovery buffer) and dispatches `PATCH /api/attempts/[id]/sync` on a short debounce + 10–15s heartbeat with `{ clientVersion, idempotencyKey, changes }`. Only server-acknowledged changes are shown as saved.
+#### Common Web & Mobile Sync Rules
+- **Server-Authoritative Deadline (Zero Grace Period):** Server computes `expires_at = started_at + duration_minutes` (or scheduled exam end window, whichever is earlier) using the server's authoritative UTC clock. Browser and mobile timers are display-only (`now` offset synced from server). When `now >= expires_at` (including at the exact `expires_at` boundary), offline activity never extends the deadline or grants a grace period: sync requests are rejected, and any late submit or the background expiry worker transitions `IN_PROGRESS -> SUBMITTED` with `submission_reason = TIME_EXPIRED` using the **last successfully synchronized responses**.
+- **Authoritative Acknowledgements & Recovery Buffer:** Clients may retain unsynced changed responses locally (`localStorage` on Web; device-local encrypted storage on Mobile) during network drops or app restarts, but **responses never acknowledged by the backend must not be presented as server-persisted answers** (UI shows `"Pending sync"` / `"Offline"` until server ack).
+- **Version Checks, Idempotency & Concurrency:** Sync requests (`PATCH /api/attempts/[id]/sync`) carry `{ activeSessionToken, clientVersion, idempotencyKey, changes }`. Idempotency keys are scoped uniquely per `(attempt_id, sync_idempotency_key)` and `(attempt_id, submit_idempotency_key)` with a canonical `request_hash`: matching retries return the stored ack/result (`200 OK`) without creating a second evaluation, while reusing a key with a mismatched payload returns `422` / `409`. Submission/expiry locks the attempt row (`FOR UPDATE`) and executes `WHERE status = 'IN_PROGRESS'`.
+- **Separated Auth/Device Sessions vs. Examination Attempt Sessions:**
+  - **Authentication / Device Session:** Identifies the authenticated user and device, manages access/refresh tokens, and supports logout and remote device/session revocation (preventing revoked devices from making further authenticated API calls).
+  - **Examination Attempt Session (`active_session_token`, `ADR-004`):** Controls synchronization ownership for a specific attempt, prevents stale tabs or devices from overwriting newer responses (`409 Conflict` for stale tokens), and supports explicit attempt-session takeover with audit history (`TAB_TAKEOVER`).
+  - Remote device revocation never silently rewrites, extends, or bypasses an examination attempt's server-authoritative UTC deadline (`now >= expires_at`), zero grace period, idempotency rules, or automatic submission (`TIME_EXPIRED`) of the last successfully synchronized answers.
+
+#### Synchronization Failure Scenarios Matrix
+
+| Failure Scenario | Expected Client & Backend Behavior |
+| :--- | :--- |
+| **Network loss during response sync** | Changed answers stay queued in the local recovery buffer with `"Pending sync"` state; client retries with backoff on reconnect using the same `sync_idempotency_key`. |
+| **Browser refresh or mobile app crash & restart** | Client reloads server-acknowledged state (`GET /api/attempts/[id]`), merges any unacknowledged local edits if `now < expires_at`, and resumes syncing (or displays finalized result if `TIME_EXPIRED` already occurred). |
+| **Duplicate synchronization requests** | Backend detects existing `(attempt_id, sync_idempotency_key)` with matching `request_hash` and returns the original `200 OK` server ack idempotently without duplicate mutations. |
+| **Delayed acknowledgements** | Client tracks monotonic `clientVersion` / pending queue IDs; late acks confirm only the matching batch version without overwriting newer local edits made afterward. |
+| **Multiple devices or browser tabs** | Server rejects requests carrying a superseded `active_session_token` with `409 Conflict`, preventing silent overwrite and prompting explicit session takeover or exit. |
+| **Deadline reached while offline (`now >= expires_at`)** | Background expiry worker transitions the attempt to `SUBMITTED` (`TIME_EXPIRED`) using the last server-acknowledged answers. When the client reconnects, sync/submit is rejected as past deadline (or returns the already-evaluated result) and un-synced offline changes are discarded from scoring. |
+| **Submission retry after network timeout** | Client retries `POST /api/attempts/[id]/submit` with the same `submit_idempotency_key` and payload; backend returns the single persisted `attempt_evaluations` result (`200 OK`) without creating a duplicate evaluation. |
 
 ---
 
-## 6. Caching, Storage & Deployment Topology
+## 7. Future Notifications & Device Capabilities Extension Points (`Phase 8–9`)
+
+- **Push Notification Events (Advisory Only):** Examination schedule reminders, result availability (`attempt_evaluations` ready), account/security alerts (new device login, password/guardian change), and remote session/device revocation signals. **Push notifications must never be authoritative for examination timing, automatic submission, or deadline enforcement.**
+- **Device Capabilities:** Platform-native camera/gallery integration for future paper-based answer sheet uploads (`Phase 8`), uploading strictly via backend-issued short-lived signed URLs rather than direct storage credentials.
+
+---
+
+## 8. Future Mobile Technology Direction (`ADR-010`)
+
+- **Preferred Candidate:** **React Native with Expo** (`TypeScript` continuity with Next.js, shared OpenAPI/JSON Schema generated types and pure non-UI utilities, mature native Keystore/Keychain, offline storage, push, and accessibility bindings).
+- **Alternative:** **Flutter** (cohesive Dart SDK with cross-platform UI rendering and native platform channels/plugins, while requiring separate Dart contract codegen and Dart ramp-up alongside the TypeScript stack).
+- **Scope Guard:** Detailed in `ADR-010` (`Status: Proposed`, reversible prior to Phase 9). Do **not** create a mobile monorepo or install mobile packages during Web MVP Phases 1–6.
+
+---
+
+## 9. Caching, Storage & Deployment Topology
 
 ### Caching Strategy
 - **Public Catalog & Immutable Published Papers:** Cacheable via Next.js `"use cache"` / CDN edge cache keyed by `paper_version_id` (zero invalidation bugs because published versions are immutable per `ADR-005`).
@@ -140,18 +198,19 @@ stateDiagram-v2
 
 ---
 
-## 7. Observability & Error Handling
+## 10. Observability & Error Handling
 
-- **Structured Logging:** JSON logs with `requestId`, `userId` (pseudonymized for students), `attemptId`, `paperVersionId`, `evaluationRevision`, and `jobId`; zero PII or answer keys in logs.
-- **Tracing & Metrics:** OpenTelemetry instrumentation tracking API p95 latency (`Dashboard < 500 ms`, `First Question < 2 s`), sync failure rates, submission burst queue depth, DB pool saturation, and worker job failures.
-- **Error Handling:** Typed domain errors (`AttemptExpiredError`, `SessionConflictError`, `UnauthorizedActionError`) mapped consistently to HTTP status codes (`400`, `401`, `403`, `409`, `422`, `429`, `500`) with safe student-friendly messages.
+- **Structured Logging:** JSON logs with `requestId`, `clientPlatform` (`web | android | ios`), `userId` (pseudonymized for students), `attemptId`, `paperVersionId`, `evaluationRevision`, and `jobId`; zero PII, auth tokens, or answer keys in logs.
+- **Tracing & Metrics:** OpenTelemetry instrumentation tracking API p95 latency (`Dashboard < 500 ms`, `First Question < 2 s`), sync failure rates, `409` session conflict rates, submission burst queue depth, DB pool saturation, and worker job failures.
+- **Error Handling:** Typed domain errors (`AttemptExpiredError`, `SessionConflictError`, `IdempotencyKeyConflictError`, `UnauthorizedActionError`) mapped consistently to HTTP status codes (`400`, `401`, `403`, `409`, `422`, `429`, `500`) across all clients.
 
 ---
 
-## 8. Open Decisions
+## 11. Open Decisions
 
 | ID | Topic | Open Question |
 | :--- | :--- | :--- |
 | **OD-ARCH-01** | **Next.js Hosting Model** | Managed Next.js serverless hosting vs. containerized deployment considering connection pooling during submission bursts (`ADR-008`). |
 | **OD-ARCH-02** | **Queue Technology** | PostgreSQL-backed queue (`pgmq` / `SKIP LOCKED` job table) for MVP vs. dedicated broker (Cloud Tasks / SQS / Redis BullMQ) prior to Phase 5 (`ADR-007`). |
 | **OD-ARCH-03** | **Repository Refactoring Cadence** | Whether to introduce `src/domains/` immediately in Phase 1 or reorganize inside `lib/domains/` before migrating routes into `(student)` / `(admin)` route groups. |
+| **OD-ARCH-04** | **OpenAPI Generation Workflow** | Code-first OpenAPI generation from Zod/TypeScript route schemas vs. spec-first OpenAPI YAML driving server validation and client SDK generation (`ADR-010`). |

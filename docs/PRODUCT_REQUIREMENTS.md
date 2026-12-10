@@ -1,9 +1,9 @@
 # Product Requirements Document (PRD) — Exam Portal
 
-**Version:** 1.1  
-**Status:** Draft for Review  
-**Target Release (MVP 1.0):** AISSEE – Class 6 & Class 9 (Single-Choice MCQ)  
-**Future Expansion:** JNVST (Class 6 & Class 9), additional question types, and paper-based evaluation
+**Version:** 1.2
+**Status:** Draft for Review
+**Target Release (MVP 1.0):** AISSEE – Class 6 & Class 9 (Responsive Web, Single-Choice MCQ)
+**Future Expansion:** JNVST (Class 6 & Class 9), additional question types, paper-based evaluation, and Android/iOS mobile applications (`Phase 9`)
 
 ---
 
@@ -44,7 +44,7 @@
 - **`[Proposed]` MVP 1.0 Operational / Admin & Ingestion Capabilities (Phases 3–4, required to operate MVP 1.0):**
   - RBAC-protected Admin & Review portal, immutable question/paper versioning, answer-key revisions with audited evaluation history, and asynchronous Python/Gemini PDF ingestion with mandatory human verification and four-eyes approval.
 - **`[Future]` Post-MVP Expansion (Phases 7–9):**
-  - JNVST Class 6 & 9, Multiple Correct MCQ and additional question types (Numerical, True/False, Fill in the Blanks, Match the Following, Assertion/Reason, Descriptive), bilingual English/Hindi papers, printable papers + OMR/handwritten upload evaluation, parent portal, and native mobile apps.
+  - JNVST Class 6 & 9, Multiple Correct MCQ and additional question types (Numerical, True/False, Fill in the Blanks, Match the Following, Assertion/Reason, Descriptive), bilingual English/Hindi papers, printable papers + OMR/handwritten upload evaluation, parent portal, and native/mobile Android and iOS clients consuming the same backend APIs.
 
 ---
 
@@ -101,7 +101,8 @@
 | :--- | :--- | :--- |
 | **FR-021** | **JNVST, Multiple Correct MCQ & Additional Question Types:** Full JNVST Class 6 & 9 papers, Multiple Correct MCQ, True/False, Numerical, Fill in the Blanks, Match the Following, Assertion/Reason, and bilingual English/Hindi rendering. | Phase 7 |
 | **FR-022** | **Paper-Based Assessment (OMR & Handwriting):** Printable papers, scanned OMR sheet parsing, OCR + AI-assisted handwritten evaluation with advisory confidence scores and human review. | Phase 8 |
-| **FR-023** | **Parent/Guardian Portal & Mobile Apps:** Guardian consent management, progress view, native Android/iOS clients. | Phases 8–9 |
+| **FR-023** | **Parent/Guardian Portal & Mobile Clients (Android/iOS):** Guardian consent management, progress view, and Android/iOS applications consuming the shared API-first backend (`ADR-010`) with offline recovery sync and device/session management. | Phase 9 |
+| **FR-024** | **Advisory Push Notifications:** Exam schedule reminders, result availability alerts, account/security alerts, and device revocation signals (never authoritative for timing, submission, or deadlines). | Phase 9 |
 
 ---
 
@@ -111,13 +112,13 @@
 | :--- | :--- | :--- |
 | **NFR-001** | **Latency — Dashboard** | Dashboard API p95 response time `< 500 ms`. |
 | **NFR-002** | **Latency — Test Start & Navigation** | First question available p95 `< 2 s`; in-test question navigation p95 `< 200 ms` once question bundle is loaded locally. |
-| **NFR-003** | **Payload Efficiency** | Initial paper question payload `< 1 MB` compressed (excluding binary diagram/image assets). |
+| **NFR-003** | **Payload & Bandwidth Efficiency** | Initial paper question payload `< 1 MB` compressed (excluding binary diagram/image assets); delta-only response sync and compact DTOs suitable for low-bandwidth mobile networks. |
 | **NFR-004** | **Availability** | `99.9%` monthly uptime; `99.95%` availability during scheduled examination windows. |
 | **NFR-005** | **Durability & Consistency** | Zero loss of server-acknowledged responses; submission and deadline-expiry operations must be idempotent, concurrency-safe, and transactionally consistent. |
 | **NFR-006** | **Scalability** | Stateless Next.js application tier; initial production validated for **500 concurrent students**, architected for progression to **5,000+ concurrent sessions** and **100,000 registered students** (measured separately via load tests). |
 | **NFR-007** | **Security** | Zero pre-submission answer-key leakage; application-level auth/RBAC/ownership checks on all privileged (`service_role`) operations plus PostgreSQL RLS defense-in-depth; no `service_role` keys in browser bundles; rate-limited endpoints. |
-| **NFR-008** | **Child Privacy & Ad-Free** | Data minimization, zero ads, no behavioral/ad tracking, parental consent & legal review mandatory blockers prior to production launch. |
-| **NFR-009** | **Accessibility & Responsiveness** | Usable on mobile, tablet, and desktop screens (360px+); keyboard-accessible options, sufficient color contrast, and screen-reader labels (not relying on color alone in Question Palette). |
+| **NFR-008** | **Child Privacy & Ad-Free (All Platforms)** | Data minimization, zero ads, no behavioral/ad tracking across Web and future Android/iOS clients; parental consent & legal review mandatory blockers prior to production launch. |
+| **NFR-009** | **Accessibility & Responsiveness** | Usable on mobile, tablet, and desktop screens (360px+) and future native mobile apps (TalkBack/VoiceOver); keyboard-accessible options, sufficient color contrast, and screen-reader labels (not relying on color alone in Question Palette). |
 | **NFR-010** | **Multilingual Readiness** | UTF-8 storage and per-paper configurable language display (`ENGLISH_ONLY`, `REGIONAL_ONLY`, or `BILINGUAL`) subject to official exam rules (`ADR-009`), supporting English & Hindi initially without schema rewrites. |
 
 ---

@@ -1,8 +1,8 @@
 # Implementation Roadmap — Exam Portal
 
-**Version:** 1.1  
-**Status:** Draft for Review  
-**Strategy:** Incremental 9-Phase Delivery (Preserving Existing Working Baseline)
+**Version:** 1.2
+**Status:** Draft for Review
+**Strategy:** Incremental 9-Phase Delivery (Preserving Existing Working Baseline; Mobile Deferred to Phase 9)
 
 ---
 
@@ -21,7 +21,7 @@ flowchart LR
 ```
 
 ### MVP 1.0 Scope Distinction
-- **Student-Facing MVP (`Phases 1–2`):** Student authentication, `/dashboard` paper discovery, single-choice MCQ exam & practice modes, durable CBT with server-authoritative timing (`TIME_EXPIRED` auto-submission, zero grace period), diagram support, and persistent `/results/[attemptId]`.
+- **Student-Facing MVP (`Phases 1–2`):** Responsive web application only (student authentication, `/dashboard` paper discovery, single-choice MCQ exam & practice modes, durable CBT with server-authoritative timing `TIME_EXPIRED`, diagram support, and persistent `/results/[attemptId]`). Android and iOS applications are **explicitly excluded from MVP 1.0**.
 - **Operational MVP Prerequisites (`Phases 3–4`):** Admin portal, immutable question/paper versioning, evaluation revision history, and Python/Gemini PDF ingestion with mandatory human review and four-eyes approval—required to populate and operate MVP 1.0 cleanly prior to `Phases 5–6` validation and launch.
 
 ---
@@ -96,9 +96,18 @@ flowchart LR
 - **Objective:** Support hybrid paper-based testing (`FR-022`).
 - **Deliverables:** Printable question papers + standardized OMR templates, upload portal, Python OMR bubble recognition, OCR + AI-assisted handwritten evaluation with advisory confidence scores and human review queue.
 
-### Phase 9 — Scaling & Ecosystem Expansion
-- **Objective:** Scale progressively toward **100,000 registered students** and **5,000+ concurrent sessions**.
-- **Deliverables:** Read replicas / Redis caching layer, horizontal autoscaling validated by progressive load tests (`2,000 -> 5,000+` concurrent sessions), Parent/Guardian progress portal (`FR-023`), and native Android/iOS mobile clients.
+### Phase 9 — Scaling, Ecosystem Expansion & Mobile Applications (Android & iOS)
+- **Objective:** Scale progressively toward **100,000 registered students** and **5,000+ concurrent sessions**, introduce the Parent/Guardian portal, and deliver native/mobile Android and iOS clients on top of the existing API-first backend (`ADR-010`).
+- **Dependencies:** Production web platform (`Phases 1–6`) validated; OpenAPI/JSON Schema contracts finalized across all student endpoints.
+- **Deliverables:**
+  - **Platform Scaling & Parent Portal:** Read replicas / Redis caching layer, horizontal autoscaling validated by progressive load tests (`2,000 -> 5,000+` concurrent sessions), and Parent/Guardian progress portal (`FR-023`).
+  - **API Contract Validation:** Automated OpenAPI & JSON Schema contract verification with generated TypeScript DTOs for multi-client parity (without creating a separate mobile backend).
+  - **Android & iOS Application Development (`ADR-010`):** Build Android and iOS student apps (preferred candidate: React Native with Expo; alternative: Flutter) sharing backend APIs, contracts, and non-UI utilities only.
+  - **Mobile Auth & Device Security:** OAuth 2.0 / OIDC + PKCE login, Android Keystore / iOS Keychain token storage, device/session management, and remote revocation (`SEC-012`).
+  - **Mobile Offline Response Sync:** Encrypted local recovery buffer, delta synchronization, server ack tracking, `409` multi-device conflict handling, and `now >= expires_at` enforcement.
+  - **Advisory Push Notifications & Accessibility:** Reminders, result alerts, and security/revocation alerts (`FR-024`, never authoritative for deadlines), plus mobile screen-reader (TalkBack/VoiceOver) accessibility (`NFR-009`).
+  - **Mobile QA Gates:** Physical/emulator Android & iOS device matrix testing, binary secret-scan & mobile security testing, and low-bandwidth (`3G` / packet-loss) performance testing.
+- **Exit Criteria:** OpenAPI contract tests green; Android & iOS apps pass offline/sync, security, accessibility, and 5,000+ concurrent load gates without relaxing any server-authoritative rules.
 
 ---
 
