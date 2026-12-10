@@ -1,20 +1,31 @@
-# AGENTS.md - Exam Portal MVP
+# AGENTS.md - Exam Portal
 
 ## Overview
-A fast, clean examination portal for AISSEE (Sainik School) and JNVST (Navodaya) entrance exams (Class 6 & 9).
-- Frontend: Next.js 15 (App Router), TypeScript, Tailwind CSS, Lucide Icons, KaTeX (for math notation).
-- Backend / DB: PostgreSQL via Supabase (`@supabase/supabase-js`), Next.js Route Handlers.
-- Ingestion: Python 3 (`pdf2image`, `psycopg2-binary`, `google-genai`).
+A scalable, distraction-free examination portal for **AISSEE** (Sainik School) and **JNVST** (Navodaya) entrance exams (Class 6 & 9), built as a modular monolith with asynchronous Python workers.
+- **Frontend:** Next.js App Router (`next@16.4.2`, React 19), TypeScript, Tailwind CSS v4, Lucide Icons, KaTeX (math notation).
+- **Backend / DB:** PostgreSQL via Supabase (`@supabase/supabase-js`), Next.js Route Handlers.
+- **Ingestion (Planned):** Python 3 workers (`pdf2image`, `psycopg2-binary`, `google-genai`).
 
 ## Directory Layout
-- `/app`: Pages (`/dashboard`, `/test/[paperId]`, `/results/[attemptId]`) and API routes.
-- `/components/exam`: QuestionCard, QuestionPalette, TimerHeader, SubmitModal.
-- `/lib`: Supabase client, test store / state, scoring helpers.
+- `/app`: App Router pages (`/`, `/test/[paperId]`; planned `/dashboard`, `/results/[attemptId]`, `/admin/*`) and API routes (`/api/submit-test`).
+- `/components/exam`: `QuestionCard`, `QuestionPalette`, `TimerHeader`, `SubmitModal`, `MathText`, `TestExamClient`.
+- `/hooks`: Client CBT state hooks (`useCBT.ts`).
+- `/lib`: Supabase client, data access (`examService.ts`), mock fixtures (`mockData.ts`), utilities.
+- `/src`: Target modular domain/application/infrastructure layers (migrated incrementally).
 - `/types`: TypeScript interfaces (`database.ts`).
-- `/ingestion`: Python parsing scripts.
+- `/supabase`: SQL migrations (`migrations/`) and seed scripts (`seed.sql`).
+- `/ingestion`: Planned Python PDF/Gemini extraction workers.
+- `/docs`: Product requirements, architecture, database design, security, roadmap, test strategy, ingestion design, and ADRs (`docs/decisions/`).
 
-## Rules
-- CBT test state must save to `localStorage` to survive refreshes.
-- Zero ads inside active exam sessions.
-- Keep the interface clean and responsive for students aged 10–14.
-- Always use the WSL / bash terminal to execute commands. Do not use Windows PowerShell or CMD.
+## Mandatory Engineering Rules for AI Agents
+1. **Read Design Docs First:** Before implementing any feature or fix, review `docs/PRODUCT_REQUIREMENTS.md`, `docs/ARCHITECTURE.md`, `docs/DATABASE_DESIGN.md`, `docs/SECURITY.md`, `docs/IMPLEMENTATION_ROADMAP.md`, `docs/TEST_STRATEGY.md`, and relevant ADRs under `docs/decisions/`.
+2. **Respect Architecture Boundaries:** Keep Presentation (`app/`, `components/`, `hooks/`), Application, Domain, and Infrastructure layers cleanly separated. Never put business logic or privileged database access inside client components.
+3. **TDD Is Mandatory for Domain Logic:** Write failing tests first for scoring, attempt lifecycle, validation, and evaluators before implementing changes. Keep domain logic pure and independently testable.
+4. **Incremental Changes & Compatibility:** Do not perform unnecessary rewrites. Preserve existing working functionality and backward compatibility through small, focused, reviewable PRs.
+5. **Never Expose Answer Keys Early:** `correct_option`, answer-key payloads, and scoring metadata must never be sent to client components or public APIs before an attempt is submitted/evaluated.
+6. **Server-Authoritative Timing & Scoring:** Never trust browser clocks, client-calculated timestamps, or client-side scoring. Use server-authoritative `started_at` / `expires_at` deadlines, idempotent submission, and server-side evaluation.
+7. **Resilient CBT State:** Maintain `localStorage` as an offline/refresh recovery buffer alongside server-acknowledged response synchronization.
+8. **Student Safety & UX (Ages 10–14):** Zero ads and zero behavioral tracking anywhere on the portal, especially during active exam sessions. Keep the UI clean, accessible, and responsive.
+9. **Keep ADRs Current:** Update or add an ADR in `docs/decisions/` whenever an architectural or schema decision changes, without marking unresolved choices as Accepted.
+10. **Run Quality Gates Before Completion:** Always execute `npx tsc --noEmit`, `npm run lint`, unit/integration tests (once configured), and `npm run build` before marking work complete.
+11. **Terminal Environment:** Always use the WSL / bash terminal to execute commands. Do not use Windows PowerShell or CMD.
