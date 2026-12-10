@@ -1,8 +1,8 @@
 # Test Strategy & Quality Assurance — Exam Portal
 
-**Version:** 1.2
+**Version:** 1.3
 **Status:** Draft for Review
-**Methodology:** Test-Driven Development (TDD) with Risk-Based Coverage (Web MVP & Future Multi-Client Readiness)
+**Methodology:** Test-Driven Development (TDD) with Risk-Based Coverage (Web MVP, Question Bank/Mock Generation & Future Multi-Client Readiness)
 
 ---
 
@@ -22,6 +22,7 @@ Rather than chasing an artificial universal `100%` line-coverage metric across U
   - Debounced response synchronization, version ordering, and server acknowledgements.
   - Authentication, RBAC, ownership checks on `service_role` operations, and PostgreSQL RLS enforcement.
   - Concurrency-safe, idempotent submission (including simultaneous manual submit vs. background expiry races).
+  - Historical paper immutability, exam/class pool isolation, fail-closed mock blueprint generation, and question-version traceability.
 - **Targeted / Risk-Based Coverage:** UI component rendering, navigation ergonomics, and non-critical display helpers.
 
 ### Current Repository Status (No CI or Test Runner Configured Yet)
@@ -34,7 +35,7 @@ Rather than chasing an artificial universal `100%` line-coverage metric across U
 ### 2.1 Unit Tests (`Vitest` — Planned Phase 1)
 - **Assessment Domain:** Single-choice MCQ evaluator (MVP 1.0) and future question-type evaluators (`Phase 7+`), positive/negative marking, `0` score floor, zero max-marks guards, section/topic breakdown calculations.
 - **Attempt Lifecycle Domain:** State transitions (`CREATED -> IN_PROGRESS -> SUBMITTED -> EVALUATED`), `submission_reason` (`USER_SUBMITTED | TIME_EXPIRED`), exact `now >= expires_at` server UTC boundary (zero grace period), session token conflict checks, evaluation revision creation.
-- **Sync & Validation:** Debounced diff batching, version ordering, idempotency key handling, Zod/JSON schema validation, `MathText` KaTeX parsing safety (`trust: false`).
+- **Sync, Blueprint & Validation:** Debounced diff batching, version ordering, idempotency key handling, Zod/JSON schema validation, `MathText` KaTeX parsing safety (`trust: false`), blueprint subject/topic/subtopic/difficulty distribution validation (non-hardcoded), fail-closed shortfall errors, within-paper duplicate prevention, and deterministic seeded generation reproducibility.
 
 ### 2.2 API, Contract & Integration Tests (`Vitest` + Local/Staging Supabase — Planned Phase 1–2)
 - **OpenAPI & JSON Schema Contract Tests:** Validate HTTP endpoints, auth requirements, endpoint DTOs (independent of DB row models), and error responses against OpenAPI, and validate shared question, response, and extraction payload structures against JSON Schema so Web and future Android/iOS clients stay strictly compatible.
@@ -42,18 +43,28 @@ Rather than chasing an artificial universal `100%` line-coverage metric across U
 - `PATCH /api/attempts/[id]/sync`: Persists changed responses with acknowledgement; enforces `(attempt_id, idempotency_key)` + `request_hash` checks; rejects already-submitted attempts, post-deadline edits (`now >= expires_at`), and stale `active_session_token` (`409`).
 - `POST /api/attempts/[id]/submit` & Expiry Worker: Transactionally scores against `question_answer_keys`, writes `attempt_evaluations` (`evaluation_revision = 1`) + per-question `attempt_evaluation_items` (`question_version_id` + `answer_key` revision), verifies retries with matching `(attempt_id, idempotencyKey)` + `request_hash` return the identical result without creating a second evaluation, and verifies reusing the same key with a different payload is rejected (`422` / `409`).
 - `GET /api/papers/[id]` & `GET /api/results/[attemptId]`: Verifies `correct_option` and `explanation` are **never** present prior to evaluation and **only** visible to the owning student afterward; verifies approved answer-key edits do **not** auto-mutate historical evaluations and explicit policy-approved re-evaluation preserves revision `1` while adding revision `2`.
+- **Historical Bank & Mock Generator APIs (`Phase 3`):**
+  - Verifies `draft`, `in_review`, `rejected`, and unreleased `approved` `question_versions` are strictly excluded from student-facing mock generation (`status = 'published'` only), while privileged `ADMIN_PREVIEW` workflows never leak to student endpoints.
+  - Verifies strict `exam_id` and `target_class` pool isolation (AISSEE vs. JNVST; Class 6 vs. Class 9) unless explicitly configured.
+  - Verifies logical-question (`question_id`) recency avoidance across revised versions, explicit wrong-answer repeat opt-in, and fail-closed bucket shortfall errors without silent constraint relaxation.
+  - Verifies option shuffling rules: historical papers never shuffle; shuffled mocks store exact per-attempt displayed `option_id` sequences (`user_attempts.question_option_orders`), score by canonical `option_id` (not position), and reconstruct exact displayed order in Review Mode.
+  - Verifies draft generated papers can be discarded/regenerated (new run/version), while `published` or attempt-linked paper versions (and historical papers) are strictly immutable.
+  - Verifies question-version provenance & classification snapshots (immutable on `question_versions` regardless of parent `questions` changes) and traceability from `attempt_evaluation_items` back to `question_version_id` and source document/year.
 
 ### 2.3 Database & RLS Verification Tests (Planned Phase 1–3)
 - Execute queries directly with `anon` and `authenticated` (Student A vs. Student B) JWTs against PostgreSQL:
   - Student A cannot `SELECT`, `INSERT`, or `UPDATE` Student B's `user_attempts`, `attempt_responses`, `attempt_evaluations`, or `attempt_evaluation_items`.
   - Neither `anon` nor `authenticated` student roles can `SELECT` from `question_answer_keys` or unpublished `test_paper_versions`.
   - Verify `service_role` routes explicitly reject unauthorized/cross-tenant callers at the application layer before executing privileged queries.
-  - Four-eyes SQL `CHECK` constraint rejects `test_paper_versions` and `question_answer_keys` revisions where `prepared_by = approved_by`.
+  - **Four-Eyes & Question-Bank Constraints:** Four-eyes SQL `CHECK` constraint rejects `test_paper_versions` and `question_answer_keys` revisions where `prepared_by = approved_by`; `UNIQUE (paper_version_id, question_id)` blocks duplicate logical questions (even across different versions) in generated papers; scoped `source_documents` checksum index & constraint handle byte-identical uploads without assuming checksum = unique paper.
 
 ### 2.4 Python Worker Tests (`pytest` under `ingestion/tests/` — Planned Phase 4)
-- PDF rasterization (`pdf2image`) handling multi-page inputs, corrupted PDFs, and memory bounds.
-- Mocked Gemini responses tested against strict Pydantic/JSON schemas (malformed JSON, missing options, invalid LaTeX, duplicate question numbers).
-- Advisory `confidence_score` flagging (verifying low-confidence items are highlighted and high-confidence items still require human review), diagram bounding-box cropping accuracy, and failure retry/dead-letter queue behavior.
+- Bulk ingestion batch orchestration: full batch success, partial batch failure isolation (`COMPLETED_WITH_FAILURES`), batch cancellation (`CANCELLED`), per-document retries (`next_retry_at`), and `DEAD_LETTER` handling.
+- Byte-level checksum handling (`sha256_checksum` reuse/reprocess/metadata-conflict detection) vs. semantic duplicate detection (`text_fingerprint` + `pg_trgm`).
+- Failed PDF jobs (`FAILED` / `DEAD_LETTER`) are verified never to become valid extracted drafts directly; manual fallback creates tracked `extracted_questions` (`MANUAL_FALLBACK`) that must pass full validation and four-eyes review.
+- Extraction coverage across both digitally generated PDFs and scanned/skewed historical PDFs (OCR + vision path).
+- Mocked Gemini responses tested against strict Pydantic/JSON schemas: catching incomplete stems, missing or malformed options, invalid KaTeX math expressions, malformed diagram bounding boxes, and missing/mismatched answer keys.
+- Advisory `confidence_score` and AI classification suggestion flagging (verifying low-confidence items are prioritized and high-confidence items still require human review and independent answer-key verification).
 
 ### 2.5 End-to-End Tests (`Playwright` — Planned Phase 2–4)
 - Critical student journeys:
