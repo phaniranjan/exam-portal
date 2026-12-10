@@ -63,7 +63,7 @@ flowchart TB
 - **Diagrams & Figures:** Gemini outputs normalized `[ymin, xmin, ymax, xmax]` bounding boxes (0–1000 scale) for any figure/diagram in the question stem, options, or explanation; worker crops with padding and saves `cropped_diagram_path`. If a diagram fails cropping or bounding boxes look malformed, the item is flagged `NEEDS_DIAGRAM_REVIEW`.
 - **Shared Reading Passages:** Worker detects comprehension headers (e.g., *"Read the passage and answer Q4–Q8"*), creates a draft passage record, and links `extracted_questions` to that passage.
 - **Official Answer Keys:** Supports uploading a separate official answer-key PDF/CSV or extracting an appended key table at the end of the paper, matching by `question_number` and flagging mismatches for mandatory human verification.
-- **OCR & Multilingual (`[Future]`):** For bilingual English/Hindi papers (AISSEE/JNVST), extract both `en` and `hi` blocks per question, preserve Unicode Devanagari text cleanly, and align question numbers across language columns.
+- **OCR & Multilingual (`[Future]`, `ADR-009`):** For papers configured as `REGIONAL_ONLY` or `BILINGUAL` (AISSEE/JNVST), extract localized `en` and regional/Hindi (`hi`) blocks per question, preserve Unicode script text cleanly, and align question numbers across language columns.
 
 ---
 

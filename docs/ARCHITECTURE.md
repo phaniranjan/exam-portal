@@ -84,10 +84,10 @@ flowchart LR
 3. **Domain Layer (`src/domains/`):**
    - Pure TypeScript rules independent of Next.js and Supabase:
      - `examination`: Exam/paper metadata, configuration rules, section distribution.
-     - `question-bank`: Public question shapes, passages, immutable versions, multilingual fields.
+     - `question-bank`: Public question shapes, passages, immutable versions, per-paper language display rules (`ADR-009`).
      - `assessment`: Extensible Question Type Registry (`SingleChoice` for MVP 1.0; future types including `MultipleChoice`, `TrueFalse`, `Numerical`, `Matching`) and evaluation strategies.
      - `attempts`: Attempt state machine (`CREATED -> IN_PROGRESS -> SUBMITTED -> EVALUATED`), deadline checks (zero grace period), `submission_reason` (`USER_SUBMITTED | TIME_EXPIRED`), and session conflict validation.
-     - `results`: Immutable evaluation revisions (`attempt_evaluations`), score aggregation, subject/topic analytics, traced re-evaluation snapshots.
+     - `results`: Immutable evaluation revisions (`attempt_evaluations` + per-question `attempt_evaluation_items`), score aggregation, subject/topic analytics, traced re-evaluation snapshots.
      - `content-management`: Draft review workflow, four-eyes validation (`preparer !== reviewer`), immutable publishing rules.
      - `identity`: Role permissions and guardian-consent domain rules.
 4. **Infrastructure Layer (`src/infrastructure/`):**
@@ -110,14 +110,14 @@ stateDiagram-v2
     [*] --> CREATED: "POST /api/attempts"
     CREATED --> IN_PROGRESS: "Session initialized with expires_at"
     IN_PROGRESS --> IN_PROGRESS: "PATCH /api/attempts/[id]/sync (10-15s / debounced)"
-    IN_PROGRESS --> SUBMITTED: "Manual submit (USER_SUBMITTED) or Deadline expiry event (TIME_EXPIRED)"
+    IN_PROGRESS --> SUBMITTED: "Manual submit (now < expires_at: USER_SUBMITTED) or Deadline reached/passed (now >= expires_at: TIME_EXPIRED)"
     SUBMITTED --> EVALUATED: "Transactional evaluation creates attempt_evaluations revision"
     EVALUATED --> [*]
 ```
 
-- **Server-Authoritative Deadline (Zero Grace Period):** Server computes `expires_at = started_at + duration_minutes` (or scheduled exam end window, whichever is earlier). Browser countdown is display-only (`now` offset synced from server). There is **no grace period** on expiry.
-- **Expiry as an Auto-Submit Event:** When `now > expires_at`, either a late client submit or the background expiry worker transitions `IN_PROGRESS -> SUBMITTED` with `submission_reason = TIME_EXPIRED`, using the **last successfully synchronized responses** even when the student's browser is closed.
-- **Concurrency-Safe & Idempotent Submission:** Submission and expiry workers acquire a row lock (`SELECT ... FOR UPDATE`) and perform an atomic conditional transition (`WHERE status = 'IN_PROGRESS'`). If a manual submit and background expiry sweep collide, only one transitions the attempt to `SUBMITTED`; the concurrent request observes `SUBMITTED`/`EVALUATED` and idempotently returns the evaluated result without double-scoring.
+- **Server-Authoritative Deadline (Zero Grace Period):** Server computes `expires_at = started_at + duration_minutes` (or scheduled exam end window, whichever is earlier) using the server's authoritative UTC clock. Browser countdown is display-only (`now` offset synced from server). There is **no grace period** on expiry.
+- **Expiry as an Auto-Submit Event:** When `now >= expires_at` (including at the exact `expires_at` boundary), any late client submit or the background expiry worker transitions `IN_PROGRESS -> SUBMITTED` with `submission_reason = TIME_EXPIRED`, using the **last successfully synchronized responses** even when the student's browser is closed. Only requests arriving strictly when `now < expires_at` qualify as `USER_SUBMITTED`.
+- **Concurrency-Safe & Idempotent Submission:** Submission and expiry workers acquire a row lock (`SELECT ... FOR UPDATE`) and perform an atomic conditional transition (`WHERE status = 'IN_PROGRESS'`). Idempotency keys are scoped uniquely per `(attempt_id, submit_idempotency_key)` (with canonical `request_hash`): a retry with the same key and payload returns the existing evaluated result (`200 OK`) without creating a second evaluation, while reusing the same key with a different payload is rejected (`422` / `409`). If a manual submit and background expiry sweep collide, only one transitions the attempt to `SUBMITTED`.
 - **Multi-Tab Session Lock:** `StartAttempt` issues an `active_session_token` stored on the attempt and client session. Syncing with a stale token returns `409 Conflict`, preventing silent overwrite across tabs.
 - **Debounced Incremental Sync:** Client buffers unsynced edits locally (`localStorage` recovery buffer) and dispatches `PATCH /api/attempts/[id]/sync` on a short debounce + 10–15s heartbeat with `{ clientVersion, idempotencyKey, changes }`. Only server-acknowledged changes are shown as saved.
 

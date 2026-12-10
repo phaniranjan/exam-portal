@@ -58,7 +58,7 @@ flowchart LR
 - **Deliverables:**
   - RBAC-protected `(admin)/admin/*` workspace (`SEC-003`).
   - Exam, class, subject, and topic taxonomy management (`FR-016`).
-  - Immutable `question_versions`, `test_paper_versions`, approved `question_answer_keys` revisions, and audited re-evaluation creating new `attempt_evaluations` revisions (`FR-018`, `FR-019`).
+  - Immutable `question_versions`, `test_paper_versions` (including per-paper `language_mode` config per `ADR-009`), approved `question_answer_keys` revisions, and explicit policy-gated re-evaluation creating new `attempt_evaluations` revisions (`FR-018`, `FR-019`; no automatic historical re-evaluation on key edit without an approved policy).
   - `admin_audit_logs` tracking all administrative mutations (`SEC-009`).
 - **Exit Criteria:** Four-eyes constraint verified by integration tests (`preparer !== reviewer`); published versions immutable; re-evaluation preserves original scores.
 
@@ -90,7 +90,7 @@ flowchart LR
 
 ### Phase 7 — JNVST & Additional Question Types
 - **Objective:** Expand into multi-examination & multi-format assessments (`FR-006`, `FR-021`).
-- **Deliverables:** JNVST Class 6 & 9 papers (Mental Ability figure questions, Arithmetic, Language), Multiple Correct MCQ, True/False, Fill in the Blanks, Numerical, and Match-the-Following evaluators via Question Type Registry, plus Hindi bilingual support (`NFR-010`).
+- **Deliverables:** JNVST Class 6 & 9 papers (Mental Ability figure questions, Arithmetic, Language), Multiple Correct MCQ, True/False, Fill in the Blanks, Numerical, and Match-the-Following evaluators via Question Type Registry, plus configurable per-paper English-only / regional-only / bilingual support (`NFR-010`, `ADR-009`).
 
 ### Phase 8 — OMR & Handwriting Evaluation
 - **Objective:** Support hybrid paper-based testing (`FR-022`).

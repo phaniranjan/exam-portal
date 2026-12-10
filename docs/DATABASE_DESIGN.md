@@ -67,7 +67,7 @@ erDiagram
 - **`exams`** `[Current]`: Top-level exam category (`aissee`, `jnvst`).
 - **`subjects` & `topics`** `[Proposed]`: Hierarchical syllabus taxonomy linked to `exam_id` and `target_class` (`6` or `9`) enabling subject/topic analytics (`FR-015`).
 - **`test_papers`** `[Current]`: Logical paper container (`exam_id`, `title`, `year`, `target_class`, `paper_mode`: `previous_year | mock | practice`).
-- **`test_paper_versions`** `[Proposed]`: Immutable snapshot created upon publication (`id`, `paper_id`, `version_number`, `status`: `draft | in_review | approved | published | archived`, `duration_minutes`, `total_marks`, `config_json`, `published_at`, `prepared_by`, `approved_by` with `CHECK (prepared_by IS DISTINCT FROM approved_by)`).
+- **`test_paper_versions`** `[Proposed]`: Immutable snapshot created upon publication (`id`, `paper_id`, `version_number`, `status`: `draft | in_review | approved | published | archived`, `duration_minutes`, `total_marks`, `language_mode`: `ENGLISH_ONLY | REGIONAL_ONLY | BILINGUAL`, `default_locale`, `supported_locales`, `config_json`, `published_at`, `prepared_by`, `approved_by` with `CHECK (prepared_by IS DISTINCT FROM approved_by)`). See `ADR-009`.
 - **`test_paper_sections`** `[Proposed]`: Section order, display name, navigation rules, and per-section configuration for a `paper_version_id`.
 
 ### 3.3 Question Bank, Versioning & Answer-Key Separation (`[Proposed]`)
@@ -77,20 +77,22 @@ erDiagram
 - **`passages`** `[Current -> Evolved]`: Shared comprehension passages (`id`, `title`, `content`, `locale`, `created_at`).
 - **`test_paper_questions`** `[Proposed]`: Join table pinning exact `paper_version_id`, `section_id`, `question_version_id`, `question_number` (unique per paper version), and optional paper-specific mark overrides.
 
-### 3.4 Multilingual Data Model (`[Proposed]`, `NFR-010`)
-- **`question_translations` & `passage_translations`** `[Proposed]`: Keyed by `(question_version_id, locale)` and `(passage_id, locale)` with default `'en'` and future `'hi'` (Hindi), storing localized `stem` and `options`; localized explanations live alongside protected answer keys.
+### 3.4 Multilingual Data Model (`[Proposed]`, `NFR-010`, `ADR-009`)
+- Paper-level display policy is configured per `test_paper_versions` (`language_mode`: `ENGLISH_ONLY | REGIONAL_ONLY | BILINGUAL`, `default_locale`, `supported_locales`) subject to official exam rules (`ADR-009`).
+- **`question_translations` & `passage_translations`** `[Proposed]`: Keyed by `(question_version_id, locale)` and `(passage_id, locale)` with default `'en'` and future `'hi'` / regional locales, storing localized `stem` and `options`; localized explanations live alongside protected answer keys.
 - *Unresolved schema detail (`OD-DB-01`):* Dedicated translation tables vs. JSONB locale columns on `question_versions`.
 
 ### 3.5 Attempts, Response Sync & Evaluation Revision History (`[Current]` + `[Proposed]`)
 - **`user_attempts`** `[Current -> Evolved]`:
-  - Columns: `id` (UUID PK), `user_id` (UUID NOT NULL in production), `paper_version_id` (FK -> `test_paper_versions`), `mode` (`exam | practice`), `status` (`CREATED | IN_PROGRESS | SUBMITTED | EVALUATED`), `submission_reason` (`USER_SUBMITTED | TIME_EXPIRED`, nullable until submitted), `started_at`, `expires_at`, `submitted_at`, `evaluated_at`, `active_session_token`, `last_sync_version`, `submit_idempotency_key` (UNIQUE per attempt/request), `responses_snapshot` (JSONB for recovery), `palette_status` (JSONB), `created_at`, `updated_at`.
+  - Columns: `id` (UUID PK), `user_id` (UUID NOT NULL in production), `paper_version_id` (FK -> `test_paper_versions`), `mode` (`exam | practice`), `status` (`CREATED | IN_PROGRESS | SUBMITTED | EVALUATED`), `submission_reason` (`USER_SUBMITTED | TIME_EXPIRED`, nullable until submitted), `started_at`, `expires_at`, `submitted_at`, `evaluated_at`, `active_session_token`, `last_sync_version`, `submit_idempotency_key`, `submit_request_hash`, `responses_snapshot` (JSONB for recovery), `palette_status` (JSONB), `created_at`, `updated_at`.
+  - Uniqueness & idempotency: `UNIQUE (id, submit_idempotency_key)` on `user_attempts` (or dedicated `attempt_idempotency_keys` scoped by `(attempt_id, operation, idempotency_key)` storing `request_hash` and `response_snapshot`); sync batch keys scoped uniquely by `(attempt_id, idempotency_key)`.
 - **`attempt_responses`** `[Proposed]`: Persisted per-question response rows (`attempt_id`, `question_version_id`, `response_payload` JSONB, `palette_status`, `client_version`, `idempotency_key`, `updated_at`) with `UNIQUE (attempt_id, question_version_id)`.
 - **`attempt_events`** `[Proposed]`: Append-only timeline (`STARTED`, `TAB_TAKEOVER`, `SYNC_BATCH`, `SUBMITTED`, `AUTO_SUBMIT_ON_EXPIRY`, `EVALUATED`, `RE_EVALUATED`) for dispute investigation and observability.
 - **`attempt_evaluations`** `[Proposed — Evaluation Revision History]`:
   - Preserves **every** evaluation run without overwriting original results:
   - Columns: `id` (UUID PK), `attempt_id` (FK -> `user_attempts`), `evaluation_revision` (INT, `UNIQUE (attempt_id, evaluation_revision)`), `is_current` (BOOLEAN), `supersedes_evaluation_id` (UUID NULLABLE FK -> `attempt_evaluations`), `evaluation_reason` (`INITIAL_SUBMISSION | ANSWER_KEY_REVISION | ADMINISTRATIVE_CORRECTION`), `paper_version_id` (FK -> `test_paper_versions`), `score`, `max_score`, `accuracy`, `correct_count`, `incorrect_count`, `unanswered_count`, `section_breakdown` JSONB, `topic_breakdown` JSONB, `triggered_by` (UUID NULLABLE), `evaluated_at`.
   - Enforces at most one current evaluation per attempt via partial unique index `UNIQUE (attempt_id) WHERE is_current = true`.
-- **`attempt_evaluation_items`** `[Proposed]`: Per-question traceability within each evaluation revision (`evaluation_id` FK -> `attempt_evaluations`, `question_version_id` FK -> `question_versions`, `answer_key_id` FK -> `question_answer_keys`, `answer_key_revision` INT, `user_response_snapshot` JSONB, `is_correct` BOOLEAN, `marks_awarded` NUMERIC). Guarantees exact auditability of which `question_version_id` and `answer_key` revision produced every score.
+- **`attempt_evaluation_items`** `[Proposed]`: **Per-question traceability** within each evaluation revision (`id` UUID PK, `evaluation_id` FK -> `attempt_evaluations`, `question_version_id` FK -> `question_versions`, `answer_key_id` FK -> `question_answer_keys`, `answer_key_revision` INT, `user_response_snapshot` JSONB, `is_correct` BOOLEAN, `marks_awarded` NUMERIC, `UNIQUE (evaluation_id, question_version_id)`). Recording the exact `question_version_id` and `answer_key_id` / `answer_key_revision` **per evaluated question** guarantees accurate auditability when papers reuse shared questions or when an answer-key correction affects only a single question.
 
 ### 3.6 Content Ingestion, Review & Audit (`[Proposed]`)
 - **`source_documents`**: Original PDF object-storage path, SHA-256 checksum, `exam_id`, `year`, `target_class`, `copyright_verified` (boolean), `rights_notes`, `uploaded_by`, `created_at`.
@@ -111,16 +113,18 @@ erDiagram
 - `question_answer_keys(question_version_id, is_current) WHERE is_current = true` for fast scoring lookups.
 - `user_attempts(user_id, created_at DESC)` and partial index `user_attempts(status, expires_at) WHERE status = 'IN_PROGRESS'` for the background expiry auto-submit worker.
 - `attempt_responses(attempt_id, question_version_id)` (unique).
-- `attempt_evaluations(attempt_id, evaluation_revision)` (unique) and partial unique index `attempt_evaluations(attempt_id) WHERE is_current = true`.
+- `attempt_evaluations(attempt_id, evaluation_revision)` (unique) and partial unique index `attempt_evaluations(attempt_id) WHERE is_current = true`; `UNIQUE (attempt_id) WHERE evaluation_revision = 1` prevents duplicate initial evaluations under retries.
+- `attempt_evaluation_items(evaluation_id, question_version_id)` (unique).
 - `ingestion_jobs(status, created_at)` for worker queue inspection.
 
 ### Critical Constraints & Transactions
 - **Four-Eyes Constraint:** `CHECK (prepared_by IS DISTINCT FROM approved_by)` on `test_paper_versions`, `question_versions` publication records, and `question_answer_keys` revisions.
-- **Concurrency-Safe Submission & Expiry (`SubmitAttempt`):**
-  1. Locks `user_attempts` row `FOR UPDATE`.
-  2. If `status IN ('SUBMITTED', 'EVALUATED')`, returns the existing `is_current = true` `attempt_evaluations` record idempotently.
-  3. If `status = 'IN_PROGRESS'`: determines `submission_reason` (`TIME_EXPIRED` if `now() > expires_at` or invoked by expiry worker; `USER_SUBMITTED` if `now() <= expires_at` on manual submit), updates `status = 'SUBMITTED'`, reads the last synchronized `attempt_responses`, evaluates against current approved `question_answer_keys`, inserts `attempt_evaluations` (`evaluation_revision = 1`, `is_current = true`) and `attempt_evaluation_items`, and transitions `status = 'EVALUATED'` atomically.
-- **Audited Re-Evaluation (`ReEvaluateAttempts`):** Never updates existing `attempt_evaluations` rows' scores; inside a transaction, marks the previous row `is_current = false` and inserts `evaluation_revision = prev + 1` (`is_current = true`, `supersedes_evaluation_id = prev.id`, `evaluation_reason = 'ANSWER_KEY_REVISION'`) with new `attempt_evaluation_items` referencing the new approved `question_answer_keys` revision.
+- **Concurrency-Safe Submission, Expiry & Idempotency (`SubmitAttempt`):**
+  1. Checks idempotency record scoped to `(attempt_id, submit_idempotency_key)` against `submit_request_hash`: if the same key is reused with a **different payload hash**, rejects with `422` / `409` (`IdempotencyKeyConflictError`).
+  2. Locks `user_attempts` row `FOR UPDATE`.
+  3. If `status IN ('SUBMITTED', 'EVALUATED')`, returns the existing `is_current = true` `attempt_evaluations` record idempotently without creating a second evaluation.
+  4. If `status = 'IN_PROGRESS'`: uses the server's authoritative UTC clock (`now()`) to set `submission_reason` (`TIME_EXPIRED` if `now() >= expires_at` or invoked by expiry worker; `USER_SUBMITTED` strictly when `now() < expires_at` on manual submit), updates `status = 'SUBMITTED'`, reads the last synchronized `attempt_responses`, grades each question against its current approved `question_answer_keys` revision, inserts `attempt_evaluations` (`evaluation_revision = 1`, `is_current = true`) and per-question `attempt_evaluation_items` (recording `question_version_id` + `answer_key_id`/`answer_key_revision` per question), and transitions `status = 'EVALUATED'` atomically.
+- **Explicit Policy-Gated Re-Evaluation (`ReEvaluateAttempts`):** Approving a new `question_answer_keys` revision **never automatically triggers historical re-evaluation**. When an explicitly approved re-evaluation policy (`OD-PRD-03`) authorizes a re-evaluation run, it executes transactionally without mutating prior scores: marks the previous `attempt_evaluations` row `is_current = false` and inserts `evaluation_revision = prev + 1` (`is_current = true`, `supersedes_evaluation_id = prev.id`, `evaluation_reason = 'ANSWER_KEY_REVISION'`) with new per-question `attempt_evaluation_items` referencing the exact `question_version_id` and `answer_key` revision applied to each question.
 - **No Binary Blobs in PostgreSQL:** All PDFs and diagrams live in Object Storage; PostgreSQL stores object paths only.
 
 ---
@@ -153,4 +157,4 @@ RLS acts as a **second line of defense** behind Next.js application-layer auth/R
 | :--- | :--- | :--- |
 | **OD-DB-01** | **Multilingual Storage Shape** | Separate `question_translations` table vs. JSONB locale columns on `question_versions`. |
 | **OD-DB-02** | **Live Sync Storage Pattern** | Upsert individual `attempt_responses` rows during every 10–15s sync vs. updating `responses_snapshot` JSONB on `user_attempts` during the live test and normalizing into `attempt_responses` on submission (to minimize DB row lock churn at 5,000+ concurrent sessions). |
-| **OD-DB-03** | **Evaluation Item Granularity** | Normalized `attempt_evaluation_items` table vs. signed/structured `items` JSONB array inside `attempt_evaluations` (both must pin `question_version_id` and `answer_key_id`/`revision`). |
+| **OD-DB-03** | **Evaluation Item Storage Shape** | Normalized `attempt_evaluation_items` table (recommended for per-question answer-key audit queries) vs. structured `items` JSONB inside `attempt_evaluations`—either shape must record `question_version_id` and `answer_key_id` / `answer_key_revision` **per evaluated question**. |

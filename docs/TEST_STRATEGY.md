@@ -33,14 +33,14 @@ Rather than chasing an artificial universal `100%` line-coverage metric across U
 
 ### 2.1 Unit Tests (`Vitest` — Planned Phase 1)
 - **Assessment Domain:** Single-choice MCQ evaluator (MVP 1.0) and future question-type evaluators (`Phase 7+`), positive/negative marking, `0` score floor, zero max-marks guards, section/topic breakdown calculations.
-- **Attempt Lifecycle Domain:** State transitions (`CREATED -> IN_PROGRESS -> SUBMITTED -> EVALUATED`), `submission_reason` (`USER_SUBMITTED | TIME_EXPIRED`), zero-grace-period deadline checks, session token conflict checks, evaluation revision creation.
+- **Attempt Lifecycle Domain:** State transitions (`CREATED -> IN_PROGRESS -> SUBMITTED -> EVALUATED`), `submission_reason` (`USER_SUBMITTED | TIME_EXPIRED`), exact `now >= expires_at` server UTC boundary (zero grace period), session token conflict checks, evaluation revision creation.
 - **Sync & Validation:** Debounced diff batching, version ordering, idempotency key handling, Zod/JSON schema validation, `MathText` KaTeX parsing safety (`trust: false`).
 
 ### 2.2 API & Integration Tests (`Vitest` + Local/Staging Supabase — Planned Phase 1–2)
 - `POST /api/attempts`: Creates attempt with server-computed `expires_at`; blocks unauthenticated callers; handles resume/tab takeover (`409`).
 - `PATCH /api/attempts/[id]/sync`: Persists changed responses with acknowledgement; rejects already-submitted attempts, post-deadline edits, and stale session tokens.
-- `POST /api/attempts/[id]/submit` & Expiry Worker: Transactionally scores against `question_answer_keys`, writes `attempt_evaluations` (`evaluation_revision = 1`), and verifies concurrent/duplicate calls with the same `idempotencyKey` or concurrent expiry sweep return the identical evaluated result without double-scoring.
-- `GET /api/papers/[id]` & `GET /api/results/[attemptId]`: Verifies `correct_option` and `explanation` are **never** present prior to evaluation and **only** visible to the owning student afterward; verifies re-evaluation preserves revision `1` while adding revision `2`.
+- `POST /api/attempts/[id]/submit` & Expiry Worker: Transactionally scores against `question_answer_keys`, writes `attempt_evaluations` (`evaluation_revision = 1`) + per-question `attempt_evaluation_items` (`question_version_id` + `answer_key` revision), verifies retries with matching `(attempt_id, idempotencyKey)` + `request_hash` return the identical result without creating a second evaluation, and verifies reusing the same key with a different payload is rejected (`422` / `409`).
+- `GET /api/papers/[id]` & `GET /api/results/[attemptId]`: Verifies `correct_option` and `explanation` are **never** present prior to evaluation and **only** visible to the owning student afterward; verifies approved answer-key edits do **not** auto-mutate historical evaluations and explicit policy-approved re-evaluation preserves revision `1` while adding revision `2`.
 
 ### 2.3 Database & RLS Verification Tests (Planned Phase 1–3)
 - Execute queries directly with `anon` and `authenticated` (Student A vs. Student B) JWTs against PostgreSQL:
