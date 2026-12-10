@@ -1,6 +1,6 @@
 # Architecture Specification — Exam Portal
 
-**Version:** 1.2
+**Version:** 1.3
 **Status:** Draft for Review
 **Architecture Style:** Scalable Modular Monolith with Asynchronous Background Workers (API-First, Multi-Client Ready)
 
@@ -85,11 +85,11 @@ flowchart LR
    - Renders platform-specific UI, manages local recovery buffer, formats KaTeX/math, detects network connectivity, and invokes authenticated HTTPS APIs.
    - **Rule:** Zero direct PostgreSQL/`service_role` access or authoritative scoring/deadline logic in any web or mobile client. Next.js UI components are web-only and are not assumed reusable in native mobile apps.
 2. **Application Layer (`src/application/`):**
-   - Framework-agnostic use cases (`StartAttempt`, `SyncResponses`, `SubmitAttempt`, `ProcessExpiredAttempts`, `PublishPaper`, `EnqueueIngestion`, `ReEvaluateAttempts`), enforcing explicit authentication, RBAC & resource ownership checks before any privileged (`service_role`) call, managing transactions/idempotency, and mapping domain entities to versioned API DTOs.
+   - Framework-agnostic use cases (`StartAttempt`, `SyncResponses`, `SubmitAttempt`, `ProcessExpiredAttempts`, `GenerateMockPaper`, `PublishPaper`, `EnqueueIngestionBatch`, `ReEvaluateAttempts`), enforcing explicit authentication, RBAC & resource ownership checks before any privileged (`service_role`) call, managing transactions/idempotency, and mapping domain entities to versioned API DTOs.
 3. **Domain Layer (`src/domains/`):**
    - Pure TypeScript rules completely independent of React, Next.js, browser APIs, and Supabase:
-     - `examination`: Exam/paper metadata, configuration rules, section distribution.
-     - `question-bank`: Public question shapes, passages, immutable versions, per-paper language display rules (`ADR-009`).
+     - `examination`: Exam/paper metadata, configuration rules, section distribution, `paper_blueprints` validation, and fail-closed `MockPaperGenerator` (exam/class isolation, no silent constraint relaxation, pinned `question_version_id`s + `random_seed`).
+     - `question-bank`: Public question shapes, passages, immutable versions, classification taxonomy (`subject`, `topic`, `subtopic`, `difficulty`), per-paper language display rules (`ADR-009`), and historical vs. reusable bank rules (`ADR-011`).
      - `assessment`: Extensible Question Type Registry (`SingleChoice` for MVP 1.0; future types including `MultipleChoice`, `TrueFalse`, `Numerical`, `Matching`) and evaluation strategies.
      - `attempts`: Attempt state machine (`CREATED -> IN_PROGRESS -> SUBMITTED -> EVALUATED`), deadline checks (zero grace period), `submission_reason` (`USER_SUBMITTED | TIME_EXPIRED`), and session conflict validation.
      - `results`: Immutable evaluation revisions (`attempt_evaluations` + per-question `attempt_evaluation_items`), score aggregation, subject/topic analytics, traced re-evaluation snapshots.
@@ -163,6 +163,14 @@ stateDiagram-v2
 | **Multiple devices or browser tabs** | Server rejects requests carrying a superseded `active_session_token` with `409 Conflict`, preventing silent overwrite and prompting explicit session takeover or exit. |
 | **Deadline reached while offline (`now >= expires_at`)** | Background expiry worker transitions the attempt to `SUBMITTED` (`TIME_EXPIRED`) using the last server-acknowledged answers. When the client reconnects, sync/submit is rejected as past deadline (or returns the already-evaluated result) and un-synced offline changes are discarded from scoring. |
 | **Submission retry after network timeout** | Client retries `POST /api/attempts/[id]/submit` with the same `submit_idempotency_key` and payload; backend returns the single persisted `attempt_evaluations` result (`200 OK`) without creating a duplicate evaluation. |
+
+### 6.3 Historical Papers vs. Mock Paper Generation Flow (`ADR-011`)
+1. **Historical Papers (`HISTORICAL_OFFICIAL`):** Served directly from immutable `test_paper_versions` pinning exact `question_version_id`s, original ordering, options, passages, marks, duration, and language configuration.
+2. **Blueprint-Driven Mock Generation (`GENERATED_MOCK`):**
+   - `GenerateMockPaper` accepts a validated `paper_blueprint` (`exam_id`, `target_class`, distributions for subject/topic/subtopic/difficulty, total count, marks, duration, language rules, option-shuffle flag, and optional recency exclusion criteria).
+   - Queries **only** `approved`/`published` `question_versions` matching the exact `exam_id` and `target_class` (zero cross-exam or cross-class mixing unless explicitly approved), excluding unpublished/rejected items and duplicate questions within the paper.
+   - **Fail-Closed Guarantee:** If eligible candidates in any requested distribution bucket are insufficient, generation fails cleanly with diagnostic shortfall counts rather than silently relaxing constraints.
+   - **Immutable Composition & Reproducibility:** Selected `question_version_id`s, ordering, `blueprint_version`, `selection_criteria_json`, `random_seed`, and `generated_at` are persisted atomically to `test_paper_versions`, `test_paper_questions`, and `generated_paper_runs` before any attempt begins (option shuffling, if permitted, is pinned per generated paper or per attempt on `user_attempts.question_option_orders`).
 
 ---
 

@@ -1,6 +1,6 @@
 # Implementation Roadmap — Exam Portal
 
-**Version:** 1.2
+**Version:** 1.3
 **Status:** Draft for Review
 **Strategy:** Incremental 9-Phase Delivery (Preserving Existing Working Baseline; Mobile Deferred to Phase 9)
 
@@ -52,25 +52,26 @@ flowchart LR
 - **Performance Gate:** Dashboard API p95 `< 500 ms`; First question p95 `< 2 s`; paper payload `< 1 MB` compressed.
 - **Exit Criteria:** Planned Playwright E2E suite passes for login → start → refresh recovery → deadline expiry (`TIME_EXPIRED`) → persistent `/results/[attemptId]`.
 
-### Phase 3 — Admin Portal & Question Bank (Operational MVP Prerequisite)
-- **Objective:** Empower content managers and reviewers to manage exams, papers, and versioned questions without developer intervention.
-- **Dependencies:** Phase 2 complete; RBAC (`user_roles`) and versioning migrations applied.
+### Phase 3 — Admin Portal, Central Question Bank & Blueprint Mock Generator (Operational MVP Prerequisite)
+- **Objective:** Empower content managers and reviewers to manage exams, topic/subtopic taxonomy, immutable historical papers, the central reusable question bank, and blueprint-driven mock generation without developer intervention.
+- **Dependencies:** Phase 2 complete; RBAC (`user_roles`), `paper_blueprints`, and versioning migrations applied.
 - **Deliverables:**
   - RBAC-protected `(admin)/admin/*` workspace (`SEC-003`).
-  - Exam, class, subject, and topic taxonomy management (`FR-016`).
-  - Immutable `question_versions`, `test_paper_versions` (including per-paper `language_mode` config per `ADR-009`), approved `question_answer_keys` revisions, and explicit policy-gated re-evaluation creating new `attempt_evaluations` revisions (`FR-018`, `FR-019`; no automatic historical re-evaluation on key edit without an approved policy).
+  - Exam, class, subject, topic, and subtopic (`topics.parent_topic_id`) taxonomy management (`FR-016`).
+  - Immutable `question_versions`, `test_paper_versions` (distinguishing `HISTORICAL_OFFICIAL` vs. `GENERATED_MOCK`, plus per-paper `language_mode` config per `ADR-009`), approved `question_answer_keys` revisions, and explicit policy-gated re-evaluation creating new `attempt_evaluations` revisions (`FR-018`, `FR-019`; no automatic historical re-evaluation on key edit without an approved policy).
+  - Central reusable question bank & blueprint-driven `MockPaperGenerator` (`paper_blueprints`, `generated_paper_runs`, exam/class pool isolation, fail-closed shortfall checking, reproducible seeds, and configurable practice/recency rules per `FR-025`–`FR-028`, `ADR-011`).
   - `admin_audit_logs` tracking all administrative mutations (`SEC-009`).
-- **Exit Criteria:** Four-eyes constraint verified by integration tests (`preparer !== reviewer`); published versions immutable; re-evaluation preserves original scores.
+- **Exit Criteria:** Four-eyes constraint verified by integration tests (`preparer !== reviewer`); historical & generated versions immutable once published/started; generator fails closed on insufficient eligible questions; re-evaluation preserves original scores.
 
-### Phase 4 — Python/Gemini PDF Ingestion & Human Review (Operational MVP Prerequisite)
-- **Objective:** Digitize official past papers accurately with AI assistance, advisory confidence signals, and mandatory human verification.
+### Phase 4 — Bulk 20-Year Python/Gemini PDF Ingestion & Quality Review (Operational MVP Prerequisite)
+- **Objective:** Digitize ~20 years of historical AISSEE/JNVST papers across digital and scanned PDFs accurately with AI assistance, advisory classification/confidence signals, and mandatory human verification.
 - **Dependencies:** Phase 3 Question Bank & Object Storage ready; durable queue (`OD-ARCH-02`) selected.
 - **Deliverables:**
   - Standalone Python worker (`/ingestion`) using `pdf2image`, `google-genai`, and Pydantic/JSON Schema validation + `pytest` suite.
-  - Private PDF upload + SHA-256 duplicate check + copyright verification metadata (`FR-017`, `FR-020`, `SEC-008`).
-  - Diagram cropping, shared passage linking, LaTeX math formatting, advisory `confidence_score` signals, and bounding-box/page reference capture.
-  - Admin side-by-side PDF vs. extracted-draft review UI (`FR-018`) requiring independent answer-key verification and four-eyes approval before promoting drafts to `question_versions`.
-- **Exit Criteria:** Full sample AISSEE Class 6 & 9 PDFs ingested, independently verified against source PDFs, approved by a second reviewer, and playable in CBT UI.
+  - Single & bulk PDF batch upload (`ingestion_batches`, `ingestion_jobs`) with SHA-256 duplicate PDF detection, digital & scanned/OCR page processing, per-document retries/partial-batch failure isolation, and copyright verification metadata (`FR-017`, `FR-020`, `SEC-008`).
+  - Diagram cropping, shared passage linking, LaTeX math formatting, AI-assisted classification suggestions (`subject`, `topic`, `subtopic`, `difficulty`), near-duplicate detection (`text_fingerprint`), advisory `confidence_score` signals, and bounding-box/page provenance capture.
+  - Extraction quality dashboard, prioritized review queues, manual fallback correction workflow for degraded/failed scans, and side-by-side PDF review UI (`FR-018`) requiring independent answer-key verification and four-eyes approval before promoting drafts to `question_versions`.
+- **Exit Criteria:** Multi-year sample AISSEE Class 6 & 9 PDFs (digital & scanned) bulk-ingested, partial batch failures isolated, answers & classifications independently verified against source PDFs, approved by a second reviewer, and playable as both historical papers and generated mocks.
 
 ### Phase 5 — Pilot, Performance, Security & Infrastructure Validation
 - **Objective:** Validate scalability, security, reliability, and child-privacy compliance under realistic load before public launch.
@@ -88,9 +89,9 @@ flowchart LR
 - **Dependencies:** Phase 5 gates passed (including child-privacy legal sign-off).
 - **Deliverables:** Production cutover, DNS/CDN/WAF activation, on-call/incident runbooks, 99.9% monthly / 99.95% exam-window availability SLO tracking.
 
-### Phase 7 — JNVST & Additional Question Types
+### Phase 7 — JNVST, Historical Archive Expansion & Additional Question Types
 - **Objective:** Expand into multi-examination & multi-format assessments (`FR-006`, `FR-021`).
-- **Deliverables:** JNVST Class 6 & 9 papers (Mental Ability figure questions, Arithmetic, Language), Multiple Correct MCQ, True/False, Fill in the Blanks, Numerical, and Match-the-Following evaluators via Question Type Registry, plus configurable per-paper English-only / regional-only / bilingual support (`NFR-010`, `ADR-009`).
+- **Deliverables:** JNVST Class 6 & 9 historical papers + mock blueprints (Mental Ability figure questions, Arithmetic, Language), Multiple Correct MCQ, True/False, Fill in the Blanks, Numerical, and Match-the-Following evaluators via Question Type Registry, plus configurable per-paper English-only / regional-only / bilingual support (`NFR-010`, `ADR-009`).
 
 ### Phase 8 — OMR & Handwriting Evaluation
 - **Objective:** Support hybrid paper-based testing (`FR-022`).
