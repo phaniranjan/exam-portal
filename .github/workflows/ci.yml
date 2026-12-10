@@ -37,3 +37,64 @@ jobs:
 
       - name: Run Next.js production build
         run: npm run build
+
+  postgres-migration-test:
+    name: PostgreSQL Migration & RLS Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: exam_portal_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure PostgreSQL client is installed
+        run: |
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y postgresql-client
+          fi
+
+      - name: Run 001 -> seed -> legacy fixtures -> 002 -> integration assertions
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+            -f tests/db/fixtures/000_supabase_auth_shim.sql \
+            -f supabase/migrations/001_initial_schema.sql \
+            -f supabase/seed.sql \
+            -f tests/db/fixtures/001_legacy_attempts.sql \
+            -f supabase/migrations/002_security_and_evaluation_hardening.sql \
+            -f tests/db/migration_002_postgres_integration.sql \
+            -f supabase/seed.sql
+
+      - name: Verify non-destructive rollback guard and clean pre-evaluation rollback
+        env:
+          PGPASSWORD: postgres
+        run: |
+          if psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+            -f supabase/rollbacks/002_security_and_evaluation_hardening_rollback.sql; then
+            echo "Rollback should have refused because live assessment-v1 evaluation data exists"
+            exit 1
+          fi
+
+          psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE DATABASE exam_portal_rollback_test;"
+          psql -h 127.0.0.1 -U postgres -d exam_portal_rollback_test -v ON_ERROR_STOP=1 \
+            -f tests/db/fixtures/000_supabase_auth_shim.sql \
+            -f supabase/migrations/001_initial_schema.sql \
+            -f supabase/seed.sql \
+            -f supabase/migrations/002_security_and_evaluation_hardening.sql \
+            -f supabase/rollbacks/002_security_and_evaluation_hardening_rollback.sql \
+            -f supabase/migrations/002_security_and_evaluation_hardening.sql

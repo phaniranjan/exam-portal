@@ -30,9 +30,26 @@ export type QuestionAttemptStatus =
 export type ExamType = 'AISSEE' | 'JNVST' | string;
 
 /**
- * Attempt completion status.
+ * Attempt lifecycle status (Phase 1+ server-authoritative states alongside legacy 001 aliases).
  */
-export type AttemptStatus = 'in_progress' | 'completed' | 'abandoned' | 'timed_out';
+export type AttemptStatus =
+  | 'CREATED'
+  | 'IN_PROGRESS'
+  | 'SUBMITTED'
+  | 'EVALUATED'
+  | 'in_progress'
+  | 'completed'
+  | 'abandoned'
+  | 'timed_out';
+
+export type SubmissionReason = 'USER_SUBMITTED' | 'TIME_EXPIRED';
+
+export type EvaluationReason =
+  | 'INITIAL_SUBMISSION'
+  | 'ANSWER_KEY_REVISION'
+  | 'ADMINISTRATIVE_CORRECTION';
+
+export type AttemptEvaluationItemStatus = 'correct' | 'incorrect' | 'unanswered';
 
 /**
  * Represents an entrance examination (e.g., AISSEE or JNVST).
@@ -165,21 +182,65 @@ export type QuestionInsert = {
 export type QuestionUpdate = Partial<QuestionInsert>;
 
 /**
- * Candidate test attempt containing answers, CBT state, and calculated results.
+ * Protected server-side answer key revision linked to a question.
+ */
+export type QuestionAnswerKey = {
+  id: string;
+  question_id: string;
+  revision_number: number;
+  is_current: boolean;
+  correct_option: string;
+  marks: number;
+  negative_marks: number;
+  explanation: string | null;
+  prepared_by: string | null;
+  approved_by: string | null;
+  approved_at: string | null;
+  created_at: string;
+};
+
+export type QuestionAnswerKeyInsert = {
+  id?: string;
+  question_id: string;
+  revision_number?: number;
+  is_current?: boolean;
+  correct_option: string;
+  marks?: number;
+  negative_marks?: number;
+  explanation?: string | null;
+  prepared_by?: string | null;
+  approved_by?: string | null;
+  approved_at?: string | null;
+  created_at?: string;
+};
+
+export type QuestionAnswerKeyUpdate = Partial<QuestionAnswerKeyInsert>;
+
+/**
+ * Candidate test attempt containing answers, CBT state, lifecycle tracking, and legacy compatibility fields.
  */
 export type UserAttempt = {
   id: string;
   paper_id: string;
   user_id: string | null;
-  started_at: string;
+  started_at: string | null;
   completed_at: string | null;
   score: number;
   max_score: number;
   responses: Record<string, string>;
   palette_status: Record<string, string>;
   is_submitted: boolean;
-  /** Backwards compatibility aliases */
+  /** Migration 002 server-authoritative lifecycle & idempotency columns */
   status?: AttemptStatus;
+  submission_reason?: SubmissionReason | null;
+  expires_at?: string | null;
+  submitted_at?: string | null;
+  evaluated_at?: string | null;
+  submit_idempotency_key?: string | null;
+  submit_request_hash?: string | null;
+  last_sync_version?: number;
+  active_session_token?: string | null;
+  /** Backwards compatibility aliases */
   total_marks?: number;
   correct_count?: number;
   incorrect_count?: number;
@@ -196,7 +257,7 @@ export type UserAttemptInsert = {
   id?: string;
   paper_id: string;
   user_id?: string | null;
-  started_at?: string;
+  started_at?: string | null;
   completed_at?: string | null;
   score?: number;
   max_score?: number;
@@ -204,6 +265,14 @@ export type UserAttemptInsert = {
   palette_status?: Record<string, string>;
   is_submitted?: boolean;
   status?: AttemptStatus;
+  submission_reason?: SubmissionReason | null;
+  expires_at?: string | null;
+  submitted_at?: string | null;
+  evaluated_at?: string | null;
+  submit_idempotency_key?: string | null;
+  submit_request_hash?: string | null;
+  last_sync_version?: number;
+  active_session_token?: string | null;
   total_marks?: number;
   correct_count?: number;
   incorrect_count?: number;
@@ -217,6 +286,86 @@ export type UserAttemptInsert = {
 };
 
 export type UserAttemptUpdate = Partial<UserAttemptInsert>;
+
+/**
+ * Immutable evaluation revision snapshot for a submitted attempt.
+ */
+export type AttemptEvaluation = {
+  id: string;
+  attempt_id: string;
+  evaluation_revision: number;
+  is_current: boolean;
+  supersedes_evaluation_id: string | null;
+  evaluation_reason: EvaluationReason;
+  scoring_algorithm_version: string;
+  total_score: number;
+  raw_score: number;
+  max_score: number;
+  percentage: number;
+  accuracy: number;
+  correct_count: number | null;
+  incorrect_count: number | null;
+  unanswered_count: number | null;
+  section_breakdown: Json;
+  triggered_by: string | null;
+  evaluated_at: string;
+};
+
+export type AttemptEvaluationInsert = {
+  id?: string;
+  attempt_id: string;
+  evaluation_revision?: number;
+  is_current?: boolean;
+  supersedes_evaluation_id?: string | null;
+  evaluation_reason?: EvaluationReason;
+  scoring_algorithm_version?: string;
+  total_score: number;
+  raw_score: number;
+  max_score: number;
+  percentage?: number;
+  accuracy?: number;
+  correct_count?: number | null;
+  incorrect_count?: number | null;
+  unanswered_count?: number | null;
+  section_breakdown?: Json;
+  triggered_by?: string | null;
+  evaluated_at?: string;
+};
+
+export type AttemptEvaluationUpdate = Partial<AttemptEvaluationInsert>;
+
+/**
+ * Per-question evaluation item tracing exact answer key revision used at evaluation time.
+ */
+export type AttemptEvaluationItem = {
+  id: string;
+  evaluation_id: string;
+  question_id: string;
+  answer_key_id: string;
+  answer_key_revision: number;
+  selected_option: string | null;
+  status: AttemptEvaluationItemStatus;
+  is_correct: boolean;
+  marks_awarded: number;
+  max_marks: number;
+  created_at: string;
+};
+
+export type AttemptEvaluationItemInsert = {
+  id?: string;
+  evaluation_id: string;
+  question_id: string;
+  answer_key_id: string;
+  answer_key_revision: number;
+  selected_option?: string | null;
+  status: AttemptEvaluationItemStatus;
+  is_correct: boolean;
+  marks_awarded: number;
+  max_marks: number;
+  created_at?: string;
+};
+
+export type AttemptEvaluationItemUpdate = Partial<AttemptEvaluationItemInsert>;
 
 /**
  * Database schema type for typed Supabase Client.
@@ -279,6 +428,20 @@ export type Database = {
           }
         ];
       };
+      question_answer_keys: {
+        Row: QuestionAnswerKey;
+        Insert: QuestionAnswerKeyInsert;
+        Update: QuestionAnswerKeyUpdate;
+        Relationships: [
+          {
+            foreignKeyName: 'question_answer_keys_question_id_fkey';
+            columns: ['question_id'];
+            isOneToOne: false;
+            referencedRelation: 'questions';
+            referencedColumns: ['id'];
+          }
+        ];
+      };
       user_attempts: {
         Row: UserAttempt;
         Insert: UserAttemptInsert;
@@ -289,6 +452,55 @@ export type Database = {
             columns: ['paper_id'];
             isOneToOne: false;
             referencedRelation: 'test_papers';
+            referencedColumns: ['id'];
+          }
+        ];
+      };
+      attempt_evaluations: {
+        Row: AttemptEvaluation;
+        Insert: AttemptEvaluationInsert;
+        Update: AttemptEvaluationUpdate;
+        Relationships: [
+          {
+            foreignKeyName: 'attempt_evaluations_attempt_id_fkey';
+            columns: ['attempt_id'];
+            isOneToOne: false;
+            referencedRelation: 'user_attempts';
+            referencedColumns: ['id'];
+          },
+          {
+            foreignKeyName: 'attempt_evaluations_supersedes_evaluation_id_fkey';
+            columns: ['supersedes_evaluation_id'];
+            isOneToOne: false;
+            referencedRelation: 'attempt_evaluations';
+            referencedColumns: ['id'];
+          }
+        ];
+      };
+      attempt_evaluation_items: {
+        Row: AttemptEvaluationItem;
+        Insert: AttemptEvaluationItemInsert;
+        Update: AttemptEvaluationItemUpdate;
+        Relationships: [
+          {
+            foreignKeyName: 'attempt_evaluation_items_evaluation_id_fkey';
+            columns: ['evaluation_id'];
+            isOneToOne: false;
+            referencedRelation: 'attempt_evaluations';
+            referencedColumns: ['id'];
+          },
+          {
+            foreignKeyName: 'attempt_evaluation_items_question_id_fkey';
+            columns: ['question_id'];
+            isOneToOne: false;
+            referencedRelation: 'questions';
+            referencedColumns: ['id'];
+          },
+          {
+            foreignKeyName: 'attempt_evaluation_items_answer_key_id_fkey';
+            columns: ['answer_key_id'];
+            isOneToOne: false;
+            referencedRelation: 'question_answer_keys';
             referencedColumns: ['id'];
           }
         ];
