@@ -44,22 +44,24 @@ Rather than chasing an artificial universal `100%` line-coverage metric across U
 - `POST /api/attempts/[id]/submit` & Expiry Worker: Transactionally scores against `question_answer_keys`, writes `attempt_evaluations` (`evaluation_revision = 1`) + per-question `attempt_evaluation_items` (`question_version_id` + `answer_key` revision), verifies retries with matching `(attempt_id, idempotencyKey)` + `request_hash` return the identical result without creating a second evaluation, and verifies reusing the same key with a different payload is rejected (`422` / `409`).
 - `GET /api/papers/[id]` & `GET /api/results/[attemptId]`: Verifies `correct_option` and `explanation` are **never** present prior to evaluation and **only** visible to the owning student afterward; verifies approved answer-key edits do **not** auto-mutate historical evaluations and explicit policy-approved re-evaluation preserves revision `1` while adding revision `2`.
 - **Historical Bank & Mock Generator APIs (`Phase 3`):**
-  - Verifies unapproved, rejected, and unpublished `question_versions` are strictly excluded from generated papers.
+  - Verifies `draft`, `in_review`, `rejected`, and unreleased `approved` `question_versions` are strictly excluded from student-facing mock generation (`status = 'published'` only), while privileged `ADMIN_PREVIEW` workflows never leak to student endpoints.
   - Verifies strict `exam_id` and `target_class` pool isolation (AISSEE vs. JNVST; Class 6 vs. Class 9) unless explicitly configured.
-  - Verifies insufficient eligible question handling fails closed without silent constraint relaxation.
-  - Verifies historical paper immutability (exact ordering, options, passages, marks, language) and generated paper immutability once published or after an attempt starts.
-  - Verifies question-version traceability from generated mocks and `attempt_evaluation_items` back to `question_version_id` and source document/year.
+  - Verifies logical-question (`question_id`) recency avoidance across revised versions, explicit wrong-answer repeat opt-in, and fail-closed bucket shortfall errors without silent constraint relaxation.
+  - Verifies option shuffling rules: historical papers never shuffle; shuffled mocks store exact per-attempt displayed `option_id` sequences (`user_attempts.question_option_orders`), score by canonical `option_id` (not position), and reconstruct exact displayed order in Review Mode.
+  - Verifies draft generated papers can be discarded/regenerated (new run/version), while `published` or attempt-linked paper versions (and historical papers) are strictly immutable.
+  - Verifies question-version provenance & classification snapshots (immutable on `question_versions` regardless of parent `questions` changes) and traceability from `attempt_evaluation_items` back to `question_version_id` and source document/year.
 
 ### 2.3 Database & RLS Verification Tests (Planned Phase 1–3)
 - Execute queries directly with `anon` and `authenticated` (Student A vs. Student B) JWTs against PostgreSQL:
   - Student A cannot `SELECT`, `INSERT`, or `UPDATE` Student B's `user_attempts`, `attempt_responses`, `attempt_evaluations`, or `attempt_evaluation_items`.
   - Neither `anon` nor `authenticated` student roles can `SELECT` from `question_answer_keys` or unpublished `test_paper_versions`.
   - Verify `service_role` routes explicitly reject unauthorized/cross-tenant callers at the application layer before executing privileged queries.
-  - **Four-Eyes & Question-Bank Constraints:** Four-eyes SQL `CHECK` constraint rejects `test_paper_versions` and `question_answer_keys` revisions where `prepared_by = approved_by`; `UNIQUE (paper_version_id, question_version_id)` blocks duplicate questions in generated papers; `UNIQUE (sha256_checksum)` detects duplicate PDFs.
+  - **Four-Eyes & Question-Bank Constraints:** Four-eyes SQL `CHECK` constraint rejects `test_paper_versions` and `question_answer_keys` revisions where `prepared_by = approved_by`; `UNIQUE (paper_version_id, question_id)` blocks duplicate logical questions (even across different versions) in generated papers; scoped `source_documents` checksum index & constraint handle byte-identical uploads without assuming checksum = unique paper.
 
 ### 2.4 Python Worker Tests (`pytest` under `ingestion/tests/` — Planned Phase 4)
-- Bulk ingestion batch orchestration: full batch success, partial batch failure isolation (single corrupt PDF fails independently while sibling documents succeed), and per-document retry/dead-letter transitions.
-- Duplicate PDF detection via SHA-256 checksum and near-duplicate question flagging (`text_fingerprint`).
+- Bulk ingestion batch orchestration: full batch success, partial batch failure isolation (`COMPLETED_WITH_FAILURES`), batch cancellation (`CANCELLED`), per-document retries (`next_retry_at`), and `DEAD_LETTER` handling.
+- Byte-level checksum handling (`sha256_checksum` reuse/reprocess/metadata-conflict detection) vs. semantic duplicate detection (`text_fingerprint` + `pg_trgm`).
+- Failed PDF jobs (`FAILED` / `DEAD_LETTER`) are verified never to become valid extracted drafts directly; manual fallback creates tracked `extracted_questions` (`MANUAL_FALLBACK`) that must pass full validation and four-eyes review.
 - Extraction coverage across both digitally generated PDFs and scanned/skewed historical PDFs (OCR + vision path).
 - Mocked Gemini responses tested against strict Pydantic/JSON schemas: catching incomplete stems, missing or malformed options, invalid KaTeX math expressions, malformed diagram bounding boxes, and missing/mismatched answer keys.
 - Advisory `confidence_score` and AI classification suggestion flagging (verifying low-confidence items are prioritized and high-confidence items still require human review and independent answer-key verification).
