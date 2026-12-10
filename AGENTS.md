@@ -3,7 +3,7 @@
 ## Overview
 A scalable, distraction-free examination portal for **AISSEE** (Sainik School) and **JNVST** (Navodaya) entrance exams (Class 6 & 9), built as a modular monolith with asynchronous Python workers.
 - **Frontend:** Next.js App Router (`next@16.4.2`, React 19), TypeScript, Tailwind CSS v4, Lucide Icons, KaTeX (math notation).
-- **Backend / DB:** PostgreSQL via Supabase (`@supabase/supabase-js`), Next.js Route Handlers.
+- **Backend / DB:** PostgreSQL via Supabase (`@supabase/supabase-js` initial candidate), Next.js Route Handlers.
 - **Ingestion (Planned):** Python 3 workers (`pdf2image`, `psycopg2-binary`, `google-genai`).
 
 ## Directory Layout
@@ -18,14 +18,16 @@ A scalable, distraction-free examination portal for **AISSEE** (Sainik School) a
 - `/docs`: Product requirements, architecture, database design, security, roadmap, test strategy, ingestion design, and ADRs (`docs/decisions/`).
 
 ## Mandatory Engineering Rules for AI Agents
-1. **Read Design Docs First:** Before implementing any feature or fix, review `docs/PRODUCT_REQUIREMENTS.md`, `docs/ARCHITECTURE.md`, `docs/DATABASE_DESIGN.md`, `docs/SECURITY.md`, `docs/IMPLEMENTATION_ROADMAP.md`, `docs/TEST_STRATEGY.md`, and relevant ADRs under `docs/decisions/`.
+1. **Read Design Docs First:** Before implementing any feature or fix, review `docs/PRODUCT_REQUIREMENTS.md`, `docs/ARCHITECTURE.md`, `docs/DATABASE_DESIGN.md`, `docs/SECURITY.md`, `docs/IMPLEMENTATION_ROADMAP.md`, `docs/TEST_STRATEGY.md`, `docs/CONTENT_INGESTION_DESIGN.md`, and relevant ADRs under `docs/decisions/`.
 2. **Respect Architecture Boundaries:** Keep Presentation (`app/`, `components/`, `hooks/`), Application, Domain, and Infrastructure layers cleanly separated. Never put business logic or privileged database access inside client components.
-3. **TDD Is Mandatory for Domain Logic:** Write failing tests first for scoring, attempt lifecycle, validation, and evaluators before implementing changes. Keep domain logic pure and independently testable.
+3. **TDD with Risk-Based Coverage:** Follow TDD for domain logic (write failing tests first). Require exhaustive tests for critical business rules (scoring, deadlines, response sync, authorization, idempotent submission/expiry) and keep domain logic pure and independently testable.
 4. **Incremental Changes & Compatibility:** Do not perform unnecessary rewrites. Preserve existing working functionality and backward compatibility through small, focused, reviewable PRs.
 5. **Never Expose Answer Keys Early:** `correct_option`, answer-key payloads, and scoring metadata must never be sent to client components or public APIs before an attempt is submitted/evaluated.
-6. **Server-Authoritative Timing & Scoring:** Never trust browser clocks, client-calculated timestamps, or client-side scoring. Use server-authoritative `started_at` / `expires_at` deadlines, idempotent submission, and server-side evaluation.
-7. **Resilient CBT State:** Maintain `localStorage` as an offline/refresh recovery buffer alongside server-acknowledged response synchronization.
-8. **Student Safety & UX (Ages 10–14):** Zero ads and zero behavioral tracking anywhere on the portal, especially during active exam sessions. Keep the UI clean, accessible, and responsive.
-9. **Keep ADRs Current:** Update or add an ADR in `docs/decisions/` whenever an architectural or schema decision changes, without marking unresolved choices as Accepted.
-10. **Run Quality Gates Before Completion:** Always execute `npx tsc --noEmit`, `npm run lint`, unit/integration tests (once configured), and `npm run build` before marking work complete.
-11. **Terminal Environment:** Always use the WSL / bash terminal to execute commands. Do not use Windows PowerShell or CMD.
+6. **Guard `service_role` Access:** Supabase `service_role` bypasses RLS and must never reach browser code. Every privileged server operation using `service_role` must first verify caller authentication, role (`RBAC`), and ownership at the application layer.
+7. **Server-Authoritative Timing, Expiry & Evaluation History:** Never trust browser clocks, client-calculated timestamps, or client-side scoring. Use server-authoritative `started_at` / `expires_at` deadlines (zero grace period: `now >= expires_at` triggers `TIME_EXPIRED` auto-submission of last synced responses), concurrency-safe idempotent submission, and immutable evaluation revision history (`attempt_evaluations` + per-question `attempt_evaluation_items`).
+8. **Human-Verified Content Only:** AI extraction confidence scores are advisory signals only; never auto-publish AI output or bypass independent answer-key verification and four-eyes approval.
+9. **Resilient CBT State:** Maintain `localStorage` as an offline/refresh recovery buffer alongside server-acknowledged response synchronization.
+10. **Student Safety & UX (Ages 10–14):** Zero ads and zero behavioral tracking anywhere on the portal, especially during active exam sessions. Keep the UI clean, accessible, and responsive.
+11. **Keep ADRs Current:** Update or add an ADR in `docs/decisions/` whenever an architectural or schema decision changes, without marking unresolved choices as Accepted.
+12. **Run Quality Gates Before Completion:** Always execute `npx tsc --noEmit`, `npm run lint`, unit/integration tests (once configured in Phase 1), and `npm run build` before marking work complete.
+13. **Terminal Environment:** Always use the WSL / bash terminal to execute commands. Do not use Windows PowerShell or CMD.
