@@ -67,7 +67,7 @@ erDiagram
 - **`exams`** `[Current]`: Top-level exam category (`aissee`, `jnvst`).
 - **`subjects` & `topics`** `[Proposed]`: Hierarchical syllabus taxonomy linked to `exam_id` and `target_class` (`6` or `9`) enabling subject/topic analytics (`FR-015`).
 - **`test_papers`** `[Current]`: Logical paper container (`exam_id`, `title`, `year`, `target_class`, `paper_mode`: `previous_year | mock | practice`).
-- **`test_paper_versions`** `[Proposed]`: Immutable snapshot created upon publication (`id`, `paper_id`, `version_number`, `status`: `draft | in_review | approved | published | archived`, `duration_minutes`, `total_marks`, `language_mode`: `ENGLISH_ONLY | REGIONAL_ONLY | BILINGUAL`, `default_locale`, `supported_locales`, `config_json`, `published_at`, `prepared_by`, `approved_by` with `CHECK (prepared_by IS DISTINCT FROM approved_by)`). See `ADR-009`.
+- **`test_paper_versions`** `[Proposed]`: Immutable snapshot created upon publication (`id`, `paper_id`, `version_number`, `status`: `draft | in_review | approved | published | archived`, `duration_minutes`, `total_marks`, `language_mode`: `ENGLISH_ONLY | REGIONAL_ONLY | BILINGUAL`, `default_locale`, `permitted_locales`, `config_json`, `published_at`, `prepared_by`, `approved_by` with `CHECK (prepared_by IS DISTINCT FROM approved_by)`). See `ADR-009`.
 - **`test_paper_sections`** `[Proposed]`: Section order, display name, navigation rules, and per-section configuration for a `paper_version_id`.
 
 ### 3.3 Question Bank, Versioning & Answer-Key Separation (`[Proposed]`)
@@ -78,13 +78,13 @@ erDiagram
 - **`test_paper_questions`** `[Proposed]`: Join table pinning exact `paper_version_id`, `section_id`, `question_version_id`, `question_number` (unique per paper version), and optional paper-specific mark overrides.
 
 ### 3.4 Multilingual Data Model (`[Proposed]`, `NFR-010`, `ADR-009`)
-- Paper-level display policy is configured per `test_paper_versions` (`language_mode`: `ENGLISH_ONLY | REGIONAL_ONLY | BILINGUAL`, `default_locale`, `supported_locales`) subject to official exam rules (`ADR-009`).
+- Paper-level display policy is configured per `test_paper_versions` (`language_mode`: `ENGLISH_ONLY | REGIONAL_ONLY | BILINGUAL`, `default_locale`, `permitted_locales`) subject to official exam rules (`ADR-009`). Bilingual mode renders English and the selected regional language simultaneously within the same question with one option set and one answer selection.
 - **`question_translations` & `passage_translations`** `[Proposed]`: Keyed by `(question_version_id, locale)` and `(passage_id, locale)` with default `'en'` and future `'hi'` / regional locales, storing localized `stem` and `options`; localized explanations live alongside protected answer keys.
 - *Unresolved schema detail (`OD-DB-01`):* Dedicated translation tables vs. JSONB locale columns on `question_versions`.
 
 ### 3.5 Attempts, Response Sync & Evaluation Revision History (`[Current]` + `[Proposed]`)
 - **`user_attempts`** `[Current -> Evolved]`:
-  - Columns: `id` (UUID PK), `user_id` (UUID NOT NULL in production), `paper_version_id` (FK -> `test_paper_versions`), `mode` (`exam | practice`), `status` (`CREATED | IN_PROGRESS | SUBMITTED | EVALUATED`), `submission_reason` (`USER_SUBMITTED | TIME_EXPIRED`, nullable until submitted), `started_at`, `expires_at`, `submitted_at`, `evaluated_at`, `active_session_token`, `last_sync_version`, `submit_idempotency_key`, `submit_request_hash`, `responses_snapshot` (JSONB for recovery), `palette_status` (JSONB), `created_at`, `updated_at`.
+  - Columns: `id` (UUID PK), `user_id` (UUID NOT NULL in production), `paper_version_id` (FK -> `test_paper_versions`), `mode` (`exam | practice`), `selected_locale` (validated against paper `permitted_locales` per `ADR-009`), `status` (`CREATED | IN_PROGRESS | SUBMITTED | EVALUATED`), `submission_reason` (`USER_SUBMITTED | TIME_EXPIRED`, nullable until submitted), `started_at`, `expires_at`, `submitted_at`, `evaluated_at`, `active_session_token`, `last_sync_version`, `submit_idempotency_key`, `submit_request_hash`, `responses_snapshot` (JSONB for recovery), `palette_status` (JSONB), `created_at`, `updated_at`.
   - Uniqueness & idempotency: `UNIQUE (id, submit_idempotency_key)` on `user_attempts` (or dedicated `attempt_idempotency_keys` scoped by `(attempt_id, operation, idempotency_key)` storing `request_hash` and `response_snapshot`); sync batch keys scoped uniquely by `(attempt_id, idempotency_key)`.
 - **`attempt_responses`** `[Proposed]`: Persisted per-question response rows (`attempt_id`, `question_version_id`, `response_payload` JSONB, `palette_status`, `client_version`, `idempotency_key`, `updated_at`) with `UNIQUE (attempt_id, question_version_id)`.
 - **`attempt_events`** `[Proposed]`: Append-only timeline (`STARTED`, `TAB_TAKEOVER`, `SYNC_BATCH`, `SUBMITTED`, `AUTO_SUBMIT_ON_EXPIRY`, `EVALUATED`, `RE_EVALUATED`) for dispute investigation and observability.
