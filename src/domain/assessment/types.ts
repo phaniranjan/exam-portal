@@ -42,11 +42,11 @@ export interface ScoringConfig {
   /** Fallback negative marks magnitude (>= 0) when negative marking is enabled. Defaults to 0. */
   readonly defaultNegativeMarks?: number;
   /**
-   * Explicit toggle for negative marking. When false, negative deductions are always 0
-   * regardless of per-question negativeMarks metadata.
+   * Explicit toggle for negative marking. Defaults to false when omitted so
+   * negative deductions are never assumed unless explicitly enabled.
    */
   readonly negativeMarkingEnabled?: boolean;
-  /** Lower bound applied to total and section display scores; pass null to disable flooring. Defaults to 0. */
+  /** Lower bound applied to overall totalScore only; pass null to disable flooring. Defaults to 0. */
   readonly scoreFloor?: number | null;
 }
 
@@ -70,7 +70,6 @@ export interface SectionScoreSummary {
   readonly incorrectCount: number;
   readonly unansweredCount: number;
   readonly rawScore: number;
-  readonly score: number;
   readonly maxScore: number;
   readonly percentage: number;
   readonly accuracy: number;

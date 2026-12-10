@@ -62,7 +62,7 @@ function parseScoringConfig(config?: ScoringConfig): ScaledConfig {
     return {
       defaultPositiveMarksScaled: undefined,
       defaultNegativeMarksScaled: undefined,
-      negativeMarkingEnabled: true,
+      negativeMarkingEnabled: false,
       scoreFloorScaled: 0,
     };
   }
@@ -97,7 +97,7 @@ function parseScoringConfig(config?: ScoringConfig): ScaledConfig {
   return {
     defaultPositiveMarksScaled,
     defaultNegativeMarksScaled,
-    negativeMarkingEnabled: config.negativeMarkingEnabled ?? true,
+    negativeMarkingEnabled: config.negativeMarkingEnabled ?? false,
     scoreFloorScaled,
   };
 }
@@ -435,21 +435,17 @@ export function scoreAssessment(input: ScoreAssessmentInput): AssessmentResult {
 
   const sectionSummaries: SectionScoreSummary[] = Array.from(
     sectionAccumulators.values(),
-    (sec) => {
-      const flooredSectionScaled = applyFloor(sec.rawScoreScaled, scaledConfig.scoreFloorScaled);
-      return {
-        section: sec.section,
-        totalQuestions: sec.totalQuestions,
-        correctCount: sec.correctCount,
-        incorrectCount: sec.incorrectCount,
-        unansweredCount: sec.unansweredCount,
-        rawScore: fromScaled(sec.rawScoreScaled),
-        score: fromScaled(flooredSectionScaled),
-        maxScore: fromScaled(sec.maxScoreScaled),
-        percentage: computePercentage(flooredSectionScaled, sec.maxScoreScaled),
-        accuracy: computeAccuracy(sec.correctCount, sec.incorrectCount),
-      };
-    }
+    (sec) => ({
+      section: sec.section,
+      totalQuestions: sec.totalQuestions,
+      correctCount: sec.correctCount,
+      incorrectCount: sec.incorrectCount,
+      unansweredCount: sec.unansweredCount,
+      rawScore: fromScaled(sec.rawScoreScaled),
+      maxScore: fromScaled(sec.maxScoreScaled),
+      percentage: computePercentage(sec.rawScoreScaled, sec.maxScoreScaled),
+      accuracy: computeAccuracy(sec.correctCount, sec.incorrectCount),
+    })
   );
 
   return {

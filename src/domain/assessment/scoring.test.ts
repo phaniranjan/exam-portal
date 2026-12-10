@@ -208,7 +208,7 @@ describe('Assessment scoring domain', () => {
         config: { negativeMarkingEnabled: true },
       });
 
-      // Overall sum is (+4 - 1) + (-1) + 0 = +2 (NOT 3 + 0 = 3)
+      // Overall raw sum is (+4 - 1) + (-1) + 0 = +2; section summaries preserve rawScore without independent flooring
       expect(result.rawScore).toBe(2);
       expect(result.totalScore).toBe(2);
       expect(result.maxScore).toBe(12);
@@ -220,7 +220,6 @@ describe('Assessment scoring domain', () => {
           incorrectCount: 1,
           unansweredCount: 0,
           rawScore: 3,
-          score: 3,
           maxScore: 8,
           percentage: 37.5,
           accuracy: 50,
@@ -232,7 +231,6 @@ describe('Assessment scoring domain', () => {
           incorrectCount: 1,
           unansweredCount: 0,
           rawScore: -1,
-          score: 0,
           maxScore: 2,
           percentage: 0,
           accuracy: 0,
@@ -244,7 +242,6 @@ describe('Assessment scoring domain', () => {
           incorrectCount: 0,
           unansweredCount: 1,
           rawScore: 0,
-          score: 0,
           maxScore: 2,
           percentage: 0,
           accuracy: 0,
@@ -287,11 +284,11 @@ describe('Assessment scoring domain', () => {
       expect(result.maxScore).toBe(8);
     });
 
-    it('enforces default score floor of 0 when deductions exceed earned marks', () => {
+    it('enforces default overall score floor of 0 while preserving negative raw section scores', () => {
       const result = scoreAssessment({
         questions: [
-          makeQuestion('q-1', 1, 'Math', { positiveMarks: 2, negativeMarks: 1 }),
-          makeQuestion('q-2', 2, 'Math', { positiveMarks: 2, negativeMarks: 1 }),
+          makeQuestion('q-1', 1, 'Mathematics', { positiveMarks: 2, negativeMarks: 1 }),
+          makeQuestion('q-2', 2, 'Intelligence', { positiveMarks: 2, negativeMarks: 1.5 }),
         ],
         answerKeys: [
           { questionId: 'q-1', correctOptionId: 'A' },
@@ -304,9 +301,11 @@ describe('Assessment scoring domain', () => {
         config: { negativeMarkingEnabled: true },
       });
 
-      expect(result.rawScore).toBe(-2);
+      expect(result.rawScore).toBe(-2.5);
       expect(result.totalScore).toBe(0);
       expect(result.percentage).toBe(0);
+      expect(result.sectionSummaries[0]?.rawScore).toBe(-1);
+      expect(result.sectionSummaries[1]?.rawScore).toBe(-1.5);
     });
 
     it('allows negative totalScore when scoreFloor is explicitly null', () => {
@@ -343,11 +342,32 @@ describe('Assessment scoring domain', () => {
       expect(result.questionEvaluations[1]?.marksAwarded).toBe(0);
     });
 
-    it('does not assume negative marking when config omits negativeMarkingEnabled and negativeMarks', () => {
+    it('defaults negativeMarkingEnabled to false when config is omitted even with negativeMarks metadata', () => {
+      const result = scoreAssessment({
+        questions: [
+          makeQuestion('q-1', 1, 'Math', { positiveMarks: 3, negativeMarks: 1 }),
+          makeQuestion('q-2', 2, 'Math', { positiveMarks: 3, negativeMarks: 1 }),
+        ],
+        answerKeys: [
+          { questionId: 'q-1', correctOptionId: 'A' },
+          { questionId: 'q-2', correctOptionId: 'B', negativeMarks: 0.5 },
+        ],
+        responses: [
+          { questionId: 'q-1', selectedOptionId: 'A' },
+          { questionId: 'q-2', selectedOptionId: 'D' },
+        ],
+      });
+
+      expect(result.totalScore).toBe(3);
+      expect(result.rawScore).toBe(3);
+      expect(result.questionEvaluations[1]?.marksAwarded).toBe(0);
+    });
+
+    it('defaults negativeMarkingEnabled to false when omitted inside config even if defaultNegativeMarks is provided', () => {
       const result = scoreAssessment({
         questions: [
           makeQuestion('q-1', 1, 'Math'),
-          makeQuestion('q-2', 2, 'Math'),
+          makeQuestion('q-2', 2, 'Math', { negativeMarks: 0.5 }),
         ],
         answerKeys: [
           { questionId: 'q-1', correctOptionId: 'A' },
@@ -357,10 +377,11 @@ describe('Assessment scoring domain', () => {
           { questionId: 'q-1', selectedOptionId: 'A' },
           { questionId: 'q-2', selectedOptionId: 'D' },
         ],
-        config: { defaultPositiveMarks: 4 },
+        config: { defaultPositiveMarks: 4, defaultNegativeMarks: 1 },
       });
 
       expect(result.totalScore).toBe(4);
+      expect(result.rawScore).toBe(4);
       expect(result.questionEvaluations[1]?.marksAwarded).toBe(0);
     });
 
