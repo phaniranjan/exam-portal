@@ -52,207 +52,203 @@ BEGIN
     RAISE EXCEPTION 'Expected anon, authenticated, and service_role EXECUTE privileges on list_published_paper_summaries()';
   END IF;
 
-  -- 2. Create unpublished draft paper + question + answer key as service_role for cross-role isolation tests
+  -- 2. Run role & unpublished-draft isolation assertions inside a savepoint-backed subtransaction
+  --    so immutable fixture rows (question_answer_keys / questions) roll back cleanly on P0999.
   BEGIN
-    SET LOCAL ROLE service_role;
-
-    SELECT COUNT(*)::INT
-    INTO v_expected_count
-    FROM public.questions
-    WHERE paper_id = 'b0000000-0000-0000-0000-000000000001';
-
-    SELECT COUNT(*)::INT, MAX(question_count)
-    INTO v_seeded_count, v_question_count
-    FROM public.list_published_paper_summaries()
-    WHERE id = 'b0000000-0000-0000-0000-000000000001';
-
-    IF v_expected_count < 5 OR v_seeded_count <> 1 OR v_question_count <> v_expected_count THEN
-      RAISE EXCEPTION 'Expected seeded published paper summary with question_count = %, got count=%, q=%',
-        v_expected_count, v_seeded_count, v_question_count;
-    END IF;
-
-    INSERT INTO public.test_papers (
-      id, exam_id, title, year, target_class, duration_minutes, total_marks, sections, is_published
-    ) VALUES (
-      v_unpublished_paper, v_exam_id, 'Draft Unpublished Paper 008', 2025, 6, 30, 10, '{Mathematics}', false
-    ) ON CONFLICT (id) DO NOTHING;
-
-    INSERT INTO public.questions (
-      id, paper_id, section, question_number, question_text, options, correct_option, marks, negative_marks, explanation
-    ) VALUES (
-      v_unpublished_question,
-      v_unpublished_paper,
-      'Mathematics',
-      1,
-      'Draft secret question 008',
-      '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb,
-      'B',
-      2,
-      0,
-      'Draft secret explanation'
-    ) ON CONFLICT (id) DO NOTHING;
-
-    INSERT INTO public.question_answer_keys (
-      id, question_id, revision_number, correct_option, marks, negative_marks, explanation, is_current, change_reason
-    ) VALUES (
-      v_unpublished_key,
-      v_unpublished_question,
-      1,
-      'B',
-      2,
-      0,
-      'Draft secret explanation',
-      true,
-      'migration 008 test draft'
-    ) ON CONFLICT (id) DO NOTHING;
-
-    -- Unpublished paper must remain excluded even for service_role (BYPASSRLS)
-    SELECT COUNT(*) INTO v_unpub_present
-    FROM public.list_published_paper_summaries()
-    WHERE id = v_unpublished_paper;
-
-    IF v_unpub_present <> 0 THEN
-      RAISE EXCEPTION 'Expected unpublished paper to be excluded from list_published_paper_summaries() for service_role';
-    END IF;
-
-    RESET ROLE;
-  EXCEPTION WHEN OTHERS THEN
-    RESET ROLE;
-    RAISE;
-  END;
-
-  -- 3. Verify anon role behavior: published summaries succeed, draft excluded, protected columns/tables stay blocked
-  BEGIN
-    SET LOCAL ROLE anon;
-
-    SELECT COUNT(*)::INT, MAX(question_count)
-    INTO v_seeded_count, v_question_count
-    FROM public.list_published_paper_summaries()
-    WHERE id = 'b0000000-0000-0000-0000-000000000001';
-
-    IF v_seeded_count <> 1 OR v_question_count <> v_expected_count THEN
-      RAISE EXCEPTION 'Expected anon execute to see seeded summary (q=%), got count=%, q=%',
-        v_expected_count, v_seeded_count, v_question_count;
-    END IF;
-
-    SELECT COUNT(*) INTO v_unpub_present
-    FROM public.list_published_paper_summaries()
-    WHERE id = v_unpublished_paper;
-
-    IF v_unpub_present <> 0 THEN
-      RAISE EXCEPTION 'Expected unpublished paper to be excluded from list_published_paper_summaries() for anon';
-    END IF;
-
-    v_threw := false;
     BEGIN
-      PERFORM correct_option FROM public.questions LIMIT 1;
-    EXCEPTION WHEN insufficient_privilege THEN
-      GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
-      IF v_sqlstate = '42501' THEN v_threw := true; END IF;
-    END;
-    IF NOT v_threw THEN
-      RAISE EXCEPTION 'Expected anon SELECT correct_option ON public.questions to remain denied (42501)';
-    END IF;
+      SET LOCAL ROLE service_role;
 
-    v_threw := false;
+      SELECT COUNT(*)::INT
+      INTO v_expected_count
+      FROM public.questions
+      WHERE paper_id = 'b0000000-0000-0000-0000-000000000001';
+
+      SELECT COUNT(*)::INT, MAX(question_count)
+      INTO v_seeded_count, v_question_count
+      FROM public.list_published_paper_summaries()
+      WHERE id = 'b0000000-0000-0000-0000-000000000001';
+
+      IF v_expected_count < 5 OR v_seeded_count <> 1 OR v_question_count <> v_expected_count THEN
+        RAISE EXCEPTION 'Expected seeded published paper summary with question_count = %, got count=%, q=%',
+          v_expected_count, v_seeded_count, v_question_count;
+      END IF;
+
+      INSERT INTO public.test_papers (
+        id, exam_id, title, year, target_class, duration_minutes, total_marks, sections, is_published
+      ) VALUES (
+        v_unpublished_paper, v_exam_id, 'Draft Unpublished Paper 008', 2025, 6, 30, 10, '{Mathematics}', false
+      ) ON CONFLICT (id) DO NOTHING;
+
+      INSERT INTO public.questions (
+        id, paper_id, section, question_number, question_text, options, correct_option, marks, negative_marks, explanation
+      ) VALUES (
+        v_unpublished_question,
+        v_unpublished_paper,
+        'Mathematics',
+        1,
+        'Draft secret question 008',
+        '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb,
+        'B',
+        2,
+        0,
+        'Draft secret explanation'
+      ) ON CONFLICT (id) DO NOTHING;
+
+      INSERT INTO public.question_answer_keys (
+        id, question_id, revision_number, is_current, correct_option, marks, negative_marks, explanation
+      ) VALUES (
+        v_unpublished_key,
+        v_unpublished_question,
+        1,
+        true,
+        'B',
+        2,
+        0,
+        'Draft secret explanation'
+      ) ON CONFLICT (id) DO NOTHING;
+
+      -- Unpublished paper must remain excluded even for service_role (BYPASSRLS)
+      SELECT COUNT(*) INTO v_unpub_present
+      FROM public.list_published_paper_summaries()
+      WHERE id = v_unpublished_paper;
+
+      IF v_unpub_present <> 0 THEN
+        RAISE EXCEPTION 'Expected unpublished paper to be excluded from list_published_paper_summaries() for service_role';
+      END IF;
+
+      RESET ROLE;
+    EXCEPTION WHEN OTHERS THEN
+      RESET ROLE;
+      RAISE;
+    END;
+
+    -- 3. Verify anon role behavior: published summaries succeed, draft excluded, protected columns/tables stay blocked
     BEGIN
-      PERFORM explanation FROM public.questions LIMIT 1;
-    EXCEPTION WHEN insufficient_privilege THEN
-      GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
-      IF v_sqlstate = '42501' THEN v_threw := true; END IF;
-    END;
-    IF NOT v_threw THEN
-      RAISE EXCEPTION 'Expected anon SELECT explanation ON public.questions to remain denied (42501)';
-    END IF;
+      SET LOCAL ROLE anon;
 
-    v_threw := false;
+      SELECT COUNT(*)::INT, MAX(question_count)
+      INTO v_seeded_count, v_question_count
+      FROM public.list_published_paper_summaries()
+      WHERE id = 'b0000000-0000-0000-0000-000000000001';
+
+      IF v_seeded_count <> 1 OR v_question_count <> v_expected_count THEN
+        RAISE EXCEPTION 'Expected anon execute to see seeded summary (q=%), got count=%, q=%',
+          v_expected_count, v_seeded_count, v_question_count;
+      END IF;
+
+      SELECT COUNT(*) INTO v_unpub_present
+      FROM public.list_published_paper_summaries()
+      WHERE id = v_unpublished_paper;
+
+      IF v_unpub_present <> 0 THEN
+        RAISE EXCEPTION 'Expected unpublished paper to be excluded from list_published_paper_summaries() for anon';
+      END IF;
+
+      v_threw := false;
+      BEGIN
+        PERFORM correct_option FROM public.questions LIMIT 1;
+      EXCEPTION WHEN insufficient_privilege THEN
+        GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
+        IF v_sqlstate = '42501' THEN v_threw := true; END IF;
+      END;
+      IF NOT v_threw THEN
+        RAISE EXCEPTION 'Expected anon SELECT correct_option ON public.questions to remain denied (42501)';
+      END IF;
+
+      v_threw := false;
+      BEGIN
+        PERFORM explanation FROM public.questions LIMIT 1;
+      EXCEPTION WHEN insufficient_privilege THEN
+        GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
+        IF v_sqlstate = '42501' THEN v_threw := true; END IF;
+      END;
+      IF NOT v_threw THEN
+        RAISE EXCEPTION 'Expected anon SELECT explanation ON public.questions to remain denied (42501)';
+      END IF;
+
+      v_threw := false;
+      BEGIN
+        PERFORM id FROM public.question_answer_keys LIMIT 1;
+      EXCEPTION WHEN insufficient_privilege THEN
+        GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
+        IF v_sqlstate = '42501' THEN v_threw := true; END IF;
+      END;
+      IF NOT v_threw THEN
+        RAISE EXCEPTION 'Expected anon SELECT ON public.question_answer_keys to remain denied (42501)';
+      END IF;
+
+      RESET ROLE;
+    EXCEPTION WHEN OTHERS THEN
+      RESET ROLE;
+      RAISE;
+    END;
+
+    -- 4. Verify authenticated role behavior: published summaries succeed, draft excluded, protected columns/tables stay blocked
     BEGIN
-      PERFORM id FROM public.question_answer_keys LIMIT 1;
-    EXCEPTION WHEN insufficient_privilege THEN
-      GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
-      IF v_sqlstate = '42501' THEN v_threw := true; END IF;
+      PERFORM set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', true);
+      SET LOCAL ROLE authenticated;
+
+      SELECT COUNT(*)::INT, MAX(question_count)
+      INTO v_seeded_count, v_question_count
+      FROM public.list_published_paper_summaries()
+      WHERE id = 'b0000000-0000-0000-0000-000000000001';
+
+      IF v_seeded_count <> 1 OR v_question_count <> v_expected_count THEN
+        RAISE EXCEPTION 'Expected authenticated execute to see seeded summary (q=%), got count=%, q=%',
+          v_expected_count, v_seeded_count, v_question_count;
+      END IF;
+
+      SELECT COUNT(*) INTO v_unpub_present
+      FROM public.list_published_paper_summaries()
+      WHERE id = v_unpublished_paper;
+
+      IF v_unpub_present <> 0 THEN
+        RAISE EXCEPTION 'Expected unpublished paper to be excluded from list_published_paper_summaries() for authenticated';
+      END IF;
+
+      v_threw := false;
+      BEGIN
+        PERFORM correct_option FROM public.questions LIMIT 1;
+      EXCEPTION WHEN insufficient_privilege THEN
+        GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
+        IF v_sqlstate = '42501' THEN v_threw := true; END IF;
+      END;
+      IF NOT v_threw THEN
+        RAISE EXCEPTION 'Expected authenticated SELECT correct_option ON public.questions to remain denied (42501)';
+      END IF;
+
+      v_threw := false;
+      BEGIN
+        PERFORM explanation FROM public.questions LIMIT 1;
+      EXCEPTION WHEN insufficient_privilege THEN
+        GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
+        IF v_sqlstate = '42501' THEN v_threw := true; END IF;
+      END;
+      IF NOT v_threw THEN
+        RAISE EXCEPTION 'Expected authenticated SELECT explanation ON public.questions to remain denied (42501)';
+      END IF;
+
+      v_threw := false;
+      BEGIN
+        PERFORM id FROM public.question_answer_keys LIMIT 1;
+      EXCEPTION WHEN insufficient_privilege THEN
+        GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
+        IF v_sqlstate = '42501' THEN v_threw := true; END IF;
+      END;
+      IF NOT v_threw THEN
+        RAISE EXCEPTION 'Expected authenticated SELECT ON public.question_answer_keys to remain denied (42501)';
+      END IF;
+
+      RESET ROLE;
+    EXCEPTION WHEN OTHERS THEN
+      RESET ROLE;
+      RAISE;
     END;
-    IF NOT v_threw THEN
-      RAISE EXCEPTION 'Expected anon SELECT ON public.question_answer_keys to remain denied (42501)';
-    END IF;
 
-    RESET ROLE;
-  EXCEPTION WHEN OTHERS THEN
-    RESET ROLE;
-    RAISE;
-  END;
-
-  -- 4. Verify authenticated role behavior: published summaries succeed, draft excluded, protected columns/tables stay blocked
-  BEGIN
-    PERFORM set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', true);
-    SET LOCAL ROLE authenticated;
-
-    SELECT COUNT(*)::INT, MAX(question_count)
-    INTO v_seeded_count, v_question_count
-    FROM public.list_published_paper_summaries()
-    WHERE id = 'b0000000-0000-0000-0000-000000000001';
-
-    IF v_seeded_count <> 1 OR v_question_count <> v_expected_count THEN
-      RAISE EXCEPTION 'Expected authenticated execute to see seeded summary (q=%), got count=%, q=%',
-        v_expected_count, v_seeded_count, v_question_count;
-    END IF;
-
-    SELECT COUNT(*) INTO v_unpub_present
-    FROM public.list_published_paper_summaries()
-    WHERE id = v_unpublished_paper;
-
-    IF v_unpub_present <> 0 THEN
-      RAISE EXCEPTION 'Expected unpublished paper to be excluded from list_published_paper_summaries() for authenticated';
-    END IF;
-
-    v_threw := false;
-    BEGIN
-      PERFORM correct_option FROM public.questions LIMIT 1;
-    EXCEPTION WHEN insufficient_privilege THEN
-      GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
-      IF v_sqlstate = '42501' THEN v_threw := true; END IF;
-    END;
-    IF NOT v_threw THEN
-      RAISE EXCEPTION 'Expected authenticated SELECT correct_option ON public.questions to remain denied (42501)';
-    END IF;
-
-    v_threw := false;
-    BEGIN
-      PERFORM explanation FROM public.questions LIMIT 1;
-    EXCEPTION WHEN insufficient_privilege THEN
-      GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
-      IF v_sqlstate = '42501' THEN v_threw := true; END IF;
-    END;
-    IF NOT v_threw THEN
-      RAISE EXCEPTION 'Expected authenticated SELECT explanation ON public.questions to remain denied (42501)';
-    END IF;
-
-    v_threw := false;
-    BEGIN
-      PERFORM id FROM public.question_answer_keys LIMIT 1;
-    EXCEPTION WHEN insufficient_privilege THEN
-      GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
-      IF v_sqlstate = '42501' THEN v_threw := true; END IF;
-    END;
-    IF NOT v_threw THEN
-      RAISE EXCEPTION 'Expected authenticated SELECT ON public.question_answer_keys to remain denied (42501)';
-    END IF;
-
-    RESET ROLE;
-  EXCEPTION WHEN OTHERS THEN
-    RESET ROLE;
-    RAISE;
-  END;
-
-  -- 5. Clean up unpublished draft fixture
-  BEGIN
-    SET LOCAL ROLE service_role;
-    DELETE FROM public.question_answer_keys WHERE id = v_unpublished_key;
-    DELETE FROM public.questions WHERE id = v_unpublished_question;
-    DELETE FROM public.test_papers WHERE id = v_unpublished_paper;
-    RESET ROLE;
-  EXCEPTION WHEN OTHERS THEN
-    RESET ROLE;
-    RAISE;
+    -- Intentionally trigger savepoint rollback of the unpublished test fixture
+    RAISE EXCEPTION 'migration 008 fixture rollback' USING ERRCODE = 'P0999';
+  EXCEPTION
+    WHEN SQLSTATE 'P0999' THEN
+      RESET ROLE;
   END;
 END $$;
