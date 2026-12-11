@@ -8,6 +8,8 @@ import {
   createPublicServerSupabaseClient,
   createUserScopedSupabaseClient,
 } from '@/lib/supabaseServer';
+import { isProvisionalGuardianOnboardingEnabled } from '@/lib/guardianAuthServer';
+import { isProvisionalOnboardingEnabled } from '@/src/application/services/provisionalOnboardingFlag';
 import { mockQuestions } from '@/lib/mockData';
 
 const ROOT_DIR = process.cwd();
@@ -197,6 +199,21 @@ describe('Server Supabase security boundaries', () => {
     ).toThrow(/server/i);
     expect(() => createPublicServerSupabaseClient()).toThrow(/server/i);
   });
+
+  it('uses canonical EXAM_PORTAL_ALLOW_PROVISIONAL_ONBOARDING consistently across guardian and student auth', () => {
+    delete process.env.EXAM_PORTAL_ALLOW_PROVISIONAL_ONBOARDING;
+    process.env.ENABLE_PROVISIONAL_GUARDIAN_ONBOARDING = 'true';
+    expect(isProvisionalOnboardingEnabled()).toBe(false);
+    expect(isProvisionalGuardianOnboardingEnabled()).toBe(false);
+
+    process.env.EXAM_PORTAL_ALLOW_PROVISIONAL_ONBOARDING = 'false';
+    expect(isProvisionalOnboardingEnabled()).toBe(false);
+    expect(isProvisionalGuardianOnboardingEnabled()).toBe(false);
+
+    process.env.EXAM_PORTAL_ALLOW_PROVISIONAL_ONBOARDING = 'true';
+    expect(isProvisionalOnboardingEnabled()).toBe(true);
+    expect(isProvisionalGuardianOnboardingEnabled()).toBe(true);
+  });
 });
 
 describe('Module dependency graph and RSC boundary verification', () => {
@@ -246,6 +263,9 @@ describe('Module dependency graph and RSC boundary verification', () => {
       'lib/authServer.ts',
       'lib/submissionHttpError.ts',
       'src/infrastructure/supabase/attemptSubmissionRepository.ts',
+      'src/infrastructure/supabase/studentAuthRepository.ts',
+      'src/infrastructure/auth/pinHasher.ts',
+      'src/infrastructure/auth/sessionTokens.ts',
     ];
     for (const relPath of serverFilesToGuard) {
       const src = fs.readFileSync(path.join(ROOT_DIR, relPath), 'utf8');
@@ -284,6 +304,9 @@ describe('Module dependency graph and RSC boundary verification', () => {
       path.normalize(path.join(ROOT_DIR, 'lib/supabaseServer.ts')),
       path.normalize(path.join(ROOT_DIR, 'lib/examService.ts')),
       path.normalize(path.join(ROOT_DIR, 'lib/mockData.ts')),
+      path.normalize(path.join(ROOT_DIR, 'src/infrastructure/auth/pinHasher.ts')),
+      path.normalize(path.join(ROOT_DIR, 'src/infrastructure/auth/sessionTokens.ts')),
+      path.normalize(path.join(ROOT_DIR, 'src/infrastructure/supabase/studentAuthRepository.ts')),
     ];
 
     for (const filePath of reachableFiles) {
