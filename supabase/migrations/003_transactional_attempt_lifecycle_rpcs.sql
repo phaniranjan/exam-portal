@@ -38,7 +38,8 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_paper RECORD;
-  v_existing RECORD;
+  v_paper_found BOOLEAN := false;
+  v_existing public.user_attempts%ROWTYPE;
   v_expires_at TIMESTAMPTZ;
 BEGIN
   IF p_user_id IS NULL THEN
@@ -57,9 +58,10 @@ BEGIN
     WHERE tp.id = p_paper_identifier::uuid
       AND tp.is_published = true
     LIMIT 1;
+    v_paper_found := FOUND;
   END IF;
 
-  IF v_paper IS NULL THEN
+  IF NOT v_paper_found THEN
     SELECT tp.id, tp.duration_minutes, tp.total_marks
     INTO v_paper
     FROM public.exams e
@@ -68,9 +70,10 @@ BEGIN
       AND tp.is_published = true
     ORDER BY tp.created_at DESC
     LIMIT 1;
+    v_paper_found := FOUND;
   END IF;
 
-  IF v_paper IS NULL THEN
+  IF NOT v_paper_found THEN
     RAISE EXCEPTION 'Published paper "%" not found', p_paper_identifier USING ERRCODE = 'P0404';
   END IF;
 
@@ -89,7 +92,7 @@ BEGIN
   LIMIT 1
   FOR UPDATE;
 
-  IF v_existing IS NOT NULL THEN
+  IF FOUND THEN
     IF v_existing.status = 'CREATED' THEN
       v_expires_at := p_now + make_interval(mins => GREATEST(v_paper.duration_minutes, 1));
       UPDATE public.user_attempts
