@@ -586,6 +586,24 @@ export type AccountRecoveryEventInsert = {
 
 export type AccountRecoveryEventUpdate = Partial<AccountRecoveryEventInsert>;
 
+export type AuthRateLimit = {
+  bucket_key: string;
+  attempt_count: number;
+  window_started_at: string;
+  blocked_until: string | null;
+  updated_at: string;
+};
+
+export type AuthRateLimitInsert = {
+  bucket_key: string;
+  attempt_count?: number;
+  window_started_at?: string;
+  blocked_until?: string | null;
+  updated_at?: string;
+};
+
+export type AuthRateLimitUpdate = Partial<AuthRateLimitInsert>;
+
 /**
  * Database schema type for typed Supabase Client.
  */
@@ -834,6 +852,12 @@ export type Database = {
             referencedColumns: ['id'];
           }
         ];
+      };
+      auth_rate_limits: {
+        Row: AuthRateLimit;
+        Insert: AuthRateLimitInsert;
+        Update: AuthRateLimitUpdate;
+        Relationships: [];
       };
     };
     Views: Record<string, never>;

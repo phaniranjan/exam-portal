@@ -41,6 +41,10 @@ jobs:
       - name: Verify client bundles and RSC output for leaks
         run: npm run verify:bundle
 
+      - name: Verify native @node-rs/argon2 runtime compatibility with Next.js config
+        run: |
+          node -e "const fs=require('node:fs'); const cfg=fs.readFileSync('next.config.ts','utf8'); if(!cfg.includes(\"@node-rs/argon2\")) throw new Error('Missing serverExternalPackages'); const {hash,verify}=require('@node-rs/argon2'); hash('482915',{algorithm:2,memoryCost:19456,timeCost:2,parallelism:1,outputLen:32}).then(h=>verify(h,'482915')).then(ok=>{if(!ok)process.exit(1); console.log('Argon2id native runtime verified');});"
+
   postgres-migration-test:
     name: PostgreSQL Migration & RLS Integration
     runs-on: ubuntu-latest
@@ -90,7 +94,10 @@ jobs:
             -f supabase/migrations/005_identity_and_consent_foundation.sql \
             -f tests/db/migration_005_postgres_integration.sql \
             -f supabase/migrations/006_guardian_onboarding_rpcs.sql \
-            -f tests/db/migration_006_postgres_integration.sql
+            -f tests/db/migration_006_postgres_integration.sql \
+            -f supabase/migrations/007_student_auth_and_pin_rpcs.sql \
+            -f tests/db/migration_007_postgres_integration.sql
+          bash tests/db/test_migration_007_session_rotation_race.sh
 
           set +e
           stderr_output=$(psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
@@ -124,6 +131,12 @@ jobs:
           if psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
             -f supabase/rollbacks/005_identity_and_consent_foundation_rollback.sql; then
             echo "Rollback 005 should have refused because persisted identity/audit data exists"
+            exit 1
+          fi
+
+          if psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+            -f supabase/rollbacks/007_student_auth_and_pin_rpcs_rollback.sql; then
+            echo "Rollback 007 should have refused because persisted rate-limit data exists"
             exit 1
           fi
 
@@ -161,4 +174,7 @@ jobs:
             -f supabase/migrations/005_identity_and_consent_foundation.sql \
             -f supabase/migrations/006_guardian_onboarding_rpcs.sql \
             -f supabase/rollbacks/006_guardian_onboarding_rpcs_rollback.sql \
-            -f supabase/migrations/006_guardian_onboarding_rpcs.sql
+            -f supabase/migrations/006_guardian_onboarding_rpcs.sql \
+            -f supabase/migrations/007_student_auth_and_pin_rpcs.sql \
+            -f supabase/rollbacks/007_student_auth_and_pin_rpcs_rollback.sql \
+            -f supabase/migrations/007_student_auth_and_pin_rpcs.sql
