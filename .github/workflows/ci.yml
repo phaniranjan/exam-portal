@@ -84,6 +84,9 @@ jobs:
             -f supabase/migrations/003_transactional_attempt_lifecycle_rpcs.sql \
             -f tests/db/migration_003_postgres_integration.sql
           bash tests/db/test_migration_003_lock_races.sh
+          psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+            -f supabase/migrations/004_stage_b_privilege_lockdown.sql \
+            -f tests/db/migration_004_postgres_integration.sql
 
           set +e
           stderr_output=$(psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
@@ -139,4 +142,7 @@ jobs:
             -f supabase/migrations/002_security_and_evaluation_hardening.sql \
             -f supabase/migrations/003_transactional_attempt_lifecycle_rpcs.sql \
             -f supabase/rollbacks/003_transactional_attempt_lifecycle_rpcs_rollback.sql \
-            -f supabase/migrations/003_transactional_attempt_lifecycle_rpcs.sql
+            -f supabase/migrations/003_transactional_attempt_lifecycle_rpcs.sql \
+            -f supabase/migrations/004_stage_b_privilege_lockdown.sql \
+            -f supabase/rollbacks/004_stage_b_privilege_lockdown_rollback.sql \
+            -f supabase/migrations/004_stage_b_privilege_lockdown.sql

@@ -32,7 +32,7 @@ INSERT INTO public.user_attempts (
   '$PAPER_ID',
   'IN_PROGRESS',
   clock_timestamp() - interval '24 minutes',
-  clock_timestamp() + interval '1.2 seconds',
+  clock_timestamp() + interval '2.0 seconds',
   'lock-sync-tok',
   '{}'::jsonb,
   '{}'::jsonb,
@@ -40,12 +40,12 @@ INSERT INTO public.user_attempts (
 );
 "
 
-# Session 1 locks row before expiry and holds it past expires_at (2.0s > 1.2s)
+# Session 1 locks row before expiry and holds it past expires_at (2.8s > 2.0s)
 psql_cmd <<SQL >/dev/null 2>&1 &
 BEGIN;
 SELECT id FROM public.user_attempts WHERE id = '$ATT_SYNC' FOR UPDATE;
 \! touch /tmp/lock_sync_ready
-SELECT pg_sleep(2.0);
+SELECT pg_sleep(2.8);
 COMMIT;
 SQL
 LOCKER_PID=$!
@@ -58,6 +58,13 @@ for _ in $(seq 1 50); do
 done
 if [ ! -f /tmp/lock_sync_ready ]; then
   echo "Session 1 did not acquire row lock for sync race test"
+  exit 1
+fi
+
+pre_sync_check=$(psql_cmd -tAc "SELECT (clock_timestamp() < expires_at)::text FROM public.user_attempts WHERE id = '$ATT_SYNC';")
+if [ "$pre_sync_check" != "true" ]; then
+  wait "$LOCKER_PID" || true
+  echo "Expected sync invocation to begin strictly before expires_at, got: $pre_sync_check"
   exit 1
 fi
 
@@ -107,7 +114,7 @@ INSERT INTO public.user_attempts (
   '$PAPER_ID',
   'IN_PROGRESS',
   clock_timestamp() - interval '24 minutes',
-  clock_timestamp() + interval '1.2 seconds',
+  clock_timestamp() + interval '2.0 seconds',
   'lock-submit-tok',
   jsonb_build_object('$Q1_ID', 'A'),
   jsonb_build_object('$Q1_ID', 'answered'),
@@ -119,7 +126,7 @@ psql_cmd <<SQL >/dev/null 2>&1 &
 BEGIN;
 SELECT id FROM public.user_attempts WHERE id = '$ATT_SUB' FOR UPDATE;
 \! touch /tmp/lock_submit_ready
-SELECT pg_sleep(2.0);
+SELECT pg_sleep(2.8);
 COMMIT;
 SQL
 LOCKER_PID=$!
@@ -132,6 +139,13 @@ for _ in $(seq 1 50); do
 done
 if [ ! -f /tmp/lock_submit_ready ]; then
   echo "Session 1 did not acquire row lock for manual submit race test"
+  exit 1
+fi
+
+pre_sub_check=$(psql_cmd -tAc "SELECT (clock_timestamp() < expires_at)::text FROM public.user_attempts WHERE id = '$ATT_SUB';")
+if [ "$pre_sub_check" != "true" ]; then
+  wait "$LOCKER_PID" || true
+  echo "Expected manual submit invocation to begin strictly before expires_at, got: $pre_sub_check"
   exit 1
 fi
 
