@@ -23,6 +23,8 @@ export interface AuthenticatedUser {
   userId: string;
   email: string | null;
   accessToken: string;
+  emailConfirmedAt?: string | null;
+  authProvider?: string | null;
 }
 
 function extractCookieToken(cookieHeader: string | null): string | null {
@@ -86,6 +88,12 @@ export async function authenticateRequest(req: Request): Promise<AuthenticatedUs
     userId: data.user.id,
     email: data.user.email ?? null,
     accessToken,
+    emailConfirmedAt:
+      typeof data.user.email_confirmed_at === 'string' ? data.user.email_confirmed_at : null,
+    authProvider:
+      typeof data.user.app_metadata?.provider === 'string'
+        ? data.user.app_metadata.provider
+        : null,
   };
 }
 

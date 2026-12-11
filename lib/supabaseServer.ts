@@ -1,5 +1,5 @@
 import 'server-only';
-import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient, type SupportedStorage } from '@supabase/supabase-js';
 
 export type PrivilegedAccessReasonCategory =
   | 'authenticated_owner'
@@ -100,6 +100,33 @@ export function createPublicServerSupabaseClient(): SupabaseClient | null {
   return createClient(url, anonKey, {
     auth: {
       persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+    realtime: createServerRealtimeConfig(),
+  });
+}
+
+/**
+ * Ephemeral PKCE auth client bound to a request-scoped storage adapter for server-side OAuth.
+ */
+export function createServerPkceAuthClient(
+  storage: SupportedStorage,
+  storageKey = 'sb-guardian-oauth'
+): SupabaseClient | null {
+  assertServerEnvironment();
+  const url = getSupabaseUrl();
+  const anonKey = getSupabaseAnonKey();
+  if (!url || !anonKey) {
+    return null;
+  }
+
+  return createClient(url, anonKey, {
+    auth: {
+      flowType: 'pkce',
+      storageKey,
+      storage,
+      persistSession: true,
       autoRefreshToken: false,
       detectSessionInUrl: false,
     },
