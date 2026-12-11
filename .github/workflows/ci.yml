@@ -88,7 +88,9 @@ jobs:
             -f supabase/migrations/004_stage_b_privilege_lockdown.sql \
             -f tests/db/migration_004_postgres_integration.sql \
             -f supabase/migrations/005_identity_and_consent_foundation.sql \
-            -f tests/db/migration_005_postgres_integration.sql
+            -f tests/db/migration_005_postgres_integration.sql \
+            -f supabase/migrations/006_guardian_onboarding_rpcs.sql \
+            -f tests/db/migration_006_postgres_integration.sql
 
           set +e
           stderr_output=$(psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
@@ -156,4 +158,7 @@ jobs:
             -f supabase/migrations/004_stage_b_privilege_lockdown.sql \
             -f supabase/migrations/005_identity_and_consent_foundation.sql \
             -f supabase/rollbacks/005_identity_and_consent_foundation_rollback.sql \
-            -f supabase/migrations/005_identity_and_consent_foundation.sql
+            -f supabase/migrations/005_identity_and_consent_foundation.sql \
+            -f supabase/migrations/006_guardian_onboarding_rpcs.sql \
+            -f supabase/rollbacks/006_guardian_onboarding_rpcs_rollback.sql \
+            -f supabase/migrations/006_guardian_onboarding_rpcs.sql
