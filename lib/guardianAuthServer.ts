@@ -5,6 +5,7 @@ import {
   AuthenticationError,
   AuthorizationError,
   authenticateRequest,
+  readCookieValue,
 } from '@/lib/authServer';
 import {
   createPublicServerSupabaseClient,
@@ -75,22 +76,6 @@ export function sanitizeRedirectPath(
     return fallback;
   }
   return trimmed;
-}
-
-function readCookieValue(req: Request, cookieName: string): string | null {
-  const cookieHeader = req.headers.get('cookie');
-  if (!cookieHeader) return null;
-
-  for (const rawPair of cookieHeader.split(';')) {
-    const idx = rawPair.indexOf('=');
-    if (idx <= 0) continue;
-    const name = rawPair.slice(0, idx).trim();
-    if (name === cookieName) {
-      const value = rawPair.slice(idx + 1).trim();
-      return value ? decodeURIComponent(value) : null;
-    }
-  }
-  return null;
 }
 
 export function setGuardianSessionCookies(

@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { authenticateRequest } from '@/lib/authServer';
-import { isSupabaseServerConfigured } from '@/lib/supabaseServer';
+import {
+  assertBodyClaimedUserIdMatchesActor,
+  assertSameOriginForCookieMutation,
+} from '@/lib/authServer';
+import { authenticateStudentRequest } from '@/lib/studentAuthServer';
+import { isServiceRoleConfigured, isSupabaseServerConfigured } from '@/lib/supabaseServer';
 import { toSubmissionErrorResponse } from '@/lib/submissionHttpError';
 import { createSubmissionServiceForUser } from '@/src/infrastructure/supabase/attemptSubmissionRepository';
 
@@ -9,6 +13,9 @@ export interface SyncAttemptRequestBody {
   expectedSyncVersion?: number;
   responses?: Record<string, string>;
   paletteStatus?: Record<string, string>;
+  userId?: unknown;
+  studentId?: unknown;
+  studentUserId?: unknown;
 }
 
 interface RouteContext {
@@ -17,14 +24,16 @@ interface RouteContext {
 
 export async function PATCH(req: NextRequest, context: RouteContext) {
   try {
-    if (!isSupabaseServerConfigured()) {
+    assertSameOriginForCookieMutation(req);
+
+    if (!isSupabaseServerConfigured() || !isServiceRoleConfigured()) {
       return NextResponse.json(
         { error: 'Attempt sync service is not configured.' },
         { status: 503 }
       );
     }
 
-    const actor = await authenticateRequest(req);
+    const actor = await authenticateStudentRequest(req);
     const { attemptId } = await context.params;
     const normalizedAttemptId = attemptId?.trim();
     if (!normalizedAttemptId) {
@@ -37,6 +46,8 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
     } catch {
       return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
     }
+
+    assertBodyClaimedUserIdMatchesActor(actor.student.id, body);
 
     const sessionToken =
       typeof body.sessionToken === 'string' ? body.sessionToken.trim() : '';
@@ -69,10 +80,10 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
         ? body.paletteStatus
         : {};
 
-    const service = createSubmissionServiceForUser(actor.userId);
+    const service = createSubmissionServiceForUser(actor.student.id);
     const synced = await service.syncAttemptResponses({
       attemptId: normalizedAttemptId,
-      actorUserId: actor.userId,
+      actorUserId: actor.student.id,
       sessionToken,
       expectedSyncVersion: body.expectedSyncVersion,
       responses,

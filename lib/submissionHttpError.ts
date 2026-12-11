@@ -1,6 +1,7 @@
 import 'server-only';
 import { NextResponse } from 'next/server';
 import { AuthenticationError, AuthorizationError } from '@/lib/authServer';
+import { StudentAuthConfigurationError } from '@/lib/studentAuthServer';
 import {
   AttemptAlreadyEvaluatedError,
   AttemptNotFoundError,
@@ -9,6 +10,11 @@ import {
   PaperNotFoundError,
   SyncVersionConflictError,
 } from '@/src/application/services/attemptSubmissionService';
+import {
+  StudentAuthForbiddenError,
+  StudentPinResetRequiredError,
+  StudentSessionInvalidError,
+} from '@/src/application/services/studentAuthService';
 import {
   AttemptExpiredError,
   AttemptOwnershipError,
@@ -19,10 +25,18 @@ import {
 import { InvalidResponseError } from '@/src/domain/assessment';
 
 export function toSubmissionErrorResponse(err: unknown): NextResponse {
-  if (err instanceof AuthenticationError) {
+  if (err instanceof StudentAuthConfigurationError) {
+    return NextResponse.json({ error: err.message }, { status: 503 });
+  }
+  if (err instanceof AuthenticationError || err instanceof StudentSessionInvalidError) {
     return NextResponse.json({ error: err.message }, { status: 401 });
   }
-  if (err instanceof AuthorizationError || err instanceof AttemptOwnershipError) {
+  if (
+    err instanceof AuthorizationError ||
+    err instanceof AttemptOwnershipError ||
+    err instanceof StudentAuthForbiddenError ||
+    err instanceof StudentPinResetRequiredError
+  ) {
     return NextResponse.json({ error: err.message }, { status: 403 });
   }
   if (err instanceof PaperNotFoundError || err instanceof AttemptNotFoundError) {

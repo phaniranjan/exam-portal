@@ -11,6 +11,8 @@ const FORBIDDEN_PATTERNS = [
   'NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY',
   'STUDENT_SESSION_SECRET',
   'NEXT_PUBLIC_STUDENT_SESSION_SECRET',
+  'ep-student-session',
+  'rawSessionToken',
   '@node-rs/argon2',
   'DUMMY_ARGON2ID_PIN_HASH',
   'pin_hash',

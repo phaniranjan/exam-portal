@@ -261,6 +261,8 @@ describe('Module dependency graph and RSC boundary verification', () => {
 
     const serverFilesToGuard = [
       'lib/authServer.ts',
+      'lib/guardianAuthServer.ts',
+      'lib/studentAuthServer.ts',
       'lib/submissionHttpError.ts',
       'src/infrastructure/supabase/attemptSubmissionRepository.ts',
       'src/infrastructure/supabase/studentAuthRepository.ts',
@@ -302,6 +304,9 @@ describe('Module dependency graph and RSC boundary verification', () => {
 
     const forbiddenTargets = [
       path.normalize(path.join(ROOT_DIR, 'lib/supabaseServer.ts')),
+      path.normalize(path.join(ROOT_DIR, 'lib/authServer.ts')),
+      path.normalize(path.join(ROOT_DIR, 'lib/guardianAuthServer.ts')),
+      path.normalize(path.join(ROOT_DIR, 'lib/studentAuthServer.ts')),
       path.normalize(path.join(ROOT_DIR, 'lib/examService.ts')),
       path.normalize(path.join(ROOT_DIR, 'lib/mockData.ts')),
       path.normalize(path.join(ROOT_DIR, 'src/infrastructure/auth/pinHasher.ts')),
