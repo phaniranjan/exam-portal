@@ -11,6 +11,87 @@ SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '30s';
 
 -- ============================================================================
+-- 0. Shared Pure SQL Helper: Recursive JSONB Secret-Key Guard
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public.jsonb_contains_sensitive_metadata_key(p_payload JSONB)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_stack JSONB[];
+  v_curr JSONB;
+  v_type TEXT;
+  v_key TEXT;
+  v_val JSONB;
+  v_elem JSONB;
+  v_spaced TEXT;
+  v_tokens TEXT[];
+  v_collapsed TEXT;
+BEGIN
+  IF p_payload IS NULL THEN
+    RETURN false;
+  END IF;
+
+  v_stack := ARRAY[p_payload];
+
+  WHILE COALESCE(array_length(v_stack, 1), 0) > 0 LOOP
+    v_curr := v_stack[array_length(v_stack, 1)];
+    v_stack := v_stack[1:array_length(v_stack, 1) - 1];
+    v_type := jsonb_typeof(v_curr);
+
+    IF v_type = 'object' THEN
+      FOR v_key, v_val IN SELECT key, value FROM jsonb_each(v_curr) LOOP
+        -- Normalize camelCase, PascalCase, snake_case, kebab-case, and mixed case without matching benign substrings like "opinion".
+        v_spaced := regexp_replace(v_key, '([a-z0-9])([A-Z])', '\1 \2', 'g');
+        v_spaced := regexp_replace(v_spaced, '([A-Z]+)([A-Z][a-z])', '\1 \2', 'g');
+        v_spaced := lower(btrim(regexp_replace(v_spaced, '[^a-zA-Z0-9]+', ' ', 'g')));
+
+        IF v_spaced <> '' THEN
+          v_tokens := regexp_split_to_array(v_spaced, '\s+');
+          v_collapsed := replace(v_spaced, ' ', '');
+
+          IF v_tokens && ARRAY[
+            'pin', 'pins', 'passcode', 'password', 'passwords', 'pwd', 'passwd',
+            'otp', 'otps', 'totp', 'secret', 'secrets', 'token', 'tokens',
+            'jwt', 'bearer', 'apikey'
+          ]
+          OR v_collapsed = ANY (ARRAY[
+            'pinhash', 'pincode', 'pinvalue', 'rawpin',
+            'passwordhash', 'credentialhash', 'credentialhashes',
+            'sessiontoken', 'accesstoken', 'refreshtoken', 'rawtoken', 'recoverytoken',
+            'apikey', 'privatekey', 'secretkey'
+          ])
+          OR (
+            v_tokens && ARRAY['credential', 'credentials', 'auth', 'secret']
+            AND v_tokens && ARRAY['hash', 'hashes', 'material', 'key', 'digest']
+          ) THEN
+            RETURN true;
+          END IF;
+        END IF;
+
+        IF jsonb_typeof(v_val) IN ('object', 'array') THEN
+          v_stack := array_append(v_stack, v_val);
+        END IF;
+      END LOOP;
+    ELSIF v_type = 'array' THEN
+      FOR v_elem IN SELECT value FROM jsonb_array_elements(v_curr) LOOP
+        IF jsonb_typeof(v_elem) IN ('object', 'array') THEN
+          v_stack := array_append(v_stack, v_elem);
+        END IF;
+      END LOOP;
+    END IF;
+  END LOOP;
+
+  RETURN false;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.jsonb_contains_sensitive_metadata_key(JSONB) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.jsonb_contains_sensitive_metadata_key(JSONB) TO service_role;
+
+-- ============================================================================
 -- 1. public.profiles (Provider-independent domain accounts; no required student PII)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS public.profiles (
@@ -46,7 +127,7 @@ LANGUAGE plpgsql
 SET search_path = public, pg_temp
 AS $$
 BEGIN
-  IF NEW.account_type <> OLD.account_type THEN
+  IF NEW.account_type IS DISTINCT FROM OLD.account_type THEN
     RAISE EXCEPTION 'Cannot change account_type on existing profile %', OLD.id
       USING ERRCODE = '22023';
   END IF;
@@ -104,7 +185,36 @@ CREATE INDEX IF NOT EXISTS idx_guardian_links_guardian_status
 CREATE INDEX IF NOT EXISTS idx_guardian_links_student_status
   ON public.guardian_student_links (student_user_id, status);
 
-CREATE OR REPLACE FUNCTION public.enforce_guardian_student_link_consistency()
+CREATE OR REPLACE FUNCTION public.guard_guardian_student_links_immutability()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF NEW.guardian_user_id IS DISTINCT FROM OLD.guardian_user_id
+     OR NEW.student_user_id IS DISTINCT FROM OLD.student_user_id
+     OR NEW.linked_at IS DISTINCT FROM OLD.linked_at THEN
+    RAISE EXCEPTION 'Cannot mutate guardian_user_id, student_user_id, or linked_at on guardian_student_links'
+      USING ERRCODE = '22023';
+  END IF;
+  IF OLD.status <> 'active' AND NEW.status IS DISTINCT FROM OLD.status THEN
+    RAISE EXCEPTION 'Cannot transition non-active guardian_student_links status from %', OLD.status
+      USING ERRCODE = '22023';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.guard_guardian_student_links_immutability() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_guardian_student_links_immutability ON public.guardian_student_links;
+CREATE TRIGGER trg_guardian_student_links_immutability
+  BEFORE UPDATE ON public.guardian_student_links
+  FOR EACH ROW
+  EXECUTE FUNCTION public.guard_guardian_student_links_immutability();
+
+-- Runs AFTER INSERT OR UPDATE so FK violations (23503) fire first and NOT FOUND never silently passes.
+CREATE OR REPLACE FUNCTION public.verify_guardian_student_link_profiles()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SET search_path = public, pg_temp
@@ -113,26 +223,23 @@ DECLARE
   v_guardian_type TEXT;
   v_student_type TEXT;
 BEGIN
-  IF TG_OP = 'UPDATE' THEN
-    IF NEW.guardian_user_id <> OLD.guardian_user_id OR NEW.student_user_id <> OLD.student_user_id THEN
-      RAISE EXCEPTION 'Cannot reassign guardian_user_id or student_user_id on existing guardian_student_links'
-        USING ERRCODE = '22023';
-    END IF;
-    IF OLD.status <> 'active' AND NEW.status <> OLD.status THEN
-      RAISE EXCEPTION 'Cannot transition non-active guardian_student_links status from %', OLD.status
-        USING ERRCODE = '22023';
-    END IF;
-  END IF;
-
   SELECT account_type INTO v_guardian_type FROM public.profiles WHERE id = NEW.guardian_user_id;
-  IF FOUND AND v_guardian_type IS DISTINCT FROM 'guardian' THEN
-    RAISE EXCEPTION 'guardian_user_id % must reference a guardian profile', NEW.guardian_user_id
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Missing guardian profile % for guardian_student_links', NEW.guardian_user_id
+      USING ERRCODE = '23503';
+  END IF;
+  IF v_guardian_type IS DISTINCT FROM 'guardian' THEN
+    RAISE EXCEPTION 'guardian_user_id % must reference a guardian profile (got %)', NEW.guardian_user_id, v_guardian_type
       USING ERRCODE = '23514';
   END IF;
 
   SELECT account_type INTO v_student_type FROM public.profiles WHERE id = NEW.student_user_id;
-  IF FOUND AND v_student_type IS DISTINCT FROM 'student' THEN
-    RAISE EXCEPTION 'student_user_id % must reference a student profile', NEW.student_user_id
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Missing student profile % for guardian_student_links', NEW.student_user_id
+      USING ERRCODE = '23503';
+  END IF;
+  IF v_student_type IS DISTINCT FROM 'student' THEN
+    RAISE EXCEPTION 'student_user_id % must reference a student profile (got %)', NEW.student_user_id, v_student_type
       USING ERRCODE = '23514';
   END IF;
 
@@ -140,13 +247,13 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.enforce_guardian_student_link_consistency() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.verify_guardian_student_link_profiles() FROM PUBLIC, anon, authenticated;
 
-DROP TRIGGER IF EXISTS trg_guardian_student_links_consistency ON public.guardian_student_links;
-CREATE TRIGGER trg_guardian_student_links_consistency
-  BEFORE INSERT OR UPDATE ON public.guardian_student_links
+DROP TRIGGER IF EXISTS trg_guardian_student_links_profiles ON public.guardian_student_links;
+CREATE TRIGGER trg_guardian_student_links_profiles
+  AFTER INSERT OR UPDATE ON public.guardian_student_links
   FOR EACH ROW
-  EXECUTE FUNCTION public.enforce_guardian_student_link_consistency();
+  EXECUTE FUNCTION public.verify_guardian_student_link_profiles();
 
 -- ============================================================================
 -- 4. public.consent_records (Provisional vs Statutory DPDP Verification)
@@ -170,10 +277,7 @@ CREATE TABLE IF NOT EXISTS public.consent_records (
   granted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   withdrawn_at TIMESTAMPTZ,
   withdrawal_reason TEXT,
-  evidence_metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (
-    jsonb_typeof(evidence_metadata_json) = 'object'
-    AND NOT (evidence_metadata_json ?| ARRAY['pin', 'raw_pin', 'pin_hash', 'otp', 'raw_token', 'password'])
-  ),
+  evidence_metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   CONSTRAINT chk_consent_distinct_parties CHECK (student_user_id <> guardian_user_id),
   CONSTRAINT chk_consent_method_assurance_pairing CHECK (
@@ -186,13 +290,48 @@ CREATE TABLE IF NOT EXISTS public.consent_records (
   CONSTRAINT chk_consent_status_timestamps CHECK (
     (consent_status = 'granted' AND withdrawn_at IS NULL)
     OR (consent_status = 'withdrawn' AND withdrawn_at IS NOT NULL AND withdrawn_at >= granted_at)
+  ),
+  CONSTRAINT chk_consent_records_safe_metadata CHECK (
+    jsonb_typeof(evidence_metadata_json) = 'object'
+    AND NOT public.jsonb_contains_sensitive_metadata_key(evidence_metadata_json)
   )
 );
 
 CREATE INDEX IF NOT EXISTS idx_consent_records_student_status
   ON public.consent_records (student_user_id, consent_status, granted_at DESC);
 
-CREATE OR REPLACE FUNCTION public.enforce_consent_record_consistency()
+CREATE OR REPLACE FUNCTION public.guard_consent_records_immutability()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF NEW.student_user_id IS DISTINCT FROM OLD.student_user_id
+     OR NEW.guardian_user_id IS DISTINCT FROM OLD.guardian_user_id
+     OR NEW.consent_version IS DISTINCT FROM OLD.consent_version
+     OR NEW.verification_method IS DISTINCT FROM OLD.verification_method
+     OR NEW.legal_assurance_level IS DISTINCT FROM OLD.legal_assurance_level
+     OR NEW.granted_at IS DISTINCT FROM OLD.granted_at THEN
+    RAISE EXCEPTION 'Cannot mutate provenance or verification method on existing consent_records'
+      USING ERRCODE = '22023';
+  END IF;
+  IF OLD.consent_status = 'withdrawn' AND NEW.consent_status IS DISTINCT FROM 'withdrawn' THEN
+    RAISE EXCEPTION 'Withdrawn consent cannot transition back to granted; insert a new consent record'
+      USING ERRCODE = '22023';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.guard_consent_records_immutability() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_consent_records_immutability ON public.consent_records;
+CREATE TRIGGER trg_consent_records_immutability
+  BEFORE UPDATE ON public.consent_records
+  FOR EACH ROW
+  EXECUTE FUNCTION public.guard_consent_records_immutability();
+
+CREATE OR REPLACE FUNCTION public.verify_consent_record_profiles()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SET search_path = public, pg_temp
@@ -201,31 +340,23 @@ DECLARE
   v_guardian_type TEXT;
   v_student_type TEXT;
 BEGIN
-  IF TG_OP = 'UPDATE' THEN
-    IF NEW.student_user_id <> OLD.student_user_id
-       OR NEW.guardian_user_id <> OLD.guardian_user_id
-       OR NEW.consent_version <> OLD.consent_version
-       OR NEW.verification_method <> OLD.verification_method
-       OR NEW.legal_assurance_level <> OLD.legal_assurance_level
-       OR NEW.granted_at <> OLD.granted_at THEN
-      RAISE EXCEPTION 'Cannot mutate provenance or verification method on existing consent_records'
-        USING ERRCODE = '22023';
-    END IF;
-    IF OLD.consent_status = 'withdrawn' AND NEW.consent_status <> 'withdrawn' THEN
-      RAISE EXCEPTION 'Withdrawn consent cannot transition back to granted; insert a new consent record'
-        USING ERRCODE = '22023';
-    END IF;
-  END IF;
-
   SELECT account_type INTO v_guardian_type FROM public.profiles WHERE id = NEW.guardian_user_id;
-  IF FOUND AND v_guardian_type IS DISTINCT FROM 'guardian' THEN
-    RAISE EXCEPTION 'consent guardian_user_id % must reference a guardian profile', NEW.guardian_user_id
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Missing guardian profile % for consent_records', NEW.guardian_user_id
+      USING ERRCODE = '23503';
+  END IF;
+  IF v_guardian_type IS DISTINCT FROM 'guardian' THEN
+    RAISE EXCEPTION 'consent guardian_user_id % must reference a guardian profile (got %)', NEW.guardian_user_id, v_guardian_type
       USING ERRCODE = '23514';
   END IF;
 
   SELECT account_type INTO v_student_type FROM public.profiles WHERE id = NEW.student_user_id;
-  IF FOUND AND v_student_type IS DISTINCT FROM 'student' THEN
-    RAISE EXCEPTION 'consent student_user_id % must reference a student profile', NEW.student_user_id
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Missing student profile % for consent_records', NEW.student_user_id
+      USING ERRCODE = '23503';
+  END IF;
+  IF v_student_type IS DISTINCT FROM 'student' THEN
+    RAISE EXCEPTION 'consent student_user_id % must reference a student profile (got %)', NEW.student_user_id, v_student_type
       USING ERRCODE = '23514';
   END IF;
 
@@ -233,13 +364,13 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.enforce_consent_record_consistency() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.verify_consent_record_profiles() FROM PUBLIC, anon, authenticated;
 
-DROP TRIGGER IF EXISTS trg_consent_records_consistency ON public.consent_records;
-CREATE TRIGGER trg_consent_records_consistency
-  BEFORE INSERT OR UPDATE ON public.consent_records
+DROP TRIGGER IF EXISTS trg_consent_records_profiles ON public.consent_records;
+CREATE TRIGGER trg_consent_records_profiles
+  AFTER INSERT OR UPDATE ON public.consent_records
   FOR EACH ROW
-  EXECUTE FUNCTION public.enforce_consent_record_consistency();
+  EXECUTE FUNCTION public.verify_consent_record_profiles();
 
 -- ============================================================================
 -- 5. public.student_credentials (Server-only salted memory-hard PIN hash)
@@ -265,7 +396,29 @@ CREATE TABLE IF NOT EXISTS public.student_credentials (
 CREATE UNIQUE INDEX IF NOT EXISTS uq_student_credentials_username_lower
   ON public.student_credentials (LOWER(username));
 
-CREATE OR REPLACE FUNCTION public.enforce_student_credential_account_type()
+CREATE OR REPLACE FUNCTION public.guard_student_credentials_immutability()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF NEW.student_user_id IS DISTINCT FROM OLD.student_user_id THEN
+    RAISE EXCEPTION 'Cannot reassign student_user_id on student_credentials'
+      USING ERRCODE = '22023';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.guard_student_credentials_immutability() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_student_credentials_immutability ON public.student_credentials;
+CREATE TRIGGER trg_student_credentials_immutability
+  BEFORE UPDATE ON public.student_credentials
+  FOR EACH ROW
+  EXECUTE FUNCTION public.guard_student_credentials_immutability();
+
+CREATE OR REPLACE FUNCTION public.verify_student_credential_profile()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SET search_path = public, pg_temp
@@ -274,21 +427,25 @@ DECLARE
   v_account_type TEXT;
 BEGIN
   SELECT account_type INTO v_account_type FROM public.profiles WHERE id = NEW.student_user_id;
-  IF FOUND AND v_account_type IS DISTINCT FROM 'student' THEN
-    RAISE EXCEPTION 'student_credentials.student_user_id % must reference a student profile', NEW.student_user_id
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Missing student profile % for student_credentials', NEW.student_user_id
+      USING ERRCODE = '23503';
+  END IF;
+  IF v_account_type IS DISTINCT FROM 'student' THEN
+    RAISE EXCEPTION 'student_credentials.student_user_id % must reference a student profile (got %)', NEW.student_user_id, v_account_type
       USING ERRCODE = '23514';
   END IF;
   RETURN NEW;
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.enforce_student_credential_account_type() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.verify_student_credential_profile() FROM PUBLIC, anon, authenticated;
 
-DROP TRIGGER IF EXISTS trg_student_credentials_account_type ON public.student_credentials;
-CREATE TRIGGER trg_student_credentials_account_type
-  BEFORE INSERT OR UPDATE ON public.student_credentials
+DROP TRIGGER IF EXISTS trg_student_credentials_profile ON public.student_credentials;
+CREATE TRIGGER trg_student_credentials_profile
+  AFTER INSERT OR UPDATE ON public.student_credentials
   FOR EACH ROW
-  EXECUTE FUNCTION public.enforce_student_credential_account_type();
+  EXECUTE FUNCTION public.verify_student_credential_profile();
 
 -- ============================================================================
 -- 6. public.auth_sessions (Opaque session digests separated from attempt tokens)
@@ -331,7 +488,37 @@ CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_active
   ON public.auth_sessions (user_id, expires_at)
   WHERE revoked_at IS NULL;
 
-CREATE OR REPLACE FUNCTION public.enforce_auth_session_account_type()
+CREATE OR REPLACE FUNCTION public.guard_auth_sessions_immutability()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF NEW.user_id IS DISTINCT FROM OLD.user_id
+     OR NEW.session_kind IS DISTINCT FROM OLD.session_kind
+     OR NEW.token_hash IS DISTINCT FROM OLD.token_hash
+     OR NEW.issued_at IS DISTINCT FROM OLD.issued_at
+     OR NEW.expires_at IS DISTINCT FROM OLD.expires_at THEN
+    RAISE EXCEPTION 'Cannot mutate immutable session identity fields on auth_sessions'
+      USING ERRCODE = '22023';
+  END IF;
+  IF OLD.revoked_at IS NOT NULL THEN
+    RAISE EXCEPTION 'Cannot modify or un-revoke an already revoked auth_sessions row'
+      USING ERRCODE = '22023';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.guard_auth_sessions_immutability() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_auth_sessions_immutability ON public.auth_sessions;
+CREATE TRIGGER trg_auth_sessions_immutability
+  BEFORE UPDATE ON public.auth_sessions
+  FOR EACH ROW
+  EXECUTE FUNCTION public.guard_auth_sessions_immutability();
+
+CREATE OR REPLACE FUNCTION public.verify_auth_session_profile()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SET search_path = public, pg_temp
@@ -339,27 +526,17 @@ AS $$
 DECLARE
   v_account_type TEXT;
 BEGIN
-  IF TG_OP = 'UPDATE' THEN
-    IF NEW.user_id <> OLD.user_id
-       OR NEW.session_kind <> OLD.session_kind
-       OR NEW.token_hash <> OLD.token_hash
-       OR NEW.issued_at <> OLD.issued_at
-       OR NEW.expires_at <> OLD.expires_at THEN
-      RAISE EXCEPTION 'Cannot mutate immutable session identity fields on auth_sessions'
-        USING ERRCODE = '22023';
-    END IF;
-    IF OLD.revoked_at IS NOT NULL THEN
-      RAISE EXCEPTION 'Cannot modify or un-revoke an already revoked auth_sessions row'
-        USING ERRCODE = '22023';
-    END IF;
+  SELECT account_type INTO v_account_type FROM public.profiles WHERE id = NEW.user_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Missing profile % for auth_sessions', NEW.user_id
+      USING ERRCODE = '23503';
   END IF;
 
-  SELECT account_type INTO v_account_type FROM public.profiles WHERE id = NEW.user_id;
-  IF FOUND AND NEW.session_kind = 'guardian_web' AND v_account_type IS DISTINCT FROM 'guardian' THEN
+  IF NEW.session_kind = 'guardian_web' AND v_account_type IS DISTINCT FROM 'guardian' THEN
     RAISE EXCEPTION 'guardian_web session requires a guardian profile (got %)', v_account_type
       USING ERRCODE = '23514';
   END IF;
-  IF FOUND AND NEW.session_kind IN ('student_web', 'student_mobile_future') AND v_account_type IS DISTINCT FROM 'student' THEN
+  IF NEW.session_kind IN ('student_web', 'student_mobile_future') AND v_account_type IS DISTINCT FROM 'student' THEN
     RAISE EXCEPTION '% session requires a student profile (got %)', NEW.session_kind, v_account_type
       USING ERRCODE = '23514';
   END IF;
@@ -368,13 +545,13 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.enforce_auth_session_account_type() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.verify_auth_session_profile() FROM PUBLIC, anon, authenticated;
 
-DROP TRIGGER IF EXISTS trg_auth_sessions_account_type ON public.auth_sessions;
-CREATE TRIGGER trg_auth_sessions_account_type
-  BEFORE INSERT OR UPDATE ON public.auth_sessions
+DROP TRIGGER IF EXISTS trg_auth_sessions_profile ON public.auth_sessions;
+CREATE TRIGGER trg_auth_sessions_profile
+  AFTER INSERT OR UPDATE ON public.auth_sessions
   FOR EACH ROW
-  EXECUTE FUNCTION public.enforce_auth_session_account_type();
+  EXECUTE FUNCTION public.verify_auth_session_profile();
 
 -- ============================================================================
 -- 7. public.account_recovery_events (Append-only security audit log)
@@ -396,11 +573,12 @@ CREATE TABLE IF NOT EXISTS public.account_recovery_events (
     )
   ),
   verification_context TEXT NOT NULL DEFAULT 'none' CHECK (char_length(btrim(verification_context)) > 0),
-  metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (
+  metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT chk_account_recovery_safe_metadata CHECK (
     jsonb_typeof(metadata_json) = 'object'
-    AND NOT (metadata_json ?| ARRAY['pin', 'raw_pin', 'pin_hash', 'otp', 'raw_token', 'password'])
-  ),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    AND NOT public.jsonb_contains_sensitive_metadata_key(metadata_json)
+  )
 );
 
 CREATE INDEX IF NOT EXISTS idx_account_recovery_events_target

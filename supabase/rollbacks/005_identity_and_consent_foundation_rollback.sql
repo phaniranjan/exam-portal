@@ -24,25 +24,35 @@ DROP TRIGGER IF EXISTS trg_account_recovery_events_append_only ON public.account
 DROP FUNCTION IF EXISTS public.prevent_account_recovery_event_mutation();
 DROP TABLE IF EXISTS public.account_recovery_events;
 
-DROP TRIGGER IF EXISTS trg_auth_sessions_account_type ON public.auth_sessions;
-DROP FUNCTION IF EXISTS public.enforce_auth_session_account_type();
+DROP TRIGGER IF EXISTS trg_auth_sessions_profile ON public.auth_sessions;
+DROP FUNCTION IF EXISTS public.verify_auth_session_profile();
+DROP TRIGGER IF EXISTS trg_auth_sessions_immutability ON public.auth_sessions;
+DROP FUNCTION IF EXISTS public.guard_auth_sessions_immutability();
 DROP TABLE IF EXISTS public.auth_sessions;
 
-DROP TRIGGER IF EXISTS trg_student_credentials_account_type ON public.student_credentials;
-DROP FUNCTION IF EXISTS public.enforce_student_credential_account_type();
+DROP TRIGGER IF EXISTS trg_student_credentials_profile ON public.student_credentials;
+DROP FUNCTION IF EXISTS public.verify_student_credential_profile();
+DROP TRIGGER IF EXISTS trg_student_credentials_immutability ON public.student_credentials;
+DROP FUNCTION IF EXISTS public.guard_student_credentials_immutability();
 DROP TABLE IF EXISTS public.student_credentials;
 
-DROP TRIGGER IF EXISTS trg_consent_records_consistency ON public.consent_records;
-DROP FUNCTION IF EXISTS public.enforce_consent_record_consistency();
+DROP TRIGGER IF EXISTS trg_consent_records_profiles ON public.consent_records;
+DROP FUNCTION IF EXISTS public.verify_consent_record_profiles();
+DROP TRIGGER IF EXISTS trg_consent_records_immutability ON public.consent_records;
+DROP FUNCTION IF EXISTS public.guard_consent_records_immutability();
 DROP TABLE IF EXISTS public.consent_records;
 
-DROP TRIGGER IF EXISTS trg_guardian_student_links_consistency ON public.guardian_student_links;
-DROP FUNCTION IF EXISTS public.enforce_guardian_student_link_consistency();
+DROP TRIGGER IF EXISTS trg_guardian_student_links_profiles ON public.guardian_student_links;
+DROP FUNCTION IF EXISTS public.verify_guardian_student_link_profiles();
+DROP TRIGGER IF EXISTS trg_guardian_student_links_immutability ON public.guardian_student_links;
+DROP FUNCTION IF EXISTS public.guard_guardian_student_links_immutability();
 DROP TABLE IF EXISTS public.guardian_student_links;
 
 DROP TABLE IF EXISTS public.user_roles;
 DROP TRIGGER IF EXISTS trg_profiles_account_type_immutable ON public.profiles;
 DROP FUNCTION IF EXISTS public.prevent_profile_account_type_change();
 DROP TABLE IF EXISTS public.profiles;
+
+DROP FUNCTION IF EXISTS public.jsonb_contains_sensitive_metadata_key(JSONB);
 
 COMMIT;

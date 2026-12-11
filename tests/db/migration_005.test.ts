@@ -70,8 +70,14 @@ describe('Phase 2.1 migration 005 identity & consent foundation', () => {
     expect(sql).toMatch(/email_possession_attestation/i);
     expect(sql).toMatch(/statutory_dpdp_verified/i);
 
-    // PIN hash and token hash safeguards
+    // PIN hash and token hash safeguards + recursive SQL secret-key check
     expect(sql).toMatch(/argon2id\|scrypt/i);
     expect(sql).toMatch(/token_hash/i);
+    expect(sql).toMatch(/prevent_profile_account_type_change/i);
+    expect(sql).toMatch(/jsonb_contains_sensitive_metadata_key/i);
+    expect(sql).toMatch(/AFTER INSERT OR UPDATE ON public\.guardian_student_links/i);
+    expect(sql).toMatch(/AFTER INSERT OR UPDATE ON public\.consent_records/i);
+    expect(sql).toMatch(/AFTER INSERT OR UPDATE ON public\.student_credentials/i);
+    expect(sql).toMatch(/AFTER INSERT OR UPDATE ON public\.auth_sessions/i);
   });
 });

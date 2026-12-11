@@ -215,3 +215,24 @@ export interface RevokeAuthSessionInput {
   readonly revokedAt: TimestampInput;
   readonly reason: SessionRevocationReason;
 }
+
+export interface AccountRecoveryEvent {
+  readonly id: string;
+  readonly targetUserId: string;
+  readonly actorUserId: string;
+  readonly eventType: AccountRecoveryEventType;
+  readonly verificationContext: string;
+  readonly metadata: Readonly<Record<string, unknown>>;
+  readonly createdAt: string;
+}
+
+export interface CreateAccountRecoveryEventInput {
+  readonly id: string;
+  readonly targetUserId: string;
+  readonly actorUserId: string;
+  readonly eventType: AccountRecoveryEventType;
+  readonly verificationContext?: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly createdAt: TimestampInput;
+}
+

@@ -23,6 +23,10 @@ export {
   validateUsername,
 } from './credentials';
 export {
+  createAccountRecoveryEvent,
+  sanitizeAuditMetadata,
+} from './metadata';
+export {
   createGuardianStudentLink,
   getActiveLinkedStudentIds,
   transitionGuardianStudentLinkStatus,
@@ -35,6 +39,7 @@ export {
   validateAuthSession,
 } from './sessions';
 export type {
+  AccountRecoveryEvent,
   AccountRecoveryEventType,
   AccountStatus,
   AccountType,
@@ -45,6 +50,7 @@ export type {
   ConsentRecord,
   ConsentStatus,
   ConsentVerificationMethod,
+  CreateAccountRecoveryEventInput,
   CreateAuthSessionInput,
   CreateGuardianStudentLinkInput,
   CredentialLoginEligibilityResult,

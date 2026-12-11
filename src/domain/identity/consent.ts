@@ -1,4 +1,5 @@
 import { ConsentDomainError, InvalidIdentityInputError } from './errors';
+import { sanitizeAuditMetadata } from './metadata';
 import { assertNonEmptyString, parseTimestamp } from './time';
 import type {
   ConsentActivationDecision,
@@ -11,41 +12,11 @@ import type {
   WithdrawParentalConsentResult,
 } from './types';
 
-const FORBIDDEN_EVIDENCE_KEYS = new Set([
-  'pin',
-  'raw_pin',
-  'rawpin',
-  'pin_hash',
-  'otp',
-  'raw_token',
-  'rawtoken',
-  'password',
-]);
-
 const EXPECTED_ASSURANCE_BY_METHOD: Readonly<Record<ConsentVerificationMethod, ConsentLegalAssuranceLevel>> = {
   email_possession_attestation: 'provisional_non_statutory',
   statutory_dpdp_pending: 'provisional_non_statutory',
   statutory_dpdp_verified: 'statutory_dpdp_verified',
 };
-
-function sanitizeEvidenceMetadata(
-  raw?: Readonly<Record<string, unknown>>
-): Readonly<Record<string, unknown>> {
-  if (!raw) {
-    return Object.freeze({});
-  }
-  if (typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new InvalidIdentityInputError('evidenceMetadata must be a plain object.');
-  }
-  for (const key of Object.keys(raw)) {
-    if (FORBIDDEN_EVIDENCE_KEYS.has(key.toLowerCase())) {
-      throw new InvalidIdentityInputError(
-        `evidenceMetadata must not contain secret credential key "${key}".`
-      );
-    }
-  }
-  return Object.freeze({ ...raw });
-}
 
 /**
  * Records parental consent and enforces that provisional email-possession attestation
@@ -90,7 +61,7 @@ export function grantParentalConsent(input: GrantParentalConsentInput): ConsentR
   }
 
   const grantedAt = parseTimestamp(input.grantedAt, 'grantedAt').iso;
-  const evidenceMetadata = sanitizeEvidenceMetadata(input.evidenceMetadata);
+  const evidenceMetadata = sanitizeAuditMetadata(input.evidenceMetadata);
 
   return Object.freeze({
     id,

@@ -22,6 +22,10 @@ import {
   InvalidRelationshipError,
 } from './errors';
 import {
+  createAccountRecoveryEvent,
+  sanitizeAuditMetadata,
+} from './metadata';
+import {
   createGuardianStudentLink,
   getActiveLinkedStudentIds,
   transitionGuardianStudentLinkStatus,
@@ -385,18 +389,91 @@ describe('Phase 2.1 Pure Identity Domain', () => {
       ).toThrow(ConsentDomainError);
     });
 
-    it('rejects secret keys inside consent evidenceMetadata', () => {
-      expect(() =>
-        grantParentalConsent({
-          id: 'cons-sec',
-          guardianAccount: guardian,
-          studentAccount: student,
-          consentVersion: 'v1.0',
-          verificationMethod: 'email_possession_attestation',
-          grantedAt: '2026-12-11T10:10:00.000Z',
-          evidenceMetadata: { otp: '123456' } as unknown as Record<string, unknown>,
-        })
-      ).toThrow(InvalidIdentityInputError);
+    it('rejects secret keys inside consent and recovery-event metadata across casing, nesting, and arrays without leaking values', () => {
+      const secretKeys = [
+        'PIN',
+        'rawPin',
+        'raw_pin',
+        'pinHash',
+        'pin_hash',
+        'Password',
+        'password_material',
+        'otpCode',
+        'OTP_CODE',
+        'rawSessionToken',
+        'session_token',
+        'accessToken',
+        'access_token',
+        'refreshToken',
+        'refresh_token',
+        'credentialHash',
+        'credential_hashes',
+      ];
+
+      for (const key of secretKeys) {
+        const secretVal = `SECRET_VAL_${key}_999`;
+
+        // Top-level consent evidence
+        expect(() =>
+          grantParentalConsent({
+            id: 'cons-sec-top',
+            guardianAccount: guardian,
+            studentAccount: student,
+            consentVersion: 'v1.0',
+            verificationMethod: 'email_possession_attestation',
+            grantedAt: '2026-12-11T10:10:00.000Z',
+            evidenceMetadata: { [key]: secretVal },
+          })
+        ).toThrow(InvalidIdentityInputError);
+
+        // Nested object in consent evidence + ensure rejected value never appears in error message
+        try {
+          grantParentalConsent({
+            id: 'cons-sec-nested',
+            guardianAccount: guardian,
+            studentAccount: student,
+            consentVersion: 'v1.0',
+            verificationMethod: 'email_possession_attestation',
+            grantedAt: '2026-12-11T10:10:00.000Z',
+            evidenceMetadata: { context: { details: { [key]: secretVal } } },
+          });
+          expect.unreachable(`Expected nested consent rejection for key ${key}`);
+        } catch (err) {
+          expect(err).toBeInstanceOf(InvalidIdentityInputError);
+          expect((err as Error).message).not.toContain(secretVal);
+        }
+
+        // Array containing nested object in recovery-event metadata
+        try {
+          createAccountRecoveryEvent({
+            id: 'rec-sec-arr',
+            targetUserId: student.id,
+            actorUserId: guardian.id,
+            eventType: 'PIN_RESET',
+            verificationContext: 'guardian_email_reauth',
+            createdAt: '2026-12-11T10:20:00.000Z',
+            metadata: {
+              steps: [{ step: 1 }, { payload: [{ [key]: secretVal }] }],
+            },
+          });
+          expect.unreachable(`Expected array-nested recovery metadata rejection for key ${key}`);
+        } catch (err) {
+          expect(err).toBeInstanceOf(InvalidIdentityInputError);
+          expect((err as Error).message).not.toContain(secretVal);
+        }
+      }
+
+      // Legitimate non-secret audit metadata (including 'opinion' and nested arrays) passes
+      const safe = sanitizeAuditMetadata({
+        channel: 'guardian_portal',
+        opinion: 'verified_parent_request',
+        auditTrail: [{ step: 'reauth_ok', sessionId: 'sess-public-id-123' }],
+      });
+      expect(safe).toEqual({
+        channel: 'guardian_portal',
+        opinion: 'verified_parent_request',
+        auditTrail: [{ step: 'reauth_ok', sessionId: 'sess-public-id-123' }],
+      });
     });
   });
 
