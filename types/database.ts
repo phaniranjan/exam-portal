@@ -367,6 +367,225 @@ export type AttemptEvaluationItemInsert = {
 
 export type AttemptEvaluationItemUpdate = Partial<AttemptEvaluationItemInsert>;
 
+export type AccountType = 'guardian' | 'student' | 'staff';
+export type AuthProvider = 'supabase_auth' | 'local_pin' | 'future_school_sso';
+export type AccountStatus = 'pending_consent' | 'active' | 'suspended' | 'deactivated' | 'erased';
+export type UserRoleType = 'student' | 'guardian' | 'admin' | 'content_manager' | 'reviewer';
+export type RelationshipLabel = 'parent' | 'legal_guardian';
+export type GuardianLinkStatus = 'active' | 'unlinked' | 'revoked';
+export type ConsentVerificationMethod =
+  | 'email_possession_attestation'
+  | 'statutory_dpdp_pending'
+  | 'statutory_dpdp_verified';
+export type ConsentLegalAssuranceLevel = 'provisional_non_statutory' | 'statutory_dpdp_verified';
+export type ConsentStatus = 'granted' | 'withdrawn';
+export type SessionKind = 'guardian_web' | 'student_web' | 'student_mobile_future';
+export type SessionRevocationReason =
+  | 'LOGOUT'
+  | 'PIN_RESET'
+  | 'CONSENT_WITHDRAWN'
+  | 'DEACTIVATED'
+  | 'DEVICE_REVOKED'
+  | 'ADMIN_ACTION'
+  | 'EXPIRED';
+export type AccountRecoveryEventType =
+  | 'PIN_RESET'
+  | 'UNLOCK'
+  | 'DEACTIVATED'
+  | 'REACTIVATED'
+  | 'CONSENT_GRANTED'
+  | 'CONSENT_WITHDRAWN'
+  | 'ERASURE_REQUESTED'
+  | 'ERASURE_COMPLETED';
+
+export type Profile = {
+  id: string;
+  account_type: AccountType;
+  auth_provider: AuthProvider;
+  external_subject_id: string | null;
+  display_name: string;
+  target_class: number | null;
+  birth_year: number | null;
+  account_status: AccountStatus;
+  deactivated_at: string | null;
+  deactivated_by: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ProfileInsert = {
+  id?: string;
+  account_type: AccountType;
+  auth_provider: AuthProvider;
+  external_subject_id?: string | null;
+  display_name: string;
+  target_class?: number | null;
+  birth_year?: number | null;
+  account_status?: AccountStatus;
+  deactivated_at?: string | null;
+  deactivated_by?: string | null;
+  created_at?: string;
+  updated_at?: string;
+};
+
+export type ProfileUpdate = Partial<ProfileInsert>;
+
+export type UserRole = {
+  id: string;
+  user_id: string;
+  role: UserRoleType;
+  granted_by: string | null;
+  created_at: string;
+};
+
+export type UserRoleInsert = {
+  id?: string;
+  user_id: string;
+  role: UserRoleType;
+  granted_by?: string | null;
+  created_at?: string;
+};
+
+export type UserRoleUpdate = Partial<UserRoleInsert>;
+
+export type GuardianStudentLink = {
+  id: string;
+  guardian_user_id: string;
+  student_user_id: string;
+  relationship_label: RelationshipLabel;
+  status: GuardianLinkStatus;
+  linked_at: string;
+  revoked_at: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type GuardianStudentLinkInsert = {
+  id?: string;
+  guardian_user_id: string;
+  student_user_id: string;
+  relationship_label: RelationshipLabel;
+  status?: GuardianLinkStatus;
+  linked_at?: string;
+  revoked_at?: string | null;
+  created_at?: string;
+  updated_at?: string;
+};
+
+export type GuardianStudentLinkUpdate = Partial<GuardianStudentLinkInsert>;
+
+export type ConsentRecord = {
+  id: string;
+  student_user_id: string;
+  guardian_user_id: string;
+  consent_version: string;
+  verification_method: ConsentVerificationMethod;
+  legal_assurance_level: ConsentLegalAssuranceLevel;
+  consent_status: ConsentStatus;
+  granted_at: string;
+  withdrawn_at: string | null;
+  withdrawal_reason: string | null;
+  evidence_metadata_json: Json;
+  created_at: string;
+};
+
+export type ConsentRecordInsert = {
+  id?: string;
+  student_user_id: string;
+  guardian_user_id: string;
+  consent_version: string;
+  verification_method: ConsentVerificationMethod;
+  legal_assurance_level?: ConsentLegalAssuranceLevel;
+  consent_status?: ConsentStatus;
+  granted_at?: string;
+  withdrawn_at?: string | null;
+  withdrawal_reason?: string | null;
+  evidence_metadata_json?: Json;
+  created_at?: string;
+};
+
+export type ConsentRecordUpdate = Partial<ConsentRecordInsert>;
+
+export type StudentCredential = {
+  student_user_id: string;
+  username: string;
+  pin_hash: string;
+  pin_updated_at: string;
+  pin_reset_required: boolean;
+  failed_pin_attempts: number;
+  last_failed_at: string | null;
+  locked_until: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type StudentCredentialInsert = {
+  student_user_id: string;
+  username: string;
+  pin_hash: string;
+  pin_updated_at?: string;
+  pin_reset_required?: boolean;
+  failed_pin_attempts?: number;
+  last_failed_at?: string | null;
+  locked_until?: string | null;
+  created_at?: string;
+  updated_at?: string;
+};
+
+export type StudentCredentialUpdate = Partial<StudentCredentialInsert>;
+
+export type AuthSession = {
+  id: string;
+  user_id: string;
+  session_kind: SessionKind;
+  token_hash: string;
+  issued_at: string;
+  expires_at: string;
+  last_seen_at: string;
+  revoked_at: string | null;
+  revoked_reason: SessionRevocationReason | null;
+  device_label: string | null;
+  created_at: string;
+};
+
+export type AuthSessionInsert = {
+  id?: string;
+  user_id: string;
+  session_kind: SessionKind;
+  token_hash: string;
+  issued_at?: string;
+  expires_at: string;
+  last_seen_at?: string;
+  revoked_at?: string | null;
+  revoked_reason?: SessionRevocationReason | null;
+  device_label?: string | null;
+  created_at?: string;
+};
+
+export type AuthSessionUpdate = Partial<AuthSessionInsert>;
+
+export type AccountRecoveryEvent = {
+  id: string;
+  target_user_id: string;
+  actor_user_id: string;
+  event_type: AccountRecoveryEventType;
+  verification_context: string;
+  metadata_json: Json;
+  created_at: string;
+};
+
+export type AccountRecoveryEventInsert = {
+  id?: string;
+  target_user_id: string;
+  actor_user_id: string;
+  event_type: AccountRecoveryEventType;
+  verification_context?: string;
+  metadata_json?: Json;
+  created_at?: string;
+};
+
+export type AccountRecoveryEventUpdate = Partial<AccountRecoveryEventInsert>;
+
 /**
  * Database schema type for typed Supabase Client.
  */
@@ -501,6 +720,117 @@ export type Database = {
             columns: ['answer_key_id'];
             isOneToOne: false;
             referencedRelation: 'question_answer_keys';
+            referencedColumns: ['id'];
+          }
+        ];
+      };
+      profiles: {
+        Row: Profile;
+        Insert: ProfileInsert;
+        Update: ProfileUpdate;
+        Relationships: [];
+      };
+      user_roles: {
+        Row: UserRole;
+        Insert: UserRoleInsert;
+        Update: UserRoleUpdate;
+        Relationships: [
+          {
+            foreignKeyName: 'user_roles_user_id_fkey';
+            columns: ['user_id'];
+            isOneToOne: false;
+            referencedRelation: 'profiles';
+            referencedColumns: ['id'];
+          }
+        ];
+      };
+      guardian_student_links: {
+        Row: GuardianStudentLink;
+        Insert: GuardianStudentLinkInsert;
+        Update: GuardianStudentLinkUpdate;
+        Relationships: [
+          {
+            foreignKeyName: 'guardian_student_links_guardian_user_id_fkey';
+            columns: ['guardian_user_id'];
+            isOneToOne: false;
+            referencedRelation: 'profiles';
+            referencedColumns: ['id'];
+          },
+          {
+            foreignKeyName: 'guardian_student_links_student_user_id_fkey';
+            columns: ['student_user_id'];
+            isOneToOne: false;
+            referencedRelation: 'profiles';
+            referencedColumns: ['id'];
+          }
+        ];
+      };
+      consent_records: {
+        Row: ConsentRecord;
+        Insert: ConsentRecordInsert;
+        Update: ConsentRecordUpdate;
+        Relationships: [
+          {
+            foreignKeyName: 'consent_records_student_user_id_fkey';
+            columns: ['student_user_id'];
+            isOneToOne: false;
+            referencedRelation: 'profiles';
+            referencedColumns: ['id'];
+          },
+          {
+            foreignKeyName: 'consent_records_guardian_user_id_fkey';
+            columns: ['guardian_user_id'];
+            isOneToOne: false;
+            referencedRelation: 'profiles';
+            referencedColumns: ['id'];
+          }
+        ];
+      };
+      student_credentials: {
+        Row: StudentCredential;
+        Insert: StudentCredentialInsert;
+        Update: StudentCredentialUpdate;
+        Relationships: [
+          {
+            foreignKeyName: 'student_credentials_student_user_id_fkey';
+            columns: ['student_user_id'];
+            isOneToOne: true;
+            referencedRelation: 'profiles';
+            referencedColumns: ['id'];
+          }
+        ];
+      };
+      auth_sessions: {
+        Row: AuthSession;
+        Insert: AuthSessionInsert;
+        Update: AuthSessionUpdate;
+        Relationships: [
+          {
+            foreignKeyName: 'auth_sessions_user_id_fkey';
+            columns: ['user_id'];
+            isOneToOne: false;
+            referencedRelation: 'profiles';
+            referencedColumns: ['id'];
+          }
+        ];
+      };
+      account_recovery_events: {
+        Row: AccountRecoveryEvent;
+        Insert: AccountRecoveryEventInsert;
+        Update: AccountRecoveryEventUpdate;
+        Relationships: [
+          {
+            foreignKeyName: 'account_recovery_events_target_user_id_fkey';
+            columns: ['target_user_id'];
+            isOneToOne: false;
+            referencedRelation: 'profiles';
+            referencedColumns: ['id'];
+          },
+          {
+            foreignKeyName: 'account_recovery_events_actor_user_id_fkey';
+            columns: ['actor_user_id'];
+            isOneToOne: false;
+            referencedRelation: 'profiles';
             referencedColumns: ['id'];
           }
         ];

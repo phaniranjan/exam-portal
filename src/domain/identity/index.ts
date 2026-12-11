@@ -1,0 +1,77 @@
+export {
+  AuthSessionError,
+  ConsentDomainError,
+  CredentialPolicyError,
+  IdentityDomainError,
+  InvalidIdentityInputError,
+  InvalidRelationshipError,
+  type IdentityDomainErrorCode,
+} from './errors';
+export {
+  evaluateConsentActivationEligibility,
+  grantParentalConsent,
+  withdrawParentalConsent,
+} from './consent';
+export {
+  completePinReset,
+  evaluateCredentialLoginEligibility,
+  markPinResetRequired,
+  normalizeUsername,
+  recordFailedPinAttempt,
+  recordSuccessfulPinLogin,
+  validatePinPolicy,
+  validateUsername,
+} from './credentials';
+export {
+  createAccountRecoveryEvent,
+  sanitizeAuditMetadata,
+} from './metadata';
+export {
+  createGuardianStudentLink,
+  getActiveLinkedStudentIds,
+  transitionGuardianStudentLinkStatus,
+} from './relationships';
+export {
+  createAuthSession,
+  isAuthSessionExpired,
+  revokeAuthSession,
+  touchAuthSession,
+  validateAuthSession,
+} from './sessions';
+export type {
+  AccountRecoveryEvent,
+  AccountRecoveryEventType,
+  AccountStatus,
+  AccountType,
+  AuthProvider,
+  AuthSession,
+  ConsentActivationDecision,
+  ConsentLegalAssuranceLevel,
+  ConsentRecord,
+  ConsentStatus,
+  ConsentVerificationMethod,
+  CreateAccountRecoveryEventInput,
+  CreateAuthSessionInput,
+  CreateGuardianStudentLinkInput,
+  CredentialLoginEligibilityResult,
+  EvaluateConsentActivationInput,
+  GrantParentalConsentInput,
+  GuardianLinkStatus,
+  GuardianStudentLink,
+  IdentityAccount,
+  LockoutPolicy,
+  PinPolicyOptions,
+  PinValidationResult,
+  RecordFailedPinAttemptResult,
+  RelationshipLabel,
+  RevokeAuthSessionInput,
+  SessionKind,
+  SessionRevocationReason,
+  StudentCredentialState,
+  TimestampInput,
+  TransitionGuardianStudentLinkInput,
+  UserRoleType,
+  ValidateAuthSessionInput,
+  WithdrawParentalConsentInput,
+  WithdrawParentalConsentResult,
+} from './types';

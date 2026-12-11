@@ -86,7 +86,9 @@ jobs:
           bash tests/db/test_migration_003_lock_races.sh
           psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
             -f supabase/migrations/004_stage_b_privilege_lockdown.sql \
-            -f tests/db/migration_004_postgres_integration.sql
+            -f tests/db/migration_004_postgres_integration.sql \
+            -f supabase/migrations/005_identity_and_consent_foundation.sql \
+            -f tests/db/migration_005_postgres_integration.sql
 
           set +e
           stderr_output=$(psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
@@ -114,6 +116,12 @@ jobs:
           if psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
             -f supabase/rollbacks/002_security_and_evaluation_hardening_rollback.sql; then
             echo "Rollback should have refused because live assessment-v1 evaluation data exists"
+            exit 1
+          fi
+
+          if psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+            -f supabase/rollbacks/005_identity_and_consent_foundation_rollback.sql; then
+            echo "Rollback 005 should have refused because persisted identity/audit data exists"
             exit 1
           fi
 
@@ -145,4 +153,7 @@ jobs:
             -f supabase/migrations/003_transactional_attempt_lifecycle_rpcs.sql \
             -f supabase/migrations/004_stage_b_privilege_lockdown.sql \
             -f supabase/rollbacks/004_stage_b_privilege_lockdown_rollback.sql \
-            -f supabase/migrations/004_stage_b_privilege_lockdown.sql
+            -f supabase/migrations/004_stage_b_privilege_lockdown.sql \
+            -f supabase/migrations/005_identity_and_consent_foundation.sql \
+            -f supabase/rollbacks/005_identity_and_consent_foundation_rollback.sql \
+            -f supabase/migrations/005_identity_and_consent_foundation.sql
