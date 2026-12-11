@@ -19,9 +19,9 @@ export const mockTestPaper: TestPaper = {
   target_class: 6,
   class_level: 6,
   total_questions: 5,
-  total_marks: 13,
+  total_marks: 12,
   duration_minutes: 25, // 25 minutes for this 5-question mock practice set
-  sections: ['Mathematics', 'Intelligence', 'Language (English)'],
+  sections: ['Mathematics', 'Intelligence', 'Language'],
   instructions: [
     'Each question is a multiple-choice question with four choices: A, B, C, and D.',
     'Select the single most accurate option for each question.',
@@ -124,7 +124,7 @@ export const mockQuestions: Question[] = [
   {
     id: 'q-aissee-04',
     paper_id: 'aissee-2024-class-6',
-    section: 'Language (English)',
+    section: 'Language',
     question_number: 4,
     passage_id: 'passage-swift-01',
     question_text:
@@ -148,7 +148,7 @@ export const mockQuestions: Question[] = [
   {
     id: 'q-aissee-05',
     paper_id: 'aissee-2024-class-6',
-    section: 'Language (English)',
+    section: 'Language',
     question_number: 5,
     passage_id: 'passage-swift-01',
     question_text:

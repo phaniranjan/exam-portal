@@ -259,6 +259,41 @@ export function useCBT({
     autoSubmitCalledRef.current = false;
   }, [storageKey, initialPalette, durationMinutes]);
 
+  const applyServerAttemptSnapshot = useCallback(
+    (snapshot: {
+      expiresAt: string;
+      responses?: Record<string, string>;
+      paletteStatus?: Record<string, string>;
+    }) => {
+      const expiresMs = Date.parse(snapshot.expiresAt);
+      if (Number.isFinite(expiresMs)) {
+        const remaining = Math.max(0, Math.floor((expiresMs - Date.now()) / 1000));
+        setSecondsRemaining(remaining);
+      }
+
+      if (snapshot.responses && Object.keys(snapshot.responses).length > 0) {
+        const sanitized: Record<string, OptionChoice> = {};
+        for (const [qId, choice] of Object.entries(snapshot.responses)) {
+          if (choice === 'A' || choice === 'B' || choice === 'C' || choice === 'D') {
+            sanitized[qId] = choice;
+          }
+        }
+        setResponses((prev) => ({
+          ...sanitized,
+          ...prev,
+        }));
+      }
+
+      if (snapshot.paletteStatus && Object.keys(snapshot.paletteStatus).length > 0) {
+        setPaletteStatus((prev) => ({
+          ...prev,
+          ...(snapshot.paletteStatus as Record<string, PaletteStatus>),
+        }));
+      }
+    },
+    []
+  );
+
   // Summary counts for UI & Submit Modal
   const stats = useMemo(() => {
     let answered = 0;
@@ -313,6 +348,7 @@ export function useCBT({
     goToPrevious,
     submitExam,
     resetExam,
+    applyServerAttemptSnapshot,
   };
 }
 
