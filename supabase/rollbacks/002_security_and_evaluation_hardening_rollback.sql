@@ -53,6 +53,8 @@ CREATE POLICY "Allow candidates to update their own attempts"
   USING (auth.uid() = user_id OR user_id IS NULL);
 
 -- 2. Drop triggers & functions introduced by 002
+DROP TRIGGER IF EXISTS trg_questions_id_immutable ON public.questions;
+DROP FUNCTION IF EXISTS public.prevent_question_id_mutation();
 DROP TRIGGER IF EXISTS trg_questions_require_current_answer_key ON public.questions;
 DROP FUNCTION IF EXISTS public.ensure_question_has_current_answer_key();
 DROP FUNCTION IF EXISTS public.assert_all_questions_have_current_answer_key();

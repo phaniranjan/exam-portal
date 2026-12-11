@@ -89,7 +89,8 @@ jobs:
             echo "Expected committing question without answer key to fail at COMMIT"
             exit 1
           fi
-          echo "$stderr_output" | grep -q "must have a current question_answer_keys revision"
+          echo "$stderr_output" | grep -q "^INSERT 0 1$"
+          echo "$stderr_output" | grep -q "test_commit_question_without_key_fails\.sql:16: ERROR:.*must have a current question_answer_keys revision (found 0)"
           missing_row_cnt=$(psql -h 127.0.0.1 -U postgres -d exam_portal_test -tAc \
             "SELECT COUNT(*) FROM public.questions WHERE id = 'd0000000-0000-0000-0000-000000000097';")
           if [ "$missing_row_cnt" != "0" ]; then

@@ -225,6 +225,24 @@ CREATE CONSTRAINT TRIGGER trg_questions_require_current_answer_key
   FOR EACH ROW
   EXECUTE FUNCTION public.ensure_question_has_current_answer_key();
 
+CREATE OR REPLACE FUNCTION public.prevent_question_id_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF NEW.id IS DISTINCT FROM OLD.id THEN
+    RAISE EXCEPTION 'questions.id is immutable and cannot be changed';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_questions_id_immutable ON public.questions;
+CREATE TRIGGER trg_questions_id_immutable
+  BEFORE UPDATE ON public.questions
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_question_id_mutation();
+
 -- ============================================================================
 -- 3. Expand public.user_attempts & Backfill Lifecycle State
 -- ============================================================================

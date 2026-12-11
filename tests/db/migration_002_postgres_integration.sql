@@ -738,3 +738,149 @@ BEGIN
     RAISE EXCEPTION 'Expected 2 revisions with revision 2 current, got total=% current=%', v_total_revs, v_current_rev;
   END IF;
 END $$;
+
+-- 9. Security Verification of ensure_question_has_current_answer_key() & questions.id Immutability
+DO $$
+DECLARE
+  v_proc RECORD;
+  v_threw BOOLEAN;
+  v_msg TEXT;
+BEGIN
+  SELECT
+    r.rolname AS owner_name,
+    r.rolsuper AS owner_is_super,
+    p.prosecdef AS is_security_definer,
+    p.proconfig AS func_config
+  INTO v_proc
+  FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  JOIN pg_roles r ON r.oid = p.proowner
+  WHERE n.nspname = 'public' AND p.proname = 'ensure_question_has_current_answer_key';
+
+  IF v_proc.owner_name IS NULL OR NOT v_proc.owner_is_super OR v_proc.owner_name IN ('anon', 'authenticated') THEN
+    RAISE EXCEPTION 'Expected trusted superuser/migration owner, got % (super=%)', v_proc.owner_name, v_proc.owner_is_super;
+  END IF;
+
+  IF NOT v_proc.is_security_definer THEN
+    RAISE EXCEPTION 'Expected SECURITY DEFINER on ensure_question_has_current_answer_key()';
+  END IF;
+
+  IF v_proc.func_config IS NULL OR NOT ('search_path=public, pg_temp' = ANY(v_proc.func_config)) THEN
+    RAISE EXCEPTION 'Expected fixed search_path=public, pg_temp, got %', v_proc.func_config;
+  END IF;
+
+  -- Verify PUBLIC and application roles cannot execute the trigger function directly
+  IF has_function_privilege('public', 'public.ensure_question_has_current_answer_key()', 'EXECUTE')
+    OR has_function_privilege('anon', 'public.ensure_question_has_current_answer_key()', 'EXECUTE')
+    OR has_function_privilege('authenticated', 'public.ensure_question_has_current_answer_key()', 'EXECUTE')
+    OR has_function_privilege('service_role', 'public.ensure_question_has_current_answer_key()', 'EXECUTE') THEN
+    RAISE EXCEPTION 'Direct EXECUTE privilege on ensure_question_has_current_answer_key() must be revoked from PUBLIC and app roles';
+  END IF;
+
+  -- Verify questions.id immutability guard blocks PK changes directly before UPDATE finishes
+  v_threw := false;
+  BEGIN
+    UPDATE public.questions
+    SET id = 'd0000000-0000-0000-0000-000000000077'
+    WHERE id = 'd0000000-0000-0000-0000-000000000088';
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+    IF v_msg NOT LIKE '%questions.id is immutable%' THEN
+      RAISE EXCEPTION 'Unexpected question id mutation error: %', v_msg;
+    END IF;
+    v_threw := true;
+  END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected questions.id update to fail via prevent_question_id_mutation()';
+  END IF;
+END $$;
+
+-- Verify shadow temp table in pg_temp cannot hijack ensure_question_has_current_answer_key()
+BEGIN;
+  CREATE TEMP TABLE question_answer_keys (
+    question_id UUID,
+    is_current BOOLEAN
+  ) ON COMMIT DROP;
+
+  INSERT INTO pg_temp.question_answer_keys VALUES ('d0000000-0000-0000-0000-000000000076', true);
+
+  DO $$
+  DECLARE
+    v_threw BOOLEAN := false;
+    v_msg TEXT;
+  BEGIN
+    BEGIN
+      INSERT INTO public.questions (
+        id, paper_id, section, question_number, question_text, options, correct_option, marks
+      ) VALUES (
+        'd0000000-0000-0000-0000-000000000076',
+        'b0000000-0000-0000-0000-000000000001',
+        'Mathematics',
+        76,
+        'Temp table shadow attack probe',
+        '{"A": "1", "B": "2"}'::jsonb,
+        'A',
+        1
+      );
+      SET CONSTRAINTS public.trg_questions_require_current_answer_key IMMEDIATE;
+    EXCEPTION WHEN raise_exception THEN
+      GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+      IF v_msg NOT LIKE '%must have a current question_answer_keys revision (found 0)%' THEN
+        RAISE EXCEPTION 'Unexpected shadow-test error: %', v_msg;
+      END IF;
+      v_threw := true;
+    END;
+    IF NOT v_threw THEN
+      RAISE EXCEPTION 'Expected pg_temp shadow table to be ignored and trigger to raise';
+    END IF;
+  END $$;
+ROLLBACK;
+
+-- Verify direct SELECT invocation under anon, authenticated, and service_role is denied
+BEGIN;
+  SET LOCAL ROLE anon;
+  DO $$
+  DECLARE v_threw BOOLEAN := false;
+  BEGIN
+    BEGIN
+      PERFORM public.ensure_question_has_current_answer_key();
+    EXCEPTION WHEN insufficient_privilege THEN
+      v_threw := true;
+    END;
+    IF NOT v_threw THEN
+      RAISE EXCEPTION 'anon was able to invoke ensure_question_has_current_answer_key() directly';
+    END IF;
+  END $$;
+ROLLBACK;
+
+BEGIN;
+  SET LOCAL ROLE authenticated;
+  DO $$
+  DECLARE v_threw BOOLEAN := false;
+  BEGIN
+    BEGIN
+      PERFORM public.ensure_question_has_current_answer_key();
+    EXCEPTION WHEN insufficient_privilege THEN
+      v_threw := true;
+    END;
+    IF NOT v_threw THEN
+      RAISE EXCEPTION 'authenticated was able to invoke ensure_question_has_current_answer_key() directly';
+    END IF;
+  END $$;
+ROLLBACK;
+
+BEGIN;
+  SET LOCAL ROLE service_role;
+  DO $$
+  DECLARE v_threw BOOLEAN := false;
+  BEGIN
+    BEGIN
+      PERFORM public.ensure_question_has_current_answer_key();
+    EXCEPTION WHEN insufficient_privilege THEN
+      v_threw := true;
+    END;
+    IF NOT v_threw THEN
+      RAISE EXCEPTION 'service_role was able to invoke ensure_question_has_current_answer_key() directly';
+    END IF;
+  END $$;
+ROLLBACK;
