@@ -73,8 +73,10 @@ const mockDb = {
 };
 
 const rpcCalls: Array<{ fn: string; params: Record<string, unknown> }> = [];
+const queriedTables: string[] = [];
 
 function makeTableBuilder(table: string) {
+  queriedTables.push(table);
   let isCurrentFilter = false;
   const builder: Record<string, unknown> = {
     select() {
@@ -171,7 +173,12 @@ vi.mock('@/lib/supabaseServer', () => ({
 describe('Supabase attemptSubmissionRepository security & fail-closed review lookup', () => {
   beforeEach(() => {
     rpcCalls.length = 0;
+    queriedTables.length = 0;
     mockDb.exactKeysError = null;
+    mockDb.attemptRow = {
+      ...mockDb.attemptRow,
+      user_id: '77777777-7777-7777-7777-777777777771',
+    };
     mockDb.questions = [
       {
         id: 'd0000000-0000-0000-0000-000000000001',
@@ -202,7 +209,9 @@ describe('Supabase attemptSubmissionRepository security & fail-closed review loo
     const { createSupabaseAttemptSubmissionRepository } = await import(
       '@/src/infrastructure/supabase/attemptSubmissionRepository'
     );
-    const repo = createSupabaseAttemptSubmissionRepository('user-1');
+    const repo = createSupabaseAttemptSubmissionRepository(
+      '77777777-7777-7777-7777-777777777771'
+    );
     const review = await repo.getCurrentEvaluationReview(
       'e1000000-0000-0000-0000-000000000001'
     );
@@ -212,12 +221,58 @@ describe('Supabase attemptSubmissionRepository security & fail-closed review loo
     expect(review?.answerKey[0].explanation).toBe('Historical rev 1 explanation');
   });
 
+  it('rejects cross-student evaluation review at the repository boundary before querying evaluation, item, question, or answer-key tables', async () => {
+    const { AttemptOwnershipError } = await import('@/src/domain/attempts');
+    const { createSupabaseAttemptSubmissionRepository } = await import(
+      '@/src/infrastructure/supabase/attemptSubmissionRepository'
+    );
+    const studentARepo = createSupabaseAttemptSubmissionRepository(
+      '77777777-7777-7777-7777-777777777779'
+    );
+
+    await expect(
+      studentARepo.getCurrentEvaluationReview('e1000000-0000-0000-0000-000000000001')
+    ).rejects.toThrow(AttemptOwnershipError);
+
+    expect(queriedTables).not.toContain('attempt_evaluations');
+    expect(queriedTables).not.toContain('attempt_evaluation_items');
+    expect(queriedTables).not.toContain('questions');
+    expect(queriedTables).not.toContain('question_answer_keys');
+  });
+
+  it('rejects unowned (user_id = null) attempt review lookup with AttemptOwnershipError', async () => {
+    mockDb.attemptRow = { ...mockDb.attemptRow, user_id: null };
+    const { AttemptOwnershipError } = await import('@/src/domain/attempts');
+    const { createSupabaseAttemptSubmissionRepository } = await import(
+      '@/src/infrastructure/supabase/attemptSubmissionRepository'
+    );
+    const repo = createSupabaseAttemptSubmissionRepository(
+      '77777777-7777-7777-7777-777777777771'
+    );
+
+    await expect(
+      repo.getCurrentEvaluationReview('e1000000-0000-0000-0000-000000000001')
+    ).rejects.toThrow(AttemptOwnershipError);
+    expect(queriedTables).not.toContain('attempt_evaluations');
+  });
+
+  it('requires a non-empty authenticated actorUserId when constructing the repository', async () => {
+    const { createSupabaseAttemptSubmissionRepository } = await import(
+      '@/src/infrastructure/supabase/attemptSubmissionRepository'
+    );
+    expect(() => createSupabaseAttemptSubmissionRepository('   ')).toThrow(
+      /actorUserId/i
+    );
+  });
+
   it('fails closed when querying exact historical answer-key revisions returns a DB error', async () => {
     mockDb.exactKeysError = { message: 'historical key lookup failed' };
     const { createSupabaseAttemptSubmissionRepository } = await import(
       '@/src/infrastructure/supabase/attemptSubmissionRepository'
     );
-    const repo = createSupabaseAttemptSubmissionRepository('user-1');
+    const repo = createSupabaseAttemptSubmissionRepository(
+      '77777777-7777-7777-7777-777777777771'
+    );
 
     await expect(
       repo.getCurrentEvaluationReview('e1000000-0000-0000-0000-000000000001')
@@ -229,7 +284,9 @@ describe('Supabase attemptSubmissionRepository security & fail-closed review loo
     const { createSupabaseAttemptSubmissionRepository } = await import(
       '@/src/infrastructure/supabase/attemptSubmissionRepository'
     );
-    const repo = createSupabaseAttemptSubmissionRepository('user-1');
+    const repo = createSupabaseAttemptSubmissionRepository(
+      '77777777-7777-7777-7777-777777777771'
+    );
 
     await expect(
       repo.getCurrentEvaluationReview('e1000000-0000-0000-0000-000000000001')
@@ -241,7 +298,9 @@ describe('Supabase attemptSubmissionRepository security & fail-closed review loo
     const { createSupabaseAttemptSubmissionRepository } = await import(
       '@/src/infrastructure/supabase/attemptSubmissionRepository'
     );
-    const repo = createSupabaseAttemptSubmissionRepository('user-1');
+    const repo = createSupabaseAttemptSubmissionRepository(
+      '77777777-7777-7777-7777-777777777771'
+    );
 
     await expect(
       repo.getCurrentEvaluationReview('e1000000-0000-0000-0000-000000000001')

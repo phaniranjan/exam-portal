@@ -11,7 +11,11 @@ import {
   type StudentResultsRepository,
 } from '@/src/application/services/studentResultsService';
 import type { SectionScoreSummary } from '@/src/domain/assessment';
-import type { AttemptStatus, SubmissionReason } from '@/src/domain/attempts';
+import {
+  AttemptOwnershipError,
+  type AttemptStatus,
+  type SubmissionReason,
+} from '@/src/domain/attempts';
 import { createSupabaseAttemptSubmissionRepository } from '@/src/infrastructure/supabase/attemptSubmissionRepository';
 
 const UUID_REGEX =
@@ -46,17 +50,21 @@ function parseSectionBreakdown(raw: unknown): readonly SectionScoreSummary[] {
 }
 
 export class SupabaseStudentResultsRepository implements StudentResultsRepository {
-  constructor(private readonly actorUserId: string) {
-    if (!actorUserId || actorUserId.trim().length === 0) {
+  private readonly normalizedActorUserId: string;
+
+  constructor(actorUserId: string) {
+    const trimmed = actorUserId?.trim() ?? '';
+    if (!trimmed) {
       throw new Error('Authenticated actorUserId is required for student results repository.');
     }
+    this.normalizedActorUserId = trimmed;
   }
 
   private getServiceClient(reason: string) {
     return createPrivilegedServiceRoleClient({
       authorizedBy: 'authenticated_owner',
       reason,
-      actorId: this.actorUserId,
+      actorId: this.normalizedActorUserId,
     });
   }
 
@@ -177,13 +185,19 @@ export class SupabaseStudentResultsRepository implements StudentResultsRepositor
   async listEvaluatedAttemptsForStudent(
     studentUserId: string
   ): Promise<readonly PersistedEvaluatedAttemptRecord[]> {
+    if (studentUserId.trim() !== this.normalizedActorUserId) {
+      throw new AttemptOwnershipError(
+        'Authenticated repository actor cannot list results for another student.'
+      );
+    }
+
     const supabase = this.getServiceClient(
       'List evaluated attempts owned by authenticated student'
     );
     const { data, error } = await supabase
       .from('user_attempts')
       .select(RESULT_ATTEMPT_COLUMNS)
-      .eq('user_id', studentUserId)
+      .eq('user_id', this.normalizedActorUserId)
       .eq('status', 'EVALUATED')
       .order('submitted_at', { ascending: false });
 
@@ -216,7 +230,15 @@ export class SupabaseStudentResultsRepository implements StudentResultsRepositor
     }
     if (!data) return null;
 
-    const hydrated = await this.hydrateAttemptRecords([data as unknown as Record<string, unknown>]);
+    const attemptRow = data as unknown as Record<string, unknown>;
+    const attemptOwnerId = attemptRow.user_id ? String(attemptRow.user_id) : null;
+    if (!attemptOwnerId || attemptOwnerId !== this.normalizedActorUserId) {
+      throw new AttemptOwnershipError(
+        'You do not have permission to view this attempt result.'
+      );
+    }
+
+    const hydrated = await this.hydrateAttemptRecords([attemptRow]);
     return hydrated[0] ?? null;
   }
 
@@ -224,13 +246,19 @@ export class SupabaseStudentResultsRepository implements StudentResultsRepositor
     studentUserId: string,
     paperId: string
   ): Promise<readonly PersistedEvaluatedAttemptRecord[]> {
+    if (studentUserId.trim() !== this.normalizedActorUserId) {
+      throw new AttemptOwnershipError(
+        'Authenticated repository actor cannot list paper history for another student.'
+      );
+    }
+
     const supabase = this.getServiceClient(
       'List student historical evaluated attempts for paper comparison'
     );
     const { data, error } = await supabase
       .from('user_attempts')
       .select(RESULT_ATTEMPT_COLUMNS)
-      .eq('user_id', studentUserId)
+      .eq('user_id', this.normalizedActorUserId)
       .eq('paper_id', paperId)
       .eq('status', 'EVALUATED')
       .order('submitted_at', { ascending: true });
@@ -248,8 +276,14 @@ export class SupabaseStudentResultsRepository implements StudentResultsRepositor
     attemptId: string,
     actorUserId: string
   ): Promise<EvaluatedAttemptReview | null> {
-    // Reuses existing fail-closed historical answer-key review implementation.
-    const submissionRepo = createSupabaseAttemptSubmissionRepository(actorUserId);
+    if (actorUserId.trim() !== this.normalizedActorUserId) {
+      throw new AttemptOwnershipError(
+        'Authenticated repository actor cannot retrieve evaluation review for another student.'
+      );
+    }
+
+    // Reuses existing fail-closed, ownership-enforcing historical answer-key review implementation.
+    const submissionRepo = createSupabaseAttemptSubmissionRepository(this.normalizedActorUserId);
     return submissionRepo.getCurrentEvaluationReview(attemptId);
   }
 }
