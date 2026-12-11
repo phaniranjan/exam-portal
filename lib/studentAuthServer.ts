@@ -1,0 +1,183 @@
+import 'server-only';
+import { NextResponse } from 'next/server';
+import {
+  AuthenticationError,
+  AuthorizationError,
+  readCookieValue,
+} from '@/lib/authServer';
+import { isServiceRoleConfigured, isSupabaseServerConfigured } from '@/lib/supabaseServer';
+import type { StudentPrincipalDto } from '@/src/application/dto/studentAuth';
+import {
+  InvalidStudentAuthInputError,
+  RateLimitExceededError,
+  StudentAuthForbiddenError,
+  StudentCredentialConflictError,
+  StudentInvalidCredentialsError,
+  StudentLockoutError,
+  StudentPinResetRequiredError,
+  StudentSessionInvalidError,
+} from '@/src/application/services/studentAuthService';
+import {
+  CredentialPolicyError,
+  InvalidIdentityInputError,
+  type SessionKind,
+} from '@/src/domain/identity';
+import { createStudentAuthService } from '@/src/infrastructure/supabase/studentAuthRepository';
+
+export { createStudentAuthService };
+
+export const STUDENT_SESSION_COOKIE = 'ep-student-session';
+const MIN_STUDENT_SECRET_LENGTH = 32;
+
+export class StudentAuthConfigurationError extends Error {
+  constructor(message = 'Student authentication service is not configured.') {
+    super(message);
+    this.name = 'StudentAuthConfigurationError';
+  }
+}
+
+export interface AuthenticatedStudent {
+  readonly sessionId: string;
+  readonly sessionKind: SessionKind;
+  readonly issuedAt: string;
+  readonly expiresAt: string;
+  readonly lastSeenAt: string;
+  readonly deviceLabel: string | null;
+  readonly student: StudentPrincipalDto;
+}
+
+export function isStudentSessionSecretConfigured(): boolean {
+  const secret = process.env.STUDENT_SESSION_SECRET?.trim() ?? '';
+  return secret.length >= MIN_STUDENT_SECRET_LENGTH;
+}
+
+export function isStudentAuthServiceConfigured(): boolean {
+  return (
+    isSupabaseServerConfigured() &&
+    isServiceRoleConfigured() &&
+    isStudentSessionSecretConfigured()
+  );
+}
+
+export function readStudentSessionCookie(req: Request): string | null {
+  return readCookieValue(req, STUDENT_SESSION_COOKIE);
+}
+
+export function setStudentSessionCookie(
+  res: NextResponse,
+  rawSessionToken: string,
+  expiresAtIso: string
+): void {
+  const isProd = process.env.NODE_ENV === 'production';
+  const expiresMs = Date.parse(expiresAtIso);
+  const maxAge = Number.isFinite(expiresMs)
+    ? Math.max(1, Math.floor((expiresMs - Date.now()) / 1000))
+    : 60 * 120;
+
+  res.cookies.set(STUDENT_SESSION_COOKIE, rawSessionToken, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isProd,
+    path: '/',
+    maxAge,
+    ...(Number.isFinite(expiresMs) ? { expires: new Date(expiresMs) } : {}),
+  });
+}
+
+export function clearStudentSessionCookie(res: NextResponse): void {
+  const isProd = process.env.NODE_ENV === 'production';
+  res.cookies.set(STUDENT_SESSION_COOKIE, '', {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isProd,
+    path: '/',
+    maxAge: 0,
+  });
+}
+
+export function extractClientIp(req: Request): string {
+  const forwarded = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+  if (forwarded) return forwarded;
+  const realIp = req.headers.get('x-real-ip')?.trim();
+  if (realIp) return realIp;
+  return '127.0.0.1';
+}
+
+/**
+ * Validates the opaque HTTP-only student session cookie against server storage via
+ * StudentAuthService. Never accepts Supabase Auth guardian JWTs or browser-supplied student IDs.
+ */
+export async function authenticateStudentRequest(
+  req: Request
+): Promise<AuthenticatedStudent> {
+  const rawToken = readStudentSessionCookie(req);
+  if (!rawToken || !rawToken.trim()) {
+    throw new StudentSessionInvalidError('Missing student authentication session.');
+  }
+
+  if (!isStudentAuthServiceConfigured()) {
+    throw new StudentAuthConfigurationError('Student authentication service is not configured.');
+  }
+
+  const service = createStudentAuthService();
+  return service.validateStudentSession(rawToken.trim());
+}
+
+export function toStudentAuthErrorResponse(err: unknown): NextResponse {
+  if (err instanceof StudentAuthConfigurationError) {
+    return NextResponse.json({ error: err.message }, { status: 503 });
+  }
+  if (err instanceof RateLimitExceededError) {
+    return NextResponse.json(
+      { error: err.message, retryAfterSeconds: err.retryAfterSeconds },
+      {
+        status: 429,
+        headers: { 'Retry-After': String(Math.max(1, err.retryAfterSeconds)) },
+      }
+    );
+  }
+  if (err instanceof StudentLockoutError) {
+    return NextResponse.json(
+      { error: err.message, lockedUntil: err.lockedUntil },
+      { status: 423 }
+    );
+  }
+  if (
+    err instanceof StudentInvalidCredentialsError ||
+    err instanceof StudentSessionInvalidError ||
+    err instanceof AuthenticationError
+  ) {
+    return NextResponse.json({ error: err.message }, { status: 401 });
+  }
+  if (err instanceof StudentPinResetRequiredError) {
+    return NextResponse.json(
+      { error: err.message, code: 'PIN_RESET_REQUIRED' },
+      { status: 403 }
+    );
+  }
+  if (
+    err instanceof AuthorizationError ||
+    err instanceof StudentAuthForbiddenError
+  ) {
+    return NextResponse.json({ error: err.message }, { status: 403 });
+  }
+  if (err instanceof StudentCredentialConflictError) {
+    return NextResponse.json({ error: err.message }, { status: 409 });
+  }
+  if (
+    err instanceof InvalidStudentAuthInputError ||
+    err instanceof CredentialPolicyError ||
+    err instanceof InvalidIdentityInputError
+  ) {
+    return NextResponse.json({ error: err.message }, { status: 400 });
+  }
+
+  console.error(
+    '[student-auth-api] Unexpected error:',
+    err instanceof Error ? err.message : 'Unknown error'
+  );
+  return NextResponse.json(
+    { error: 'An unexpected error occurred while processing student authentication.' },
+    { status: 500 }
+  );
+}

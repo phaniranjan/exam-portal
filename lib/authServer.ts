@@ -19,6 +19,13 @@ export class AuthorizationError extends Error {
   }
 }
 
+export class CsrfForbiddenError extends AuthorizationError {
+  constructor(message = 'Cross-site request blocked by origin policy.') {
+    super(message);
+    this.name = 'CsrfForbiddenError';
+  }
+}
+
 export interface AuthenticatedUser {
   userId: string;
   email: string | null;
@@ -97,6 +104,145 @@ export async function authenticateRequest(req: Request): Promise<AuthenticatedUs
   };
 }
 
+export function readCookieValue(req: Request, cookieName: string): string | null {
+  const cookieHeader = req.headers.get('cookie');
+  if (!cookieHeader) return null;
+
+  for (const rawPair of cookieHeader.split(';')) {
+    const idx = rawPair.indexOf('=');
+    if (idx <= 0) continue;
+    const name = rawPair.slice(0, idx).trim();
+    if (name === cookieName) {
+      const value = rawPair.slice(idx + 1).trim();
+      if (!value) return null;
+      try {
+        return decodeURIComponent(value);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+const LOCAL_DEV_ORIGINS = [
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  'http://localhost',
+  'http://127.0.0.1',
+] as const;
+
+function addNormalizedHttpOrigin(
+  target: Set<string>,
+  rawCandidate: string | undefined
+): void {
+  const trimmed = rawCandidate?.trim();
+  if (!trimmed) return;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return;
+    }
+    if (parsed.origin && parsed.origin !== 'null') {
+      target.add(parsed.origin);
+    }
+  } catch {
+    // Ignore malformed configured origin entries
+  }
+}
+
+/**
+ * Resolves trusted browser origins strictly from configured canonical application
+ * origins (`APP_ORIGIN`, `NEXT_PUBLIC_APP_URL`, `CSRF_TRUSTED_ORIGINS`) and explicit
+ * local development origins outside production. Never trusts `Host`, `X-Forwarded-*`,
+ * or `req.url` as browser-origin authorities.
+ */
+export function getTrustedCsrfOrigins(): ReadonlySet<string> {
+  const trusted = new Set<string>();
+
+  addNormalizedHttpOrigin(trusted, process.env.APP_ORIGIN);
+  addNormalizedHttpOrigin(trusted, process.env.NEXT_PUBLIC_APP_URL);
+
+  const allowlist = process.env.CSRF_TRUSTED_ORIGINS;
+  if (allowlist) {
+    for (const candidate of allowlist.split(',')) {
+      addNormalizedHttpOrigin(trusted, candidate);
+    }
+  }
+
+  if (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test') {
+    for (const localOrigin of LOCAL_DEV_ORIGINS) {
+      trusted.add(localOrigin);
+    }
+  }
+
+  return trusted;
+}
+
+function assertHeaderMatchesTrustedOrigin(
+  rawHeaderValue: string,
+  headerLabel: 'Origin' | 'Referer',
+  trustedOrigins: ReadonlySet<string>
+): void {
+  const trimmed = rawHeaderValue.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') {
+    throw new CsrfForbiddenError(`Missing or null ${headerLabel} header is not permitted.`);
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new CsrfForbiddenError(`Malformed ${headerLabel} header.`);
+  }
+
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    !trustedOrigins.has(parsed.origin)
+  ) {
+    throw new CsrfForbiddenError(`Request ${headerLabel} does not match a trusted server origin.`);
+  }
+}
+
+/**
+ * Protects cookie-authenticated state-changing routes against CSRF via
+ * Fetch-Metadata + configured trusted-origin Origin/Referer verification.
+ */
+export function assertSameOriginForCookieMutation(
+  req: Request,
+  options: { requireOriginHeader?: boolean } = {}
+): void {
+  const secFetchSite = req.headers.get('sec-fetch-site')?.trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    throw new CsrfForbiddenError('Cross-site requests are prohibited.');
+  }
+
+  const trustedOrigins = getTrustedCsrfOrigins();
+  const originHeader = req.headers.get('origin');
+  const refererHeader = req.headers.get('referer');
+
+  if (originHeader !== null) {
+    assertHeaderMatchesTrustedOrigin(originHeader, 'Origin', trustedOrigins);
+    if (refererHeader !== null) {
+      assertHeaderMatchesTrustedOrigin(refererHeader, 'Referer', trustedOrigins);
+    }
+    return;
+  }
+
+  if (refererHeader !== null) {
+    assertHeaderMatchesTrustedOrigin(refererHeader, 'Referer', trustedOrigins);
+    return;
+  }
+
+  const hasCookie = Boolean(req.headers.get('cookie')?.trim());
+  const hasBearer = Boolean(extractBearerToken(req.headers.get('authorization')));
+  if (options.requireOriginHeader || (hasCookie && !hasBearer)) {
+    throw new CsrfForbiddenError(
+      'Same-origin Origin or Referer header is required for cookie-authenticated mutations.'
+    );
+  }
+}
+
 /**
  * Rejects requests where a client payload supplies a spoofed userId different
  * from the verified authenticated actor.
@@ -112,4 +258,19 @@ export function assertBodyUserIdMatchesActor(
       );
     }
   }
+}
+
+export function assertBodyClaimedUserIdMatchesActor(
+  actorUserId: string,
+  body: { studentUserId?: unknown; studentId?: unknown; userId?: unknown }
+): void {
+  const claimedUserId =
+    typeof body.studentUserId === 'string'
+      ? body.studentUserId
+      : typeof body.studentId === 'string'
+        ? body.studentId
+        : typeof body.userId === 'string'
+          ? body.userId
+          : undefined;
+  assertBodyUserIdMatchesActor(actorUserId, claimedUserId);
 }

@@ -1,23 +1,32 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { authenticateRequest } from '@/lib/authServer';
-import { isSupabaseServerConfigured } from '@/lib/supabaseServer';
+import {
+  assertBodyClaimedUserIdMatchesActor,
+  assertSameOriginForCookieMutation,
+} from '@/lib/authServer';
+import { authenticateStudentRequest } from '@/lib/studentAuthServer';
+import { isServiceRoleConfigured, isSupabaseServerConfigured } from '@/lib/supabaseServer';
 import { toSubmissionErrorResponse } from '@/lib/submissionHttpError';
 import { createSubmissionServiceForUser } from '@/src/infrastructure/supabase/attemptSubmissionRepository';
 
 export interface StartAttemptRequestBody {
   paperId: string;
+  userId?: unknown;
+  studentId?: unknown;
+  studentUserId?: unknown;
 }
 
 export async function POST(req: NextRequest) {
   try {
-    if (!isSupabaseServerConfigured()) {
+    assertSameOriginForCookieMutation(req);
+
+    if (!isSupabaseServerConfigured() || !isServiceRoleConfigured()) {
       return NextResponse.json(
         { error: 'Exam attempt service is not configured.' },
         { status: 503 }
       );
     }
 
-    const actor = await authenticateRequest(req);
+    const actor = await authenticateStudentRequest(req);
 
     let body: Partial<StartAttemptRequestBody>;
     try {
@@ -26,14 +35,16 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
     }
 
+    assertBodyClaimedUserIdMatchesActor(actor.student.id, body);
+
     const paperId = typeof body.paperId === 'string' ? body.paperId.trim() : '';
     if (!paperId) {
       return NextResponse.json({ error: 'paperId is required.' }, { status: 400 });
     }
 
-    const service = createSubmissionServiceForUser(actor.userId);
+    const service = createSubmissionServiceForUser(actor.student.id);
     const started = await service.startOrResumeAttempt({
-      actorUserId: actor.userId,
+      actorUserId: actor.student.id,
       paperIdentifier: paperId,
     });
 

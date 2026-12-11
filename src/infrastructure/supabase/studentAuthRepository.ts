@@ -3,6 +3,7 @@ import { createPrivilegedServiceRoleClient } from '@/lib/supabaseServer';
 import {
   InvalidStudentAuthInputError,
   StudentAuthForbiddenError,
+  StudentAuthService,
   StudentCredentialConflictError,
   StudentSessionInvalidError,
   type StoredStudentAuthBundle,
@@ -495,4 +496,8 @@ export class SupabaseStudentAuthRepository implements StudentAuthRepository {
       alreadyExpiredOrRevoked: Boolean(row.already_expired_or_revoked),
     };
   }
+}
+
+export function createStudentAuthService(): StudentAuthService {
+  return new StudentAuthService(new SupabaseStudentAuthRepository());
 }

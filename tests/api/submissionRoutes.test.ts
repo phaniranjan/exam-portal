@@ -7,6 +7,37 @@ const mockState = {
   authenticatedUser: { userId: 'user-1', email: 'student@example.com', accessToken: 'jwt-1' } as
     | { userId: string; email: string | null; accessToken: string }
     | null,
+  authenticatedStudent: {
+    sessionId: 'sess-1',
+    sessionKind: 'student_web' as const,
+    issuedAt: '2026-12-11T10:00:00.000Z',
+    expiresAt: '2026-12-11T12:00:00.000Z',
+    lastSeenAt: '2026-12-11T10:00:00.000Z',
+    deviceLabel: null,
+    student: {
+      id: 'user-1',
+      accountType: 'student' as const,
+      displayName: 'Student One',
+      targetClass: 6 as const,
+      accountStatus: 'active' as const,
+      roles: ['student' as const],
+    },
+  } as {
+    sessionId: string;
+    sessionKind: 'student_web' | 'student_mobile_future';
+    issuedAt: string;
+    expiresAt: string;
+    lastSeenAt: string;
+    deviceLabel: string | null;
+    student: {
+      id: string;
+      accountType: 'student';
+      displayName: string;
+      targetClass: 6 | 9 | null;
+      accountStatus: 'active';
+      roles: ['student'];
+    };
+  } | null,
   startOrResumeResult: {
     attemptId: 'att-1',
     paperId: 'b0000000-0000-0000-0000-000000000001',
@@ -70,6 +101,24 @@ vi.mock('@/lib/authServer', async () => {
   };
 });
 
+vi.mock('@/lib/studentAuthServer', async () => {
+  const actual = await vi.importActual<typeof import('@/lib/studentAuthServer')>(
+    '@/lib/studentAuthServer'
+  );
+  const { StudentSessionInvalidError } = await import(
+    '@/src/application/services/studentAuthService'
+  );
+  return {
+    ...actual,
+    authenticateStudentRequest: vi.fn(async () => {
+      if (!mockState.authenticatedStudent) {
+        throw new StudentSessionInvalidError('Missing or invalid student session.');
+      }
+      return mockState.authenticatedStudent;
+    }),
+  };
+});
+
 const mockStartOrResume = vi.fn(
   async (_input?: Record<string, unknown>) => {
     void _input;
@@ -119,6 +168,22 @@ describe('Authenticated submission and attempt API routes', () => {
       email: 'student@example.com',
       accessToken: 'jwt-1',
     };
+    mockState.authenticatedStudent = {
+      sessionId: 'sess-1',
+      sessionKind: 'student_web',
+      issuedAt: '2026-12-11T10:00:00.000Z',
+      expiresAt: '2026-12-11T12:00:00.000Z',
+      lastSeenAt: '2026-12-11T10:00:00.000Z',
+      deviceLabel: null,
+      student: {
+        id: 'user-1',
+        accountType: 'student',
+        displayName: 'Student One',
+        targetClass: 6,
+        accountStatus: 'active',
+        roles: ['student'],
+      },
+    };
     mockState.throwError = null;
     vi.stubEnv('NODE_ENV', 'test');
     delete process.env.ALLOW_UNAUTHENTICATED_DEMO;
@@ -136,6 +201,7 @@ describe('Authenticated submission and attempt API routes', () => {
 
   it('rejects unauthenticated requests with 401 across /api/submit-test, /api/attempts, and /api/attempts/[id]/submit', async () => {
     mockState.authenticatedUser = null;
+    mockState.authenticatedStudent = null;
 
     const { POST: submitLegacy } = await import('@/app/api/submit-test/route');
     const { POST: startAttempt } = await import('@/app/api/attempts/route');
@@ -325,6 +391,7 @@ describe('Authenticated submission and attempt API routes', () => {
     );
 
     mockState.authenticatedUser = null;
+    mockState.authenticatedStudent = null;
     const unauthRes = await syncAttempt(
       new NextRequest('http://localhost/api/attempts/att-1/sync', {
         method: 'PATCH',
@@ -338,10 +405,21 @@ describe('Authenticated submission and attempt API routes', () => {
     );
     expect(unauthRes.status).toBe(401);
 
-    mockState.authenticatedUser = {
-      userId: 'user-1',
-      email: 'student@example.com',
-      accessToken: 'jwt-1',
+    mockState.authenticatedStudent = {
+      sessionId: 'sess-1',
+      sessionKind: 'student_web',
+      issuedAt: '2026-12-11T10:00:00.000Z',
+      expiresAt: '2026-12-11T12:00:00.000Z',
+      lastSeenAt: '2026-12-11T10:00:00.000Z',
+      deviceLabel: null,
+      student: {
+        id: 'user-1',
+        accountType: 'student',
+        displayName: 'Student One',
+        targetClass: 6,
+        accountStatus: 'active',
+        roles: ['student'],
+      },
     };
 
     const badInputRes = await syncAttempt(
@@ -417,9 +495,11 @@ describe('Authenticated submission and attempt API routes', () => {
     const routeBackedFetch: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
       const method = init?.method ?? 'GET';
+      const headers = new Headers(init?.headers);
+      if (!headers.has('origin')) headers.set('origin', 'http://localhost');
       const req = new NextRequest(`http://localhost${url}`, {
         method,
-        headers: init?.headers,
+        headers,
         body: init?.body,
       });
 
