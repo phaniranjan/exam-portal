@@ -200,11 +200,6 @@ BEGIN
   BEGIN
     SET LOCAL ROLE anon;
 
-    FOR v_count IN 1..7 LOOP
-      -- Checked individually below via explicit table probes
-      NULL;
-    END LOOP;
-
     v_threw := false;
     BEGIN PERFORM id FROM public.profiles LIMIT 1;
     EXCEPTION WHEN insufficient_privilege THEN
@@ -212,6 +207,24 @@ BEGIN
       IF v_sqlstate = '42501' THEN v_threw := true; END IF;
     END;
     IF NOT v_threw THEN RAISE EXCEPTION 'Expected anon SELECT on profiles to fail with 42501'; END IF;
+
+    v_threw := false;
+    BEGIN PERFORM id FROM public.profiles LIMIT 1;
+    EXCEPTION WHEN insufficient_privilege THEN v_threw := true;
+    END;
+    IF NOT v_threw THEN RAISE EXCEPTION 'Expected authenticated SELECT on profiles to fail'; END IF;
+
+    v_threw := false;
+    BEGIN PERFORM id FROM public.user_roles LIMIT 1;
+    EXCEPTION WHEN insufficient_privilege THEN v_threw := true;
+    END;
+    IF NOT v_threw THEN RAISE EXCEPTION 'Expected authenticated SELECT on user_roles to fail'; END IF;
+
+    v_threw := false;
+    BEGIN PERFORM id FROM public.consent_records LIMIT 1;
+    EXCEPTION WHEN insufficient_privilege THEN v_threw := true;
+    END;
+    IF NOT v_threw THEN RAISE EXCEPTION 'Expected authenticated SELECT on consent_records to fail'; END IF;
 
     v_threw := false;
     BEGIN PERFORM student_user_id FROM public.student_credentials LIMIT 1;
@@ -247,6 +260,24 @@ BEGIN
   BEGIN
     PERFORM set_config('request.jwt.claim.sub', v_stu_1::text, true);
     SET LOCAL ROLE authenticated;
+
+    v_threw := false;
+    BEGIN PERFORM id FROM public.profiles LIMIT 1;
+    EXCEPTION WHEN insufficient_privilege THEN v_threw := true;
+    END;
+    IF NOT v_threw THEN RAISE EXCEPTION 'Expected authenticated SELECT on profiles to fail'; END IF;
+
+    v_threw := false;
+    BEGIN PERFORM id FROM public.user_roles LIMIT 1;
+    EXCEPTION WHEN insufficient_privilege THEN v_threw := true;
+    END;
+    IF NOT v_threw THEN RAISE EXCEPTION 'Expected authenticated SELECT on user_roles to fail'; END IF;
+
+    v_threw := false;
+    BEGIN PERFORM id FROM public.consent_records LIMIT 1;
+    EXCEPTION WHEN insufficient_privilege THEN v_threw := true;
+    END;
+    IF NOT v_threw THEN RAISE EXCEPTION 'Expected authenticated SELECT on consent_records to fail'; END IF;
 
     v_threw := false;
     BEGIN PERFORM student_user_id FROM public.student_credentials LIMIT 1;

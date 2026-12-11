@@ -40,6 +40,28 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_profiles_provider_subject
 CREATE INDEX IF NOT EXISTS idx_profiles_account_type_status
   ON public.profiles (account_type, account_status);
 
+CREATE OR REPLACE FUNCTION public.prevent_profile_account_type_change()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF NEW.account_type <> OLD.account_type THEN
+    RAISE EXCEPTION 'Cannot change account_type on existing profile %', OLD.id
+      USING ERRCODE = '22023';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.prevent_profile_account_type_change() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_profiles_account_type_immutable ON public.profiles;
+CREATE TRIGGER trg_profiles_account_type_immutable
+  BEFORE UPDATE ON public.profiles
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_profile_account_type_change();
+
 -- ============================================================================
 -- 2. public.user_roles
 -- ============================================================================
@@ -103,13 +125,13 @@ BEGIN
   END IF;
 
   SELECT account_type INTO v_guardian_type FROM public.profiles WHERE id = NEW.guardian_user_id;
-  IF v_guardian_type IS DISTINCT FROM 'guardian' THEN
+  IF FOUND AND v_guardian_type IS DISTINCT FROM 'guardian' THEN
     RAISE EXCEPTION 'guardian_user_id % must reference a guardian profile', NEW.guardian_user_id
       USING ERRCODE = '23514';
   END IF;
 
   SELECT account_type INTO v_student_type FROM public.profiles WHERE id = NEW.student_user_id;
-  IF v_student_type IS DISTINCT FROM 'student' THEN
+  IF FOUND AND v_student_type IS DISTINCT FROM 'student' THEN
     RAISE EXCEPTION 'student_user_id % must reference a student profile', NEW.student_user_id
       USING ERRCODE = '23514';
   END IF;
@@ -196,13 +218,13 @@ BEGIN
   END IF;
 
   SELECT account_type INTO v_guardian_type FROM public.profiles WHERE id = NEW.guardian_user_id;
-  IF v_guardian_type IS DISTINCT FROM 'guardian' THEN
+  IF FOUND AND v_guardian_type IS DISTINCT FROM 'guardian' THEN
     RAISE EXCEPTION 'consent guardian_user_id % must reference a guardian profile', NEW.guardian_user_id
       USING ERRCODE = '23514';
   END IF;
 
   SELECT account_type INTO v_student_type FROM public.profiles WHERE id = NEW.student_user_id;
-  IF v_student_type IS DISTINCT FROM 'student' THEN
+  IF FOUND AND v_student_type IS DISTINCT FROM 'student' THEN
     RAISE EXCEPTION 'consent student_user_id % must reference a student profile', NEW.student_user_id
       USING ERRCODE = '23514';
   END IF;
@@ -252,7 +274,7 @@ DECLARE
   v_account_type TEXT;
 BEGIN
   SELECT account_type INTO v_account_type FROM public.profiles WHERE id = NEW.student_user_id;
-  IF v_account_type IS DISTINCT FROM 'student' THEN
+  IF FOUND AND v_account_type IS DISTINCT FROM 'student' THEN
     RAISE EXCEPTION 'student_credentials.student_user_id % must reference a student profile', NEW.student_user_id
       USING ERRCODE = '23514';
   END IF;
@@ -333,11 +355,11 @@ BEGIN
   END IF;
 
   SELECT account_type INTO v_account_type FROM public.profiles WHERE id = NEW.user_id;
-  IF NEW.session_kind = 'guardian_web' AND v_account_type IS DISTINCT FROM 'guardian' THEN
+  IF FOUND AND NEW.session_kind = 'guardian_web' AND v_account_type IS DISTINCT FROM 'guardian' THEN
     RAISE EXCEPTION 'guardian_web session requires a guardian profile (got %)', v_account_type
       USING ERRCODE = '23514';
   END IF;
-  IF NEW.session_kind IN ('student_web', 'student_mobile_future') AND v_account_type IS DISTINCT FROM 'student' THEN
+  IF FOUND AND NEW.session_kind IN ('student_web', 'student_mobile_future') AND v_account_type IS DISTINCT FROM 'student' THEN
     RAISE EXCEPTION '% session requires a student profile (got %)', NEW.session_kind, v_account_type
       USING ERRCODE = '23514';
   END IF;

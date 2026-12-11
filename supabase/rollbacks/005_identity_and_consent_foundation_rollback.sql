@@ -41,6 +41,8 @@ DROP FUNCTION IF EXISTS public.enforce_guardian_student_link_consistency();
 DROP TABLE IF EXISTS public.guardian_student_links;
 
 DROP TABLE IF EXISTS public.user_roles;
+DROP TRIGGER IF EXISTS trg_profiles_account_type_immutable ON public.profiles;
+DROP FUNCTION IF EXISTS public.prevent_profile_account_type_change();
 DROP TABLE IF EXISTS public.profiles;
 
 COMMIT;
