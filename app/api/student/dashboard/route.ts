@@ -5,7 +5,7 @@ import {
   toStudentAuthErrorResponse,
 } from '@/lib/studentAuthServer';
 import { isServiceRoleConfigured, isSupabaseServerConfigured } from '@/lib/supabaseServer';
-import { assertNoAnswerKeyLeak } from '@/src/application/dto/serverAssertions';
+import { assertSafeStudentPayload } from '@/src/application/dto/serverAssertions';
 import { createStudentDashboardService } from '@/src/infrastructure/supabase/studentDashboardRepository';
 
 export async function GET(req: NextRequest) {
@@ -22,7 +22,7 @@ export async function GET(req: NextRequest) {
       student: actor.student,
     });
 
-    assertNoAnswerKeyLeak(dashboard);
+    assertSafeStudentPayload(dashboard);
 
     return NextResponse.json(dashboard, {
       status: 200,

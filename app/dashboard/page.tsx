@@ -8,7 +8,7 @@ import {
   StudentAuthConfigurationError,
 } from '@/lib/studentAuthServer';
 import { isServiceRoleConfigured, isSupabaseServerConfigured } from '@/lib/supabaseServer';
-import { assertNoAnswerKeyLeak } from '@/src/application/dto/serverAssertions';
+import { assertSafeStudentPayload } from '@/src/application/dto/serverAssertions';
 import type { StudentDashboardDto } from '@/src/application/dto/studentDashboard';
 import {
   StudentAuthForbiddenError,
@@ -55,7 +55,7 @@ async function StudentDashboardLoader() {
       expiresAt: actor.expiresAt,
       student: actor.student,
     });
-    assertNoAnswerKeyLeak(loaded);
+    assertSafeStudentPayload(loaded);
     dashboard = loaded;
   } catch (err) {
     if (err instanceof StudentSessionInvalidError) {

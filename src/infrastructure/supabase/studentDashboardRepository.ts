@@ -3,7 +3,6 @@ import {
   createPrivilegedServiceRoleClient,
   createPublicServerSupabaseClient,
 } from '@/lib/supabaseServer';
-import { PUBLIC_EXAM_COLUMNS, PUBLIC_TEST_PAPER_COLUMNS } from '@/src/application/dto/exam';
 import {
   StudentDashboardService,
   type StudentDashboardAttemptRecord,
@@ -21,76 +20,25 @@ export class SupabaseStudentDashboardRepository implements StudentDashboardRepos
       throw new Error('Exam catalog client could not be initialized.');
     }
 
-    const { data: paperRows, error: paperErr } = await supabase
-      .from('test_papers')
-      .select(PUBLIC_TEST_PAPER_COLUMNS)
-      .eq('is_published', true)
-      .order('year', { ascending: false });
-
-    if (paperErr) {
-      throw new Error(`Failed to fetch published test papers: ${paperErr.message}`);
+    const { data, error } = await supabase.rpc('list_published_paper_summaries');
+    if (error) {
+      throw new Error(`Failed to fetch published paper summaries: ${error.message}`);
     }
 
-    if (!paperRows || paperRows.length === 0) {
-      return [];
-    }
-
-    const typedPapers = paperRows as unknown as Array<{
-      id: string;
-      exam_id: string;
-      title: string;
-      year: number;
-      target_class: number;
-      duration_minutes: number;
-      total_marks: number;
-      sections: string[] | null;
-      is_published: boolean;
-    }>;
-
-    const examIds = Array.from(new Set(typedPapers.map((p) => p.exam_id)));
-    const paperIds = typedPapers.map((p) => p.id);
-
-    const [{ data: examRows, error: examErr }, { data: questionRefs, error: qErr }] =
-      await Promise.all([
-        supabase.from('exams').select(PUBLIC_EXAM_COLUMNS).in('id', examIds),
-        supabase.from('questions').select('paper_id').in('paper_id', paperIds),
-      ]);
-
-    if (examErr) {
-      throw new Error(`Failed to fetch exam categories: ${examErr.message}`);
-    }
-    if (qErr) {
-      throw new Error(`Failed to verify exam question counts: ${qErr.message}`);
-    }
-
-    const examById = new Map(
-      ((examRows ?? []) as unknown as Array<{ id: string; slug: string; name: string }>).map(
-        (e) => [e.id, e]
-      )
-    );
-
-    const questionCounts = new Map<string, number>();
-    for (const row of (questionRefs ?? []) as unknown as Array<{ paper_id: string }>) {
-      questionCounts.set(row.paper_id, (questionCounts.get(row.paper_id) ?? 0) + 1);
-    }
-
-    return typedPapers.map((paper) => {
-      const exam = examById.get(paper.exam_id);
-      return {
-        id: paper.id,
-        examId: paper.exam_id,
-        examSlug: exam?.slug ?? null,
-        examName: exam?.name ?? null,
-        title: paper.title,
-        year: Number(paper.year),
-        targetClass: Number(paper.target_class),
-        durationMinutes: Number(paper.duration_minutes),
-        totalMarks: Number(paper.total_marks),
-        sections: Array.isArray(paper.sections) ? paper.sections : [],
-        isPublished: Boolean(paper.is_published),
-        questionCount: questionCounts.get(paper.id) ?? 0,
-      };
-    });
+    return ((data ?? []) as unknown as Array<Record<string, unknown>>).map((row) => ({
+      id: String(row.id),
+      examId: String(row.exam_id),
+      examSlug: row.exam_slug ? String(row.exam_slug) : null,
+      examName: row.exam_name ? String(row.exam_name) : null,
+      title: String(row.title),
+      year: Number(row.year),
+      targetClass: Number(row.target_class),
+      durationMinutes: Number(row.duration_minutes),
+      totalMarks: Number(row.total_marks),
+      sections: Array.isArray(row.sections) ? row.sections.map(String) : [],
+      isPublished: Boolean(row.is_published),
+      questionCount: Number(row.question_count ?? 0),
+    }));
   }
 
   async listInProgressAttemptsForStudent(
