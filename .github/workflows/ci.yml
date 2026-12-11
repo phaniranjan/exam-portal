@@ -98,7 +98,9 @@ jobs:
             -f supabase/migrations/007_student_auth_and_pin_rpcs.sql \
             -f tests/db/migration_007_postgres_integration.sql \
             -f supabase/migrations/008_published_paper_summaries.sql \
-            -f tests/db/migration_008_postgres_integration.sql
+            -f tests/db/migration_008_postgres_integration.sql \
+            -f supabase/migrations/009_bookmarked_questions.sql \
+            -f tests/db/migration_009_postgres_integration.sql
           bash tests/db/test_migration_007_session_rotation_race.sh
 
           set +e
@@ -144,6 +146,14 @@ jobs:
 
           bash tests/db/test_migration_007_rollback_guards.sh
 
+          psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+            -c "INSERT INTO public.profiles (id, account_type, auth_provider, display_name, target_class, account_status) VALUES ('44444444-4444-4444-4444-444444444444', 'student', 'local_pin', 'Guard Bookmark Student', 6, 'active') ON CONFLICT (id) DO NOTHING; INSERT INTO public.bookmarked_questions (user_id, question_id) VALUES ('44444444-4444-4444-4444-444444444444', 'd0000000-0000-0000-0000-000000000001') ON CONFLICT (user_id, question_id) DO NOTHING;"
+          if psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+            -f supabase/rollbacks/009_bookmarked_questions_rollback.sql; then
+            echo "Rollback 009 should have refused because persisted bookmarked_questions data exists"
+            exit 1
+          fi
+
           psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 \
             -c "CREATE DATABASE exam_portal_lifecycle_guard_test;"
           psql -h 127.0.0.1 -U postgres -d exam_portal_lifecycle_guard_test -v ON_ERROR_STOP=1 \
@@ -184,4 +194,7 @@ jobs:
             -f supabase/migrations/007_student_auth_and_pin_rpcs.sql \
             -f supabase/migrations/008_published_paper_summaries.sql \
             -f supabase/rollbacks/008_published_paper_summaries_rollback.sql \
-            -f supabase/migrations/008_published_paper_summaries.sql
+            -f supabase/migrations/008_published_paper_summaries.sql \
+            -f supabase/migrations/009_bookmarked_questions.sql \
+            -f supabase/rollbacks/009_bookmarked_questions_rollback.sql \
+            -f supabase/migrations/009_bookmarked_questions.sql

@@ -7,6 +7,7 @@ import {
   AlertCircle,
   ArrowRight,
   Award,
+  Bookmark,
   BookOpen,
   Clock,
   GraduationCap,
@@ -246,6 +247,14 @@ export default function StudentDashboardClient({
 
           <div className="flex flex-wrap items-center gap-2 sm:gap-3">
             <Link
+              href="/bookmarks"
+              className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 dark:hover:bg-amber-900/70 text-amber-800 dark:text-amber-200 text-xs sm:text-sm font-semibold transition-colors"
+            >
+              <Bookmark className="w-4 h-4" />
+              <span>Bookmarks</span>
+            </Link>
+
+            <Link
               href="/results"
               className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/70 text-blue-700 dark:text-blue-200 text-xs sm:text-sm font-semibold transition-colors"
             >
@@ -476,17 +485,26 @@ export default function StudentDashboardClient({
                     )}
                   </div>
 
-                  <Link
-                    href={`/test/${paper.id}`}
-                    className={`w-full inline-flex items-center justify-center space-x-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-colors ${
-                      paper.hasActiveAttempt
-                        ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                        : 'bg-blue-600 hover:bg-blue-700 text-white'
-                    }`}
-                  >
-                    <span>{paper.hasActiveAttempt ? 'Resume Exam' : 'Start Exam'}</span>
-                    <ArrowRight className="w-4 h-4" />
-                  </Link>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <Link
+                      href={`/test/${paper.id}`}
+                      className={`flex-1 inline-flex items-center justify-center space-x-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-colors ${
+                        paper.hasActiveAttempt
+                          ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                          : 'bg-blue-600 hover:bg-blue-700 text-white'
+                      }`}
+                    >
+                      <span>{paper.hasActiveAttempt ? 'Resume Exam' : 'Start Exam'}</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </Link>
+                    <Link
+                      href={`/practice/${paper.id}`}
+                      className="inline-flex items-center justify-center space-x-1.5 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-sm transition-colors"
+                    >
+                      <BookOpen className="w-4 h-4" />
+                      <span>Practice</span>
+                    </Link>
+                  </div>
                 </article>
               ))}
             </div>

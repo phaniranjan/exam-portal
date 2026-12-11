@@ -12,6 +12,11 @@ import {
 } from '@/src/application/services/attemptSubmissionService';
 import { AttemptNotEvaluatedError } from '@/src/application/services/studentResultsService';
 import {
+  BookmarkAccessError,
+  BookmarkTargetNotFoundError,
+  InvalidBookmarkInputError,
+} from '@/src/domain/bookmarks';
+import {
   StudentAuthForbiddenError,
   StudentPinResetRequiredError,
   StudentSessionInvalidError,
@@ -35,12 +40,17 @@ export function toSubmissionErrorResponse(err: unknown): NextResponse {
   if (
     err instanceof AuthorizationError ||
     err instanceof AttemptOwnershipError ||
+    err instanceof BookmarkAccessError ||
     err instanceof StudentAuthForbiddenError ||
     err instanceof StudentPinResetRequiredError
   ) {
     return NextResponse.json({ error: err.message }, { status: 403 });
   }
-  if (err instanceof PaperNotFoundError || err instanceof AttemptNotFoundError) {
+  if (
+    err instanceof PaperNotFoundError ||
+    err instanceof AttemptNotFoundError ||
+    err instanceof BookmarkTargetNotFoundError
+  ) {
     return NextResponse.json({ error: err.message }, { status: 404 });
   }
   if (
@@ -55,7 +65,8 @@ export function toSubmissionErrorResponse(err: unknown): NextResponse {
   if (
     err instanceof InvalidSubmissionInputError ||
     err instanceof InvalidAttemptInputError ||
-    err instanceof InvalidResponseError
+    err instanceof InvalidResponseError ||
+    err instanceof InvalidBookmarkInputError
   ) {
     return NextResponse.json({ error: err.message }, { status: 400 });
   }
