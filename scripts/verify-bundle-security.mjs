@@ -4,6 +4,8 @@ import path from 'node:path';
 const ROOT_DIR = process.cwd();
 const STATIC_DIR = path.join(ROOT_DIR, '.next', 'static');
 const SERVER_TEST_APP_DIR = path.join(ROOT_DIR, '.next', 'server', 'app', 'test');
+const SERVER_DASHBOARD_APP_DIR = path.join(ROOT_DIR, '.next', 'server', 'app', 'dashboard');
+const SERVER_LOGIN_APP_DIR = path.join(ROOT_DIR, '.next', 'server', 'app', 'login');
 
 const FORBIDDEN_PATTERNS = [
   'correct_option',
@@ -51,9 +53,11 @@ if (staticFiles.length === 0) {
   process.exit(1);
 }
 
-const serverTestFiles = walkFiles(SERVER_TEST_APP_DIR).filter((file) =>
-  /\.(html|rsc|meta)$/i.test(file)
-);
+const serverTestFiles = [
+  ...walkFiles(SERVER_TEST_APP_DIR),
+  ...walkFiles(SERVER_DASHBOARD_APP_DIR),
+  ...walkFiles(SERVER_LOGIN_APP_DIR),
+].filter((file) => /\.(html|rsc|meta)$/i.test(file));
 
 const scanTargets = [...staticFiles, ...serverTestFiles];
 const findings = [];
