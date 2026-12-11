@@ -54,6 +54,11 @@ erDiagram
     TEST_PAPER_QUESTIONS }o--|| QUESTION_VERSIONS : "references"
 
     PROFILES ||--o{ USER_ROLES : "assigned"
+    PROFILES ||--o{ GUARDIAN_STUDENT_LINKS : "links"
+    PROFILES ||--o{ CONSENT_RECORDS : "consents"
+    PROFILES ||--o| STUDENT_CREDENTIALS : "authenticates_pin"
+    PROFILES ||--o{ AUTH_SESSIONS : "holds"
+    PROFILES ||--o{ ACCOUNT_RECOVERY_EVENTS : "audits"
     PROFILES ||--o{ USER_ATTEMPTS : "takes"
     TEST_PAPER_VERSIONS ||--o{ USER_ATTEMPTS : "instantiates"
     USER_ATTEMPTS ||--o{ ATTEMPT_RESPONSES : "records"
@@ -73,10 +78,15 @@ erDiagram
 
 ## 3. Domain Entity Specifications
 
-### 3.1 Identity & Access (`[Proposed]`)
-- **`profiles`**: `id` (UUID PK), `display_name`, `birth_year` / age-group flag, `guardian_consent_status`, `created_at`, `updated_at`. Minimizes PII for minors (`NFR-008`).
-- **`user_roles`**: `id` (UUID PK), `user_id` (FK -> `profiles`), `role` (`student`, `admin`, `content_manager`, `reviewer`, `guardian`), `granted_by`, `created_at`. Unique `(user_id, role)`.
-- **`guardian_relationships`** `[Future]`: Links guardian profile to student profile with consent proof timestamp.
+### 3.1 Identity, Guardian Onboarding, Credentials & Consent (`[Proposed — Phase 2]`)
+Keep the identity and authorization schema decoupled from external authentication providers so guardians can sign in via verified email (Supabase Auth initially) while students authenticate via our server-side `username + PIN` credential/session service—and future school-managed / institutional accounts plug in without schema rewrites:
+- **`profiles` (Domain Accounts):** `id` (UUID PK — matches `user_attempts.user_id`), `account_type` (`guardian | student | staff`), `auth_provider` (`supabase_auth | local_pin | future_school_sso`, NULL-safe abstraction), `external_subject_id` (TEXT NULLABLE, unique per provider when set; populated for guardian email accounts via Supabase Auth, NULL for child `username + PIN` accounts), `display_name` (non-identifying display name/nickname for minors), `target_class` (`6 | 9`, nullable), `birth_year` / age-group bracket, `account_status` (`pending_consent | active | suspended | deactivated | erased`), `deactivated_at` TIMESTAMPTZ NULLABLE, `deactivated_by` UUID NULLABLE, `created_at`, `updated_at`. Zero required child email or phone number (`NFR-008`).
+- **`user_roles`:** `id` (UUID PK), `user_id` (FK -> `profiles`), `role` (`student`, `guardian`, `admin`, `content_manager`, `reviewer`), `granted_by`, `created_at`. Unique `(user_id, role)`.
+- **`guardian_student_links` (`1 -> N` Guardian-to-Child):** `id` (UUID PK), `guardian_user_id` (FK -> `profiles.id`), `student_user_id` (FK -> `profiles.id`), `relationship_label` (`parent | legal_guardian`), `status` (`active | unlinked | revoked`), `linked_at` TIMESTAMPTZ, `revoked_at` TIMESTAMPTZ NULLABLE, `UNIQUE (guardian_user_id, student_user_id)`. Enables one verified guardian to manage multiple child accounts while keeping future institutional/school-managed links extensible.
+- **`consent_records` (Child Privacy & Parental Consent Gating):** `id` (UUID PK), `student_user_id` (FK -> `profiles.id`), `guardian_user_id` (FK -> `profiles.id`), `consent_version` TEXT NOT NULL, `verification_method` (`email_possession_attestation | statutory_dpdp_pending | statutory_dpdp_verified`), `legal_assurance_level` (`provisional_non_statutory | statutory_dpdp_verified`) DEFAULT `'provisional_non_statutory'`, `consent_status` (`granted | withdrawn`), `granted_at` TIMESTAMPTZ NOT NULL, `withdrawn_at` TIMESTAMPTZ NULLABLE, `withdrawal_reason` TEXT NULLABLE, `evidence_metadata_json` JSONB (non-secret metadata only; zero raw OTPs/PINs). Student activation requires a `granted` consent record with no later withdrawal (`withdrawn` immediately blocks login and revokes student sessions). **Important:** `email_possession_attestation` only proves email inbox possession and is strictly provisional for gated engineering/internal testing—Phase 2 must not treat it as final legal DPDP parental consent or enable public student onboarding until `OD-PRD-01` is resolved with `statutory_dpdp_verified` legal sign-off.**
+- **`student_credentials` (Server-Only `service_role` Access; Zero Client Read):** `student_user_id` (UUID PK, FK -> `profiles.id`), `username` (TEXT UNIQUE NOT NULL — normalized case-insensitively via unique index `LOWER(username)`), `pin_hash` (TEXT NOT NULL — salted memory-hard `Argon2id` or `scrypt` hash; never plaintext or reversible), `pin_updated_at` TIMESTAMPTZ NOT NULL, `pin_reset_required` BOOLEAN DEFAULT `false`, `failed_pin_attempts` INT DEFAULT `0`, `last_failed_at` TIMESTAMPTZ NULLABLE, `locked_until` TIMESTAMPTZ NULLABLE.
+- **`auth_sessions` (Separated Auth/Device Sessions vs. Attempt `active_session_token`):** `id` (UUID PK), `user_id` (FK -> `profiles.id`), `session_kind` (`guardian_web | student_web | student_mobile_future`), `token_hash` (TEXT UNIQUE NOT NULL — SHA-256/HMAC digest of opaque session/refresh token; raw tokens never persisted), `issued_at` TIMESTAMPTZ NOT NULL, `expires_at` TIMESTAMPTZ NOT NULL (short-lived TTL for student sessions), `last_seen_at` TIMESTAMPTZ, `revoked_at` TIMESTAMPTZ NULLABLE, `revoked_reason` TEXT NULLABLE (`LOGOUT | PIN_RESET | CONSENT_WITHDRAWN | DEACTIVATED | DEVICE_REVOKED | ADMIN_ACTION`), `device_label` TEXT NULLABLE.
+- **`account_recovery_events` (Guardian Recovery & PIN-Reset Audit Trail):** `id` (UUID PK), `target_user_id` (FK -> `profiles.id`), `actor_user_id` (FK -> `profiles.id`), `event_type` (`PIN_RESET | UNLOCK | DEACTIVATED | REACTIVATED | CONSENT_GRANTED | CONSENT_WITHDRAWN | ERASURE_REQUESTED | ERASURE_COMPLETED`), `verification_context` TEXT, `created_at` TIMESTAMPTZ NOT NULL. **Contains zero plaintext/masked PINs or OTP codes.**
 
 ### 3.2 Examination, Taxonomy & Mock Blueprints (`[Current]` + `[Proposed]`)
 - **`exams`** `[Current]`: Top-level exam category (`aissee`, `jnvst`).
@@ -158,8 +168,11 @@ erDiagram
 RLS acts as a **second line of defense** behind Next.js application-layer auth/RBAC (`SEC-003`). Note that **Supabase `service_role` bypasses all RLS policies**; therefore, every privileged operation using `service_role` must first verify caller identity, role, and ownership in the Application Layer.
 
 - **`exams`, `subjects`, `topics`, `passages`, `test_paper_versions`, `question_versions`:** Public/student `SELECT` permitted **only** when `status = 'published'` (and `is_student_visible = true` on `test_paper_versions`). Zero `INSERT/UPDATE/DELETE` for `anon` or `authenticated` student roles.
-- **`question_answer_keys`:** **RLS enabled with ZERO public/student policies.** Accessible exclusively by privileged `service_role` server processes after application-layer authorization (during evaluation or post-evaluation result retrieval, and inside admin/review APIs).
-- **`user_attempts`, `attempt_responses`, `attempt_evaluations`, `attempt_evaluation_items`:** Student `SELECT` via user-scoped JWT allowed only when `auth.uid() = user_id` (and `attempt_evaluations` / `attempt_evaluation_items` only when the parent attempt belongs to `auth.uid()`). Direct client `INSERT`/`UPDATE` via `anon` or student JWT key is blocked; mutations occur strictly through Next.js API Route Handlers.
+- **`question_answer_keys`, `student_credentials`, `auth_sessions`, `consent_records`, `account_recovery_events`:** **RLS enabled with ZERO public/student/anon policies.** Accessible exclusively by privileged `service_role` server processes after explicit application-layer authentication, RBAC, and guardian/student ownership verification (e.g., verifying active `guardian_student_links` before allowing a guardian to reset a linked child's PIN or withdraw consent; blocking a guardian session from taking student attempts).
+- **`user_attempts`, `attempt_responses`, `attempt_evaluations`, `attempt_evaluation_items`, `bookmarked_questions`:**
+  - **Opaque Student Sessions vs. `auth.uid()` RLS:** PIN-authenticated students use opaque server-managed `auth_sessions` tokens verified by Next.js API Route Handlers / Server Components—**not** Supabase Auth JWTs—so PostgreSQL's `auth.uid()` is `NULL` on student requests and **`auth.uid() = user_id` RLS policies do NOT authenticate custom student sessions**.
+  - **Access Path:** All student reads (listing attempts, `/results/[attemptId]`, evaluations, and bookmarks) and mutations route exclusively through authenticated Next.js backend handlers using `service_role` **after** explicit application-layer validation of the opaque `auth_sessions` token, `student` role, active consent, and ownership (`user_id === session.user_id`).
+  - **Defense-in-Depth RLS:** Direct client `INSERT`/`UPDATE`/`DELETE` via `anon` or `authenticated` is revoked (`004_stage_b_privilege_lockdown.sql`), `anon` has zero `SELECT` privileges on attempts/results/bookmarks, and `authenticated` JWT `SELECT` fails closed whenever `auth.uid()` is `NULL` or does not match `user_id` (covering future Supabase-Auth-backed flows without weakening opaque student-session server guards).
 - **`ingestion_batches`, `source_documents`, `ingestion_jobs`, `extracted_questions`, `paper_blueprints`, `generated_paper_runs`, `admin_audit_logs`:** Zero student access; accessed only via server-side privileged workers/APIs after RBAC verification.
 
 ---
@@ -167,11 +180,11 @@ RLS acts as a **second line of defense** behind Next.js application-layer auth/R
 ## 6. Migration, Backward Compatibility & Retention
 
 1. **Incremental Migration Path:**
-   - **Migration `002` (Phase 1):** Create `question_answer_keys`, backfill from `questions`, update `questions` RLS/projection, harden `user_attempts` with `status`, `submission_reason`, `expires_at`, `submit_idempotency_key`, create `attempt_evaluations` / `attempt_evaluation_items`, and remove permissive `user_id IS NULL` policies.
-   - **Migration `003+` (Phases 2–4):** Introduce `profiles`, `user_roles`, `test_paper_versions`, `question_versions`, `paper_blueprints`, `generated_paper_runs`, `attempt_responses`, `ingestion_batches`, `source_documents`, `ingestion_jobs`, `extracted_questions`, and `admin_audit_logs` via additive, non-breaking migrations.
+   - **Migrations `002`–`004` (`Phase 1` Complete):** Separated `question_answer_keys`, added attempt lifecycle/idempotency/`attempt_evaluations` revision history (`002`), added transactional lock-guarded start/sync/submit RPCs (`003`), and enforced Stage B column-level `questions` privileges + `user_attempts` write lockdown (`004`).
+   - **Migration `005+` (`Phases 2–4`):** Introduce `profiles`, `user_roles`, `guardian_student_links`, `consent_records`, `student_credentials`, `auth_sessions`, `account_recovery_events`, `test_paper_versions`, `question_versions`, `paper_blueprints`, `generated_paper_runs`, `attempt_responses`, `ingestion_batches`, `source_documents`, `ingestion_jobs`, `extracted_questions`, and `admin_audit_logs` via additive, non-breaking migrations.
 2. **Retention & Archival:**
    - Completed `attempt_events` and historical `user_attempts` older than active retention thresholds can be archived/partitioned by year once table metrics justify partitioning.
-   - Account deletion workflow (child privacy compliance) must support cascading or anonymizing student `profiles` and attempts on verified guardian/user request.
+   - Account deletion / right-to-erasure workflow (child privacy compliance under India's DPDP Act) must run strictly as a restricted server-side / privileged database procedure (never via a caller-settable PostgreSQL GUC) that validates guardian/user authorization and cascades or irreversibly anonymizes student PII, credentials, sessions, and attempt histories upon verified request.
 
 ---
 

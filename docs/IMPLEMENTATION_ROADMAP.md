@@ -28,29 +28,32 @@ flowchart LR
 
 ## 2. Phase Details
 
-### Phase 1 — Foundation, Architecture, Security & CI
-- **Objective:** Stabilize the existing MVP baseline, eliminate answer-key and RLS vulnerabilities, extract testable domain logic, and establish the first mandatory CI gates.
+### Phase 1 — Foundation, Architecture, Security & CI *(Complete)*
+- **Objective:** Stabilize the existing MVP baseline, eliminate answer-key and RLS vulnerabilities, extract testable domain logic, and establish mandatory CI gates.
 - **Dependencies:** Approved design documentation & ADRs.
-- **Deliverables:**
-  - `lib/supabaseServer.ts` (`service_role` server client guarded against browser import and gated behind app-layer auth/RBAC/ownership checks) + strict `PublicQuestion` projection (`SEC-001`).
-  - Incremental migration `002` separating `question_answer_keys`, hardening `user_attempts` RLS (`SEC-002`), and adding lifecycle/idempotency/`submission_reason` and `attempt_evaluations` revision fields (`FR-007`, `FR-010`, `FR-019`).
-  - Pure domain modules (`assessment/scoring`, `attempts/lifecycle`) built via TDD with risk-based exhaustive unit tests on scoring, deadlines, sync validation, authorization, and idempotency.
-  - Fix mock/seed discrepancies (`total_marks` 12 vs 13, `Language` section naming) and `submit-test` paper-ID resolution.
-  - Establish Vitest unit test runner and initial `.github/workflows/ci.yml` mandatory gates (`tsc --noEmit`, `eslint`, `vitest run`, `next build`). *(Note: CI does not exist yet in the current repository.)*
-- **Entry Criteria:** Documentation baseline reviewed.
-- **Exit Criteria:** Zero answer-key exposure in client bundles/props; critical domain tests pass; initial CI gates green on `main`.
+- **Delivered Baseline (`PRs #5–#11`, Merged to `main`):**
+  - `lib/supabaseServer.ts` (`service_role` server client guarded against browser import via `server-only` + runtime check and gated behind app-layer auth/RBAC/ownership checks) + strict `PublicQuestion` DTO projection (`PUBLIC_QUESTION_COLUMNS`, `SEC-001`).
+  - PostgreSQL migrations `002`–`004`: separated `question_answer_keys` with single-current-key commit enforcement, `attempt_evaluations` / `attempt_evaluation_items` revision history, transactional lock-guarded `start`/`sync`/`submit` RPCs (`003`), and Stage B privilege lockdown (`004`) enforcing column-level `questions` reads and revoking direct client `user_attempts` mutations.
+  - Pure TDD domain modules (`src/domain/assessment/`, `src/domain/attempts/`) with exhaustive Vitest coverage on scoring, deadlines (`now >= expires_at`), sync validation, and idempotency.
+  - Authenticated lifecycle APIs (`POST /api/attempts`, `PATCH /api/attempts/[attemptId]/sync`, `POST /api/attempts/[attemptId]/submit`), wired `TestExamClient` sync/submit flow, and fixed seed/mock discrepancies.
+  - GitHub Actions CI pipeline (`.github/workflows/ci.yml`) running `typecheck`, `lint`, `vitest run`, `next build`, bundle security scan (`npm run verify:bundle`), and PostgreSQL 16 migration/RLS/lock-race integration tests.
+- **Exit Criteria:** Met — zero answer-key leaks in client bundles/props; domain, API, and PostgreSQL integration tests green on `main`.
 
-### Phase 2 — Student Portal & Durable CBT (Student-Facing MVP)
-- **Objective:** Deliver the complete student-facing AISSEE Class 6 & Class 9 single-choice MCQ experience.
-- **Dependencies:** Phase 1 complete; student authentication choice resolved (`OD-SEC-01`).
+### Phase 2 — Guardian/Student Auth, Student Portal & Durable CBT (Student-Facing MVP)
+- **Objective:** Deliver the complete student-facing AISSEE Class 6 & Class 9 single-choice MCQ experience along with child-safe guardian onboarding and `username + PIN` student login (`OD-SEC-01`).
+- **Dependencies:** Phase 1 complete (`PR #11` merged); `OD-SEC-01` recorded in `ADR-003`, `SECURITY.md`, and `DATABASE_DESIGN.md`.
 - **Deliverables:**
-  - Student authentication (`FR-003`) & minimal child-safe `profiles`.
+  - **Guardian Onboarding & Student `Username + PIN` Auth (`FR-003`, `OD-SEC-01`):**
+    - Verified-email guardian registration & login (Supabase Auth initially, behind provider-independent identity tables `profiles`, `user_roles`, `guardian_student_links`, `consent_records`, `student_credentials`, `auth_sessions`, `account_recovery_events`).
+    - Multi-child (`1 -> N`) student provisioning with minimal child PII (no required child email/phone), unique `username`, salted memory-hard (`Argon2id`/`scrypt`) PIN hashing, zero plaintext/log exposure, per-username/IP rate limiting, and progressive lockout.
+    - Student `username + PIN` login issuing independent, opaque, short-lived, revocable server-managed sessions (`auth_sessions` + `HTTP-only` cookies; `auth.uid()` is `NULL`, so student attempts/results/bookmarks are accessed via Next.js backend APIs enforcing opaque-session + `user_id` ownership checks over `service_role`; guardian sessions are strictly blocked from taking student exams).
+    - Guardian controls: provisional `consent_records` capture/withdrawal (noting email verification proves email-possession only—public student onboarding remains disabled until `OD-PRD-01` statutory DPDP consent is resolved), account recovery, PIN reset (immediately revoking active student sessions without altering live exam deadlines), child deactivation, and verified DPDP right-to-erasure workflows.
   - `/dashboard` exam & paper catalog (`FR-001`) with Practice vs. Exam mode (`FR-002`) and Question Bookmarks (`FR-004`).
-  - Durable attempt APIs: `POST /api/attempts` (start/resume + single-tab lock `FR-008`), `PATCH /api/attempts/[id]/sync` (debounced 10–15s sync `FR-009`), `POST /api/attempts/[id]/submit` (idempotent, concurrency-safe `USER_SUBMITTED` / `TIME_EXPIRED`), plus background expiry auto-submit worker (`FR-012`).
+  - Background expiry auto-submit sweep worker (`FR-012`) calling `TIME_EXPIRED` finalization on abandoned `IN_PROGRESS` attempts (`now >= expires_at`).
   - Diagram rendering (`diagram_url`) in `components/exam/QuestionCard.tsx` and KaTeX `trust: false` hardening (`SEC-010`).
   - Persistent `/results/[attemptId]` reading `attempt_evaluations` with subject/topic breakdown and historical attempt comparison (`FR-014`, `FR-015`).
 - **Performance Gate:** Dashboard API p95 `< 500 ms`; First question p95 `< 2 s`; paper payload `< 1 MB` compressed.
-- **Exit Criteria:** Planned Playwright E2E suite passes for login → start → refresh recovery → deadline expiry (`TIME_EXPIRED`) → persistent `/results/[attemptId]`.
+- **Exit Criteria:** Planned Playwright E2E and API/DB security tests pass for guardian onboarding/consent → student `username + PIN` login → lockout/PIN reset/session isolation → start → refresh recovery → deadline expiry (`TIME_EXPIRED`) → persistent `/results/[attemptId]`.
 
 ### Phase 3 — Admin Portal, Central Question Bank & Blueprint Mock Generator (Operational MVP Prerequisite)
 - **Objective:** Empower content managers and reviewers to manage exams, topic/subtopic taxonomy, immutable historical papers, the central reusable question bank, and blueprint-driven mock generation without developer intervention.
