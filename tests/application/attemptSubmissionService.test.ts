@@ -5,12 +5,14 @@ import {
   AttemptSubmissionService,
   IdempotencyConflictError,
   PaperNotFoundError,
+  SyncVersionConflictError,
   type AttemptSubmissionRepository,
   type StoredAttemptRecord,
   type StoredPaperRecord,
   type StoredQuestionWithAnswerKey,
 } from '@/src/application/services/attemptSubmissionService';
 import {
+  AttemptExpiredError,
   AttemptOwnershipError,
   SessionConflictError,
 } from '@/src/domain/attempts';
@@ -71,6 +73,7 @@ function makeInMemoryRepo(initialAttempts: StoredAttemptRecord[] = []) {
   const evaluations = new Map<string, AttemptEvaluation & { items: AttemptEvaluationItem[] }>();
   let saveSubmitCalls = 0;
   let saveEvalCalls = 0;
+  let failNextEvalItemInsert = false;
 
   const repo: AttemptSubmissionRepository = {
     async findPublishedPaperByIdentifier(identifier) {
@@ -102,35 +105,103 @@ function makeInMemoryRepo(initialAttempts: StoredAttemptRecord[] = []) {
       }
       return null;
     },
-    async insertStartedAttempt(record) {
-      attempts.set(record.id, { ...record });
-      return record;
+    async startOrResumeAttemptTx(input) {
+      for (const a of attempts.values()) {
+        if (
+          a.userId === input.userId &&
+          a.paperId === input.paperId &&
+          a.status === 'IN_PROGRESS'
+        ) {
+          return { resumed: true, attempt: a };
+        }
+      }
+      const created: StoredAttemptRecord = {
+        id: input.attemptId,
+        userId: input.userId,
+        paperId: input.paperId,
+        durationMinutes: input.durationMinutes,
+        status: 'IN_PROGRESS',
+        createdAt: input.createdAt,
+        startedAt: input.startedAt,
+        expiresAt: input.expiresAt,
+        submittedAt: null,
+        evaluatedAt: null,
+        submissionReason: null,
+        activeSessionToken: input.activeSessionToken,
+        submitIdempotencyKey: null,
+        submitRequestHash: null,
+        responses: {},
+        paletteStatus: {},
+        lastSyncVersion: 0,
+        score: 0,
+        maxScore: paper.totalMarks,
+        isSubmitted: false,
+        completedAt: null,
+      };
+      attempts.set(created.id, created);
+      return { resumed: false, attempt: created };
+    },
+    async syncAttemptResponsesTx(input) {
+      const current = attempts.get(input.attemptId);
+      if (!current) throw new Error('Attempt missing');
+      if (current.userId !== input.actorUserId) {
+        throw new AttemptOwnershipError('Owner mismatch');
+      }
+      if (current.status !== 'IN_PROGRESS') {
+        throw new AttemptAlreadyEvaluatedError('Not in progress');
+      }
+      if (current.expiresAt && Date.parse(input.nowIso) >= Date.parse(current.expiresAt)) {
+        throw new AttemptExpiredError('Attempt expired');
+      }
+      if (
+        current.activeSessionToken &&
+        current.activeSessionToken !== input.sessionToken
+      ) {
+        throw new SessionConflictError('Session mismatch');
+      }
+      if (input.expectedSyncVersion !== current.lastSyncVersion) {
+        throw new SyncVersionConflictError('Stale sync version');
+      }
+      const updated: StoredAttemptRecord = {
+        ...current,
+        responses: { ...input.responses },
+        paletteStatus: { ...input.paletteStatus },
+        lastSyncVersion: current.lastSyncVersion + 1,
+      };
+      attempts.set(updated.id, updated);
+      return {
+        attemptId: updated.id,
+        lastSyncVersion: updated.lastSyncVersion,
+        syncedAt: input.nowIso,
+        expiresAt: updated.expiresAt!,
+      };
     },
     async listPaperQuestionsWithCurrentAnswerKeys(paperId) {
       return paperId === paper.id ? questions : [];
     },
-    async claimAttemptSubmitted(input) {
+    async finalizeAttemptSubmissionAndEvaluationTx(input) {
       saveSubmitCalls += 1;
       const current = attempts.get(input.attemptId);
-      if (!current || current.status !== 'IN_PROGRESS') {
-        return { claimed: false, latestAttempt: current ?? null };
+      if (!current) {
+        throw new Error('Attempt missing');
       }
-      const updated: StoredAttemptRecord = {
-        ...current,
-        status: 'SUBMITTED',
-        submittedAt: input.submittedAt,
-        submissionReason: input.submissionReason,
-        submitIdempotencyKey: input.idempotencyKey,
-        submitRequestHash: input.requestHash,
-        responses: { ...input.responses },
-        paletteStatus: { ...input.paletteStatus },
-        isSubmitted: true,
-        completedAt: input.submittedAt,
-      };
-      attempts.set(updated.id, updated);
-      return { claimed: true, attempt: updated };
-    },
-    async persistEvaluationAndFinalizeAttempt(input) {
+      if (current.userId !== input.actorUserId) {
+        throw new AttemptOwnershipError('Owner mismatch');
+      }
+      if (current.status === 'EVALUATED') {
+        if (current.submitIdempotencyKey !== input.idempotencyKey) {
+          throw new AttemptAlreadyEvaluatedError('Already evaluated');
+        }
+        if (current.submitRequestHash !== input.requestHash) {
+          throw new IdempotencyConflictError('Hash mismatch');
+        }
+        return { outcome: 'REPLAY_EVALUATED', attempt: current };
+      }
+      if (failNextEvalItemInsert) {
+        failNextEvalItemInsert = false;
+        // Simulates PostgreSQL atomic transaction rollback: neither SUBMITTED nor evaluations persist
+        throw new Error('Simulated evaluation-item insert FK failure');
+      }
       saveEvalCalls += 1;
       const evalId = `eval-${input.attemptId}-rev1`;
       evaluations.set(input.attemptId, {
@@ -167,16 +238,23 @@ function makeInMemoryRepo(initialAttempts: StoredAttemptRecord[] = []) {
         })),
       });
 
-      const current = attempts.get(input.attemptId)!;
       const finalized: StoredAttemptRecord = {
         ...current,
         status: 'EVALUATED',
+        submittedAt: input.submittedAt,
+        submissionReason: input.submissionReason,
+        submitIdempotencyKey: input.idempotencyKey,
+        submitRequestHash: input.requestHash,
+        responses: { ...input.responses },
+        paletteStatus: { ...input.paletteStatus },
+        isSubmitted: true,
+        completedAt: input.submittedAt,
         score: input.result.totalScore,
         maxScore: input.result.maxScore,
         evaluatedAt: input.evaluatedAt,
       };
       attempts.set(finalized.id, finalized);
-      return finalized;
+      return { outcome: 'EVALUATED', attempt: finalized };
     },
     async getCurrentEvaluationReview(attemptId) {
       const evalRecord = evaluations.get(attemptId);
@@ -214,6 +292,9 @@ function makeInMemoryRepo(initialAttempts: StoredAttemptRecord[] = []) {
     repo,
     attempts,
     evaluations,
+    setFailNextEvalItemInsert: (val: boolean) => {
+      failNextEvalItemInsert = val;
+    },
     getCounts: () => ({ saveSubmitCalls, saveEvalCalls }),
   };
 }
@@ -550,5 +631,133 @@ describe('AttemptSubmissionService (PR #6)', () => {
     });
 
     expect(() => assertNoAnswerKeyLeak(started)).not.toThrow();
+  });
+
+  it('synchronizes responses with monotonic versions and rejects stale versions, bad sessions, non-owners, and late syncs', async () => {
+    let clock = new Date('2026-12-11T10:00:00.000Z');
+    const { repo, attempts } = makeInMemoryRepo();
+    const service = new AttemptSubmissionService(repo, { now: () => clock });
+
+    const started = await service.startOrResumeAttempt({
+      actorUserId: 'user-1',
+      paperIdentifier: 'aissee',
+    });
+
+    const sync1 = await service.syncAttemptResponses({
+      attemptId: started.attemptId,
+      actorUserId: 'user-1',
+      sessionToken: started.activeSessionToken,
+      expectedSyncVersion: 0,
+      responses: { 'd0000000-0000-0000-0000-000000000001': 'A' },
+      paletteStatus: { 'd0000000-0000-0000-0000-000000000001': 'answered' },
+    });
+    expect(sync1.lastSyncVersion).toBe(1);
+    expect(attempts.get(started.attemptId)?.responses['d0000000-0000-0000-0000-000000000001']).toBe(
+      'A'
+    );
+
+    await expect(
+      service.syncAttemptResponses({
+        attemptId: started.attemptId,
+        actorUserId: 'user-1',
+        sessionToken: started.activeSessionToken,
+        expectedSyncVersion: 0,
+        responses: { 'd0000000-0000-0000-0000-000000000001': 'B' },
+      })
+    ).rejects.toThrow(SyncVersionConflictError);
+
+    await expect(
+      service.syncAttemptResponses({
+        attemptId: started.attemptId,
+        actorUserId: 'user-1',
+        sessionToken: 'wrong-token',
+        expectedSyncVersion: 1,
+        responses: {},
+      })
+    ).rejects.toThrow(SessionConflictError);
+
+    await expect(
+      service.syncAttemptResponses({
+        attemptId: started.attemptId,
+        actorUserId: 'other-user',
+        sessionToken: started.activeSessionToken,
+        expectedSyncVersion: 1,
+        responses: {},
+      })
+    ).rejects.toThrow(AttemptOwnershipError);
+
+    clock = new Date(started.expiresAt);
+    await expect(
+      service.syncAttemptResponses({
+        attemptId: started.attemptId,
+        actorUserId: 'user-1',
+        sessionToken: started.activeSessionToken,
+        expectedSyncVersion: 1,
+        responses: { 'd0000000-0000-0000-0000-000000000002': 'B' },
+      })
+    ).rejects.toThrow(AttemptExpiredError);
+  });
+
+  it('handles concurrent start requests cleanly with single active attempt and concurrent submit atomically', async () => {
+    const { repo, attempts, evaluations, getCounts } = makeInMemoryRepo();
+    const service = new AttemptSubmissionService(repo, {
+      now: () => new Date('2026-12-11T10:00:00.000Z'),
+    });
+
+    const [startA, startB] = await Promise.all([
+      service.startOrResumeAttempt({ actorUserId: 'user-1', paperIdentifier: 'aissee' }),
+      service.startOrResumeAttempt({ actorUserId: 'user-1', paperIdentifier: 'aissee' }),
+    ]);
+
+    expect(startA.attemptId).toBe(startB.attemptId);
+    expect(attempts.size).toBe(1);
+
+    const [subA, subB] = await Promise.all([
+      service.submitAndEvaluateAttempt({
+        attemptId: startA.attemptId,
+        actorUserId: 'user-1',
+        sessionToken: startA.activeSessionToken,
+        idempotencyKey: 'concurrent-key',
+        responses: { 'd0000000-0000-0000-0000-000000000001': 'A' },
+      }),
+      service.submitAndEvaluateAttempt({
+        attemptId: startA.attemptId,
+        actorUserId: 'user-1',
+        sessionToken: startA.activeSessionToken,
+        idempotencyKey: 'concurrent-key',
+        responses: { 'd0000000-0000-0000-0000-000000000001': 'A' },
+      }),
+    ]);
+
+    expect(subA.score).toBe(3);
+    expect(subB.score).toBe(3);
+    expect(evaluations.size).toBe(1);
+    expect(getCounts().saveEvalCalls).toBe(1);
+  });
+
+  it('preserves IN_PROGRESS state and zero evaluations when transactional evaluation-item persistence fails', async () => {
+    const { repo, attempts, evaluations, setFailNextEvalItemInsert } = makeInMemoryRepo();
+    const service = new AttemptSubmissionService(repo, {
+      now: () => new Date('2026-12-11T10:00:00.000Z'),
+    });
+
+    const started = await service.startOrResumeAttempt({
+      actorUserId: 'user-1',
+      paperIdentifier: 'aissee',
+    });
+
+    setFailNextEvalItemInsert(true);
+    await expect(
+      service.submitAndEvaluateAttempt({
+        attemptId: started.attemptId,
+        actorUserId: 'user-1',
+        sessionToken: started.activeSessionToken,
+        idempotencyKey: 'rollback-key',
+        responses: { 'd0000000-0000-0000-0000-000000000001': 'A' },
+      })
+    ).rejects.toThrow(/Simulated evaluation-item/i);
+
+    expect(attempts.get(started.attemptId)?.status).toBe('IN_PROGRESS');
+    expect(evaluations.size).toBe(0);
   });
 });

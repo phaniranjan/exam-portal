@@ -86,9 +86,23 @@ const mockSubmitAndEvaluate = vi.fn(
   }
 );
 
+const mockSyncResponses = vi.fn(
+  async (_input?: Record<string, unknown>) => {
+    void _input;
+    if (mockState.throwError) throw mockState.throwError;
+    return {
+      attemptId: 'att-1',
+      lastSyncVersion: 1,
+      syncedAt: '2026-12-11T10:02:00.000Z',
+      expiresAt: '2026-12-11T10:25:00.000Z',
+    };
+  }
+);
+
 vi.mock('@/src/infrastructure/supabase/attemptSubmissionRepository', () => ({
   createSubmissionServiceForUser: () => ({
     startOrResumeAttempt: mockStartOrResume,
+    syncAttemptResponses: mockSyncResponses,
     submitAndEvaluateAttempt: mockSubmitAndEvaluate,
   }),
 }));
@@ -284,5 +298,204 @@ describe('Authenticated submission and attempt API routes', () => {
     const json = (await demoRes.json()) as { attemptId: string; score: number };
     expect(json.attemptId.startsWith('mock-attempt-')).toBe(true);
     expect(json.score).toBe(3);
+  });
+
+  it('requires attemptId for authenticated /api/submit-test (removes paper-only lookup)', async () => {
+    const { POST: submitLegacy } = await import('@/app/api/submit-test/route');
+
+    const res = await submitLegacy(
+      new NextRequest('http://localhost/api/submit-test', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': 'idem-no-attempt' },
+        body: JSON.stringify({ paperId: 'aissee', responses: {} }),
+      })
+    );
+
+    expect(res.status).toBe(400);
+    expect(mockSubmitAndEvaluate).not.toHaveBeenCalled();
+  });
+
+  it('enforces auth, validation, expiry, and conflict handling on PATCH /api/attempts/[attemptId]/sync', async () => {
+    const { PATCH: syncAttempt } = await import(
+      '@/app/api/attempts/[attemptId]/sync/route'
+    );
+    const { AttemptExpiredError } = await import('@/src/domain/attempts');
+    const { SyncVersionConflictError } = await import(
+      '@/src/application/services/attemptSubmissionService'
+    );
+
+    mockState.authenticatedUser = null;
+    const unauthRes = await syncAttempt(
+      new NextRequest('http://localhost/api/attempts/att-1/sync', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          sessionToken: 'tok-1',
+          expectedSyncVersion: 0,
+          responses: {},
+        }),
+      }),
+      { params: Promise.resolve({ attemptId: 'att-1' }) }
+    );
+    expect(unauthRes.status).toBe(401);
+
+    mockState.authenticatedUser = {
+      userId: 'user-1',
+      email: 'student@example.com',
+      accessToken: 'jwt-1',
+    };
+
+    const badInputRes = await syncAttempt(
+      new NextRequest('http://localhost/api/attempts/att-1/sync', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          sessionToken: '',
+          expectedSyncVersion: -1,
+          responses: {},
+        }),
+      }),
+      { params: Promise.resolve({ attemptId: 'att-1' }) }
+    );
+    expect(badInputRes.status).toBe(400);
+
+    const okRes = await syncAttempt(
+      new NextRequest('http://localhost/api/attempts/att-1/sync', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          sessionToken: 'tok-1',
+          expectedSyncVersion: 0,
+          responses: { q1: 'A' },
+          paletteStatus: { q1: 'answered' },
+        }),
+      }),
+      { params: Promise.resolve({ attemptId: 'att-1' }) }
+    );
+    expect(okRes.status).toBe(200);
+
+    mockState.throwError = new SyncVersionConflictError('Stale');
+    const conflictRes = await syncAttempt(
+      new NextRequest('http://localhost/api/attempts/att-1/sync', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          sessionToken: 'tok-1',
+          expectedSyncVersion: 0,
+          responses: {},
+        }),
+      }),
+      { params: Promise.resolve({ attemptId: 'att-1' }) }
+    );
+    expect(conflictRes.status).toBe(409);
+
+    mockState.throwError = new AttemptExpiredError('Expired');
+    const expiredRes = await syncAttempt(
+      new NextRequest('http://localhost/api/attempts/att-1/sync', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          sessionToken: 'tok-1',
+          expectedSyncVersion: 1,
+          responses: {},
+        }),
+      }),
+      { params: Promise.resolve({ attemptId: 'att-1' }) }
+    );
+    expect(expiredRes.status).toBe(422);
+  });
+
+  it('completes start -> sync -> submit and idempotent network-retry through client/API contract helpers', async () => {
+    const {
+      startAttemptSession,
+      syncAttemptSession,
+      submitAttemptSession,
+    } = await import('@/lib/cbtAttemptClient');
+    const { POST: startAttempt } = await import('@/app/api/attempts/route');
+    const { PATCH: syncAttempt } = await import(
+      '@/app/api/attempts/[attemptId]/sync/route'
+    );
+    const { POST: submitCanonical } = await import(
+      '@/app/api/attempts/[attemptId]/submit/route'
+    );
+
+    const routeBackedFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      const req = new NextRequest(`http://localhost${url}`, {
+        method,
+        headers: init?.headers,
+        body: init?.body,
+      });
+
+      if (url === '/api/attempts' && method === 'POST') {
+        return startAttempt(req);
+      }
+      const syncMatch = url.match(/^\/api\/attempts\/([^/]+)\/sync$/);
+      if (syncMatch && method === 'PATCH') {
+        return syncAttempt(req, {
+          params: Promise.resolve({ attemptId: syncMatch[1] }),
+        });
+      }
+      const submitMatch = url.match(/^\/api\/attempts\/([^/]+)\/submit$/);
+      if (submitMatch && method === 'POST') {
+        return submitCanonical(req, {
+          params: Promise.resolve({ attemptId: submitMatch[1] }),
+        });
+      }
+      throw new Error(`Unhandled URL ${method} ${url}`);
+    };
+
+    const started = await startAttemptSession('aissee', routeBackedFetch);
+    expect(started.kind).toBe('active');
+    if (started.kind !== 'active') return;
+
+    const synced = await syncAttemptSession(
+      {
+        attemptId: started.session.attemptId,
+        sessionToken: started.session.activeSessionToken,
+        expectedSyncVersion: started.session.lastSyncVersion,
+        responses: { 'd0000000-0000-0000-0000-000000000001': 'A' },
+        paletteStatus: { 'd0000000-0000-0000-0000-000000000001': 'answered' },
+      },
+      routeBackedFetch
+    );
+    expect(synced.kind).toBe('synced');
+
+    // First submit call suffers simulated network drop on response after server processed it
+    let simulatedDrop = true;
+    const flakyFetch: typeof fetch = async (input, init) => {
+      const res = await routeBackedFetch(input, init);
+      if (simulatedDrop) {
+        simulatedDrop = false;
+        throw new Error('Simulated connection reset');
+      }
+      return res;
+    };
+
+    await expect(
+      submitAttemptSession(
+        {
+          attemptId: started.session.attemptId,
+          sessionToken: started.session.activeSessionToken,
+          idempotencyKey: 'retry-key-1',
+          responses: { 'd0000000-0000-0000-0000-000000000001': 'A' },
+          paletteStatus: { 'd0000000-0000-0000-0000-000000000001': 'answered' },
+        },
+        flakyFetch
+      )
+    ).rejects.toThrow(/Simulated connection reset/);
+
+    // Client retries with the exact same idempotencyKey and receives evaluated review
+    const retried = await submitAttemptSession(
+      {
+        attemptId: started.session.attemptId,
+        sessionToken: started.session.activeSessionToken,
+        idempotencyKey: 'retry-key-1',
+        responses: { 'd0000000-0000-0000-0000-000000000001': 'A' },
+        paletteStatus: { 'd0000000-0000-0000-0000-000000000001': 'answered' },
+      },
+      flakyFetch
+    );
+    expect(retried.kind).toBe('evaluated');
+    if (retried.kind === 'evaluated') {
+      expect(retried.review.score).toBe(3);
+    }
+    expect(mockSubmitAndEvaluate).toHaveBeenCalledTimes(2);
   });
 });

@@ -7,16 +7,30 @@ import {
   type EvaluatedQuestionReview,
 } from '@/src/application/dto/exam';
 import {
+  AttemptAlreadyEvaluatedError,
+  AttemptNotFoundError,
   AttemptSubmissionService,
+  IdempotencyConflictError,
+  InvalidSubmissionInputError,
+  PaperNotFoundError,
+  SyncVersionConflictError,
   type AttemptSubmissionRepository,
-  type ClaimAttemptSubmittedInput,
-  type ClaimAttemptSubmittedResult,
-  type PersistEvaluationInput,
+  type FinalizeAttemptEvaluationTxInput,
+  type FinalizeAttemptEvaluationTxResult,
+  type StartOrResumeAttemptTxInput,
   type StoredAttemptRecord,
   type StoredPaperRecord,
   type StoredQuestionWithAnswerKey,
+  type SyncAttemptResponsesTxInput,
+  type SyncResponsesResult,
 } from '@/src/application/services/attemptSubmissionService';
-import type { AttemptStatus, SubmissionReason } from '@/src/domain/attempts';
+import {
+  AttemptExpiredError,
+  AttemptOwnershipError,
+  SessionConflictError,
+  type AttemptStatus,
+  type SubmissionReason,
+} from '@/src/domain/attempts';
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -101,9 +115,31 @@ function mapAttemptRow(
   };
 }
 
+function throwMappedRpcError(error: { code?: string; message?: string }): never {
+  const code = error.code ?? '';
+  const msg = error.message ?? 'Database RPC error';
+
+  if (code === 'P0403') throw new AttemptOwnershipError(msg);
+  if (code === 'P0404') {
+    if (msg.toLowerCase().includes('paper')) throw new PaperNotFoundError(msg);
+    throw new AttemptNotFoundError(msg);
+  }
+  if (code === 'P0400') throw new InvalidSubmissionInputError(msg);
+  if (code === 'P0422') throw new AttemptExpiredError(msg);
+  if (code === 'P0409') {
+    const lower = msg.toLowerCase();
+    if (lower.includes('sync version')) throw new SyncVersionConflictError(msg);
+    if (lower.includes('session')) throw new SessionConflictError(msg);
+    if (lower.includes('idempotency')) throw new IdempotencyConflictError(msg);
+    throw new AttemptAlreadyEvaluatedError(msg);
+  }
+
+  throw new Error(msg);
+}
+
 /**
  * Privileged repository adapter for verified server-side attempt lifecycle,
- * protected answer-key scoring, and evaluation revision persistence.
+ * protected answer-key scoring, and atomic PostgreSQL RPC evaluation persistence.
  *
  * SECURITY PRECONDITION:
  * Only instantiate after application-layer caller authentication (`authenticateRequest`)
@@ -114,7 +150,7 @@ export function createSupabaseAttemptSubmissionRepository(
 ): AttemptSubmissionRepository {
   const client = createPrivilegedServiceRoleClient({
     authorizedBy: 'authenticated_owner',
-    reason: 'Authenticated student attempt lifecycle, protected answer-key scoring, and evaluation persistence',
+    reason: 'Authenticated student attempt lifecycle, sync, protected answer-key scoring, and transactional evaluation persistence',
     actorId: actorUserId,
   });
 
@@ -263,33 +299,90 @@ export function createSupabaseAttemptSubmissionRepository(
       return mapAttemptRow(row, duration);
     },
 
-    async insertStartedAttempt(record: StoredAttemptRecord): Promise<StoredAttemptRecord> {
-      const { data, error } = await client
-        .from('user_attempts')
-        .insert({
-          id: record.id,
-          user_id: record.userId,
-          paper_id: record.paperId,
-          status: 'IN_PROGRESS',
-          created_at: record.createdAt,
-          started_at: record.startedAt,
-          expires_at: record.expiresAt,
-          active_session_token: record.activeSessionToken,
-          responses: record.responses,
-          palette_status: record.paletteStatus,
-          last_sync_version: record.lastSyncVersion,
-          score: 0,
-          max_score: record.maxScore,
-          is_submitted: false,
-        })
-        .select(ATTEMPT_COLUMNS)
-        .single();
+    async startOrResumeAttemptTx(
+      input: StartOrResumeAttemptTxInput
+    ): Promise<{ resumed: boolean; attempt: StoredAttemptRecord }> {
+      const { data, error } = await client.rpc('start_or_resume_attempt_tx', {
+        p_user_id: input.userId,
+        p_paper_identifier: input.paperIdentifier,
+        p_new_attempt_id: input.attemptId,
+        p_new_session_token: input.activeSessionToken,
+        p_now: input.startedAt,
+      });
 
-      if (error || !data) {
-        throw new Error(`Failed to persist started attempt: ${error?.message ?? 'no row'}`);
+      if (error) {
+        throwMappedRpcError(error);
       }
 
-      return mapAttemptRow(data as unknown as Record<string, unknown>, record.durationMinutes);
+      const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | undefined;
+      if (!row) {
+        throw new Error('start_or_resume_attempt_tx returned no row.');
+      }
+
+      return {
+        resumed: Boolean(row.resumed),
+        attempt: {
+          id: String(row.attempt_id),
+          userId: input.userId,
+          paperId: String(row.paper_id),
+          durationMinutes: Number(row.duration_minutes),
+          status: String(row.status) as AttemptStatus,
+          createdAt: String(row.started_at),
+          startedAt: String(row.started_at),
+          expiresAt: String(row.expires_at),
+          submittedAt: null,
+          evaluatedAt: null,
+          submissionReason: null,
+          activeSessionToken: String(row.active_session_token),
+          submitIdempotencyKey: null,
+          submitRequestHash: null,
+          responses:
+            row.responses && typeof row.responses === 'object' && !Array.isArray(row.responses)
+              ? (row.responses as Record<string, string>)
+              : {},
+          paletteStatus:
+            row.palette_status &&
+            typeof row.palette_status === 'object' &&
+            !Array.isArray(row.palette_status)
+              ? (row.palette_status as Record<string, string>)
+              : {},
+          lastSyncVersion: Number(row.last_sync_version ?? 0),
+          score: 0,
+          maxScore: 0,
+          isSubmitted: false,
+          completedAt: null,
+        },
+      };
+    },
+
+    async syncAttemptResponsesTx(
+      input: SyncAttemptResponsesTxInput
+    ): Promise<SyncResponsesResult> {
+      const { data, error } = await client.rpc('sync_attempt_responses_tx', {
+        p_attempt_id: input.attemptId,
+        p_user_id: input.actorUserId,
+        p_session_token: input.sessionToken,
+        p_expected_sync_version: input.expectedSyncVersion,
+        p_responses: input.responses,
+        p_palette_status: input.paletteStatus,
+        p_now: input.nowIso,
+      });
+
+      if (error) {
+        throwMappedRpcError(error);
+      }
+
+      const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | undefined;
+      if (!row) {
+        throw new Error('sync_attempt_responses_tx returned no row.');
+      }
+
+      return {
+        attemptId: String(row.attempt_id),
+        lastSyncVersion: Number(row.last_sync_version),
+        syncedAt: String(row.synced_at),
+        expiresAt: String(row.expires_at),
+      };
     },
 
     async listPaperQuestionsWithCurrentAnswerKeys(
@@ -350,87 +443,10 @@ export function createSupabaseAttemptSubmissionRepository(
       });
     },
 
-    async claimAttemptSubmitted(
-      input: ClaimAttemptSubmittedInput
-    ): Promise<ClaimAttemptSubmittedResult> {
-      const { data, error } = await client
-        .from('user_attempts')
-        .update({
-          status: 'SUBMITTED',
-          submitted_at: input.submittedAt,
-          submission_reason: input.submissionReason,
-          submit_idempotency_key: input.idempotencyKey,
-          submit_request_hash: input.requestHash,
-          responses: input.responses,
-          palette_status: input.paletteStatus,
-          is_submitted: true,
-          completed_at: input.submittedAt,
-        })
-        .eq('id', input.attemptId)
-        .eq('status', 'IN_PROGRESS')
-        .select(ATTEMPT_COLUMNS)
-        .maybeSingle();
-
-      if (error) {
-        throw new Error(`Failed to claim attempt submission: ${error.message}`);
-      }
-
-      if (!data) {
-        const latest = await this.findAttemptById(input.attemptId);
-        return { claimed: false, latestAttempt: latest };
-      }
-
-      const row = data as unknown as Record<string, unknown>;
-      const duration = await resolvePaperDuration(String(row.paper_id));
-      return { claimed: true, attempt: mapAttemptRow(row, duration) };
-    },
-
-    async persistEvaluationAndFinalizeAttempt(
-      input: PersistEvaluationInput
-    ): Promise<StoredAttemptRecord> {
-      const { data: existingEval } = await client
-        .from('attempt_evaluations')
-        .select('id')
-        .eq('attempt_id', input.attemptId)
-        .eq('evaluation_revision', 1)
-        .maybeSingle();
-
-      let evaluationId = (existingEval as { id: string } | null)?.id ?? null;
-
-      if (!evaluationId) {
-        const { data: insertedEval, error: evalError } = await client
-          .from('attempt_evaluations')
-          .insert({
-            attempt_id: input.attemptId,
-            evaluation_revision: 1,
-            is_current: true,
-            evaluation_reason: 'INITIAL_SUBMISSION',
-            scoring_algorithm_version: 'assessment-v1',
-            total_score: input.result.totalScore,
-            raw_score: input.result.rawScore,
-            max_score: input.result.maxScore,
-            percentage: input.result.percentage,
-            accuracy: input.result.accuracy,
-            correct_count: input.result.correctCount,
-            incorrect_count: input.result.incorrectCount,
-            unanswered_count: input.result.unansweredCount,
-            section_breakdown: input.result.sectionSummaries,
-            triggered_by: input.actorUserId,
-            evaluated_at: input.evaluatedAt,
-          })
-          .select('id')
-          .single();
-
-        if (evalError || !insertedEval) {
-          throw new Error(
-            `Failed to insert attempt evaluation: ${evalError?.message ?? 'no row'}`
-          );
-        }
-        evaluationId = String((insertedEval as { id: string }).id);
-      }
-
-      const itemRows = input.evaluationItems.map((item) => ({
-        evaluation_id: evaluationId,
+    async finalizeAttemptSubmissionAndEvaluationTx(
+      input: FinalizeAttemptEvaluationTxInput
+    ): Promise<FinalizeAttemptEvaluationTxResult> {
+      const rpcItems = input.evaluationItems.map((item) => ({
         question_id: item.questionId,
         answer_key_id: item.answerKeyId,
         answer_key_revision: item.answerKeyRevision,
@@ -441,45 +457,51 @@ export function createSupabaseAttemptSubmissionRepository(
         max_marks: item.maxMarks,
       }));
 
-      const { error: itemsError } = await client
-        .from('attempt_evaluation_items')
-        .upsert(itemRows, {
-          onConflict: 'evaluation_id,question_id',
-          ignoreDuplicates: true,
-        });
+      const { data, error } = await client.rpc(
+        'finalize_attempt_submission_and_evaluation_tx',
+        {
+          p_attempt_id: input.attemptId,
+          p_actor_user_id: input.actorUserId,
+          p_session_token: input.sessionToken ?? '',
+          p_idempotency_key: input.idempotencyKey,
+          p_request_hash: input.requestHash,
+          p_submitted_at: input.submittedAt,
+          p_submission_reason: input.submissionReason,
+          p_responses: input.responses,
+          p_palette_status: input.paletteStatus,
+          p_evaluated_at: input.evaluatedAt,
+          p_total_score: input.result.totalScore,
+          p_raw_score: input.result.rawScore,
+          p_max_score: input.result.maxScore,
+          p_percentage: input.result.percentage,
+          p_accuracy: input.result.accuracy,
+          p_correct_count: input.result.correctCount,
+          p_incorrect_count: input.result.incorrectCount,
+          p_unanswered_count: input.result.unansweredCount,
+          p_section_breakdown: input.result.sectionSummaries,
+          p_evaluation_items: rpcItems,
+        }
+      );
 
-      if (itemsError) {
-        throw new Error(`Failed to persist evaluation items: ${itemsError.message}`);
+      if (error) {
+        throwMappedRpcError(error);
       }
 
-      const { data: finalizedRow, error: finalizeError } = await client
-        .from('user_attempts')
-        .update({
-          status: 'EVALUATED',
-          score: input.result.totalScore,
-          max_score: input.result.maxScore,
-          evaluated_at: input.evaluatedAt,
-        })
-        .eq('id', input.attemptId)
-        .eq('status', 'SUBMITTED')
-        .select(ATTEMPT_COLUMNS)
-        .maybeSingle();
-
-      if (finalizeError) {
-        throw new Error(`Failed to finalize attempt evaluation: ${finalizeError.message}`);
+      const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | undefined;
+      if (!row) {
+        throw new Error('finalize_attempt_submission_and_evaluation_tx returned no row.');
       }
 
-      if (finalizedRow) {
-        const row = finalizedRow as unknown as Record<string, unknown>;
-        const duration = await resolvePaperDuration(String(row.paper_id));
-        return mapAttemptRow(row, duration);
+      const fullAttempt = await this.findAttemptById(input.attemptId);
+      if (!fullAttempt) {
+        throw new AttemptNotFoundError('Finalized attempt could not be reloaded.');
       }
 
-      const latest = await this.findAttemptById(input.attemptId);
-      if (!latest) {
-        throw new Error('Evaluated attempt disappeared during finalization.');
-      }
-      return latest;
+      return {
+        outcome:
+          row.outcome === 'REPLAY_EVALUATED' ? 'REPLAY_EVALUATED' : 'EVALUATED',
+        attempt: fullAttempt,
+      };
     },
 
     async getCurrentEvaluationReview(
@@ -522,7 +544,10 @@ export function createSupabaseAttemptSubmissionRepository(
       const keyIds = itemRows
         .map((item) => String(item.answer_key_id))
         .filter((id) => UUID_REGEX.test(id));
-      const keyDetailsById = new Map<string, { correct_option: string; explanation: string | null }>();
+      const keyDetailsById = new Map<
+        string,
+        { correct_option: string; explanation: string | null }
+      >();
 
       if (keyIds.length > 0) {
         const { data: exactKeys } = await client

@@ -226,11 +226,19 @@ describe('Module dependency graph and RSC boundary verification', () => {
       path.join(ROOT_DIR, 'components/exam/TestExamClient.tsx'),
       'utf8'
     );
-    expect(testClientSrc).toContain('parseEvaluatedAttemptReview');
+    expect(testClientSrc).toContain('startAttemptSession');
+    expect(testClientSrc).toContain('syncAttemptSession');
+    expect(testClientSrc).toContain('submitAttemptSession');
     expect(testClientSrc).not.toContain('localResultSummary');
     expect(testClientSrc).not.toContain('correct_option');
     expect(testClientSrc).not.toContain('startedAt');
     expect(testClientSrc).not.toContain('completedAt');
+
+    const cbtClientSrc = fs.readFileSync(
+      path.join(ROOT_DIR, 'lib/cbtAttemptClient.ts'),
+      'utf8'
+    );
+    expect(cbtClientSrc).toContain('parseEvaluatedAttemptReview');
 
     const serverFilesToGuard = [
       'lib/authServer.ts',

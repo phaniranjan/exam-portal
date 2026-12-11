@@ -128,9 +128,9 @@ export async function POST(req: NextRequest) {
     const actor = await authenticateRequest(req);
     assertBodyUserIdMatchesActor(actor.userId, body.userId);
 
-    if (!attemptId && !paperId) {
+    if (!attemptId) {
       return NextResponse.json(
-        { error: 'attemptId or paperId is required.' },
+        { error: 'attemptId is required; start an attempt via POST /api/attempts first.' },
         { status: 400 }
       );
     }
@@ -149,8 +149,7 @@ export async function POST(req: NextRequest) {
     // 2. Delegate to owner-verified, server-timed, idempotent submission & evaluation service
     const service = createSubmissionServiceForUser(actor.userId);
     const review = await service.submitAndEvaluateAttempt({
-      attemptId: attemptId || undefined,
-      paperIdentifier: paperId || undefined,
+      attemptId,
       actorUserId: actor.userId,
       idempotencyKey,
       sessionToken: typeof body.sessionToken === 'string' ? body.sessionToken : undefined,

@@ -7,6 +7,7 @@ import {
   IdempotencyConflictError,
   InvalidSubmissionInputError,
   PaperNotFoundError,
+  SyncVersionConflictError,
 } from '@/src/application/services/attemptSubmissionService';
 import {
   AttemptExpiredError,
@@ -29,6 +30,7 @@ export function toSubmissionErrorResponse(err: unknown): NextResponse {
   }
   if (
     err instanceof SessionConflictError ||
+    err instanceof SyncVersionConflictError ||
     err instanceof IdempotencyConflictError ||
     err instanceof AttemptAlreadyEvaluatedError
   ) {

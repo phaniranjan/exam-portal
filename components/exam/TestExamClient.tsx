@@ -1,18 +1,24 @@
 'use client';
 
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { useCBT } from '@/hooks/useCBT';
+import {
+  startAttemptSession,
+  submitAttemptSession,
+  submitDevDemoPaper,
+  syncAttemptSession,
+  type ClientAttemptSession,
+} from '@/lib/cbtAttemptClient';
 import TimerHeader from '@/components/exam/TimerHeader';
 import QuestionCard from '@/components/exam/QuestionCard';
 import QuestionPalette from '@/components/exam/QuestionPalette';
 import SubmitModal from '@/components/exam/SubmitModal';
 import MathText from '@/components/exam/MathText';
-import {
-  parseEvaluatedAttemptReview,
-  type EvaluatedAttemptReview,
-  type PublicPassage,
-  type PublicQuestion,
-  type PublicTestPaper,
+import type {
+  EvaluatedAttemptReview,
+  PublicPassage,
+  PublicQuestion,
+  PublicTestPaper,
 } from '@/src/application/dto/exam';
 import {
   Trophy,
@@ -49,7 +55,15 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [serverResult, setServerResult] = useState<EvaluatedAttemptReview | null>(null);
-  const submitIdempotencyKeyRef = React.useRef<string | null>(null);
+  const [attemptSession, setAttemptSession] = useState<ClientAttemptSession | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [demoUnavailableDb, setDemoUnavailableDb] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [attemptEpoch, setAttemptEpoch] = useState(0);
+  const submitIdempotencyKeyRef = useRef<string | null>(null);
+  const syncVersionRef = useRef<number>(0);
+  const lastSyncedFingerprintRef = useRef<string>('');
+  const syncInFlightRef = useRef<boolean>(false);
 
   const getOrCreateSubmitIdempotencyKey = useCallback(() => {
     if (!submitIdempotencyKeyRef.current) {
@@ -62,7 +76,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
   }, [paper.id]);
 
   // Reference to submit handler for auto-submit timer callback
-  const finalSubmitRef = React.useRef<() => void>(() => {});
+  const finalSubmitRef = useRef<() => void>(() => {});
   const handleAutoSubmit = useCallback(() => {
     finalSubmitRef.current();
   }, []);
@@ -83,6 +97,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     goToPrevious,
     submitExam,
     resetExam,
+    applyServerAttemptSnapshot,
   } = useCBT({
     paperId: paper.id,
     questionIds,
@@ -96,7 +111,112 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     [passages, currentQuestion]
   );
 
-  // Final submission trigger - calls authenticated/idempotent /api/submit-test
+  // 1. Start or resume server-authoritative attempt session via POST /api/attempts
+  useEffect(() => {
+    if (!isHydrated || isSubmitted) return;
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const outcome = await startAttemptSession(paper.id);
+        if (cancelled) return;
+
+        if (outcome.kind === 'active') {
+          setAttemptSession(outcome.session);
+          setAuthRequired(false);
+          setDemoUnavailableDb(false);
+          setSyncNotice(null);
+          syncVersionRef.current = outcome.session.lastSyncVersion;
+          lastSyncedFingerprintRef.current = JSON.stringify({
+            responses: outcome.session.responses,
+            paletteStatus: outcome.session.paletteStatus,
+          });
+          applyServerAttemptSnapshot({
+            expiresAt: outcome.session.expiresAt,
+            responses: outcome.session.responses,
+            paletteStatus: outcome.session.paletteStatus,
+          });
+        } else if (outcome.kind === 'unauthenticated') {
+          setAttemptSession(null);
+          setAuthRequired(true);
+          setDemoUnavailableDb(false);
+        } else if (outcome.kind === 'service_unavailable') {
+          setAttemptSession(null);
+          setAuthRequired(false);
+          setDemoUnavailableDb(true);
+        } else {
+          setSubmitError(outcome.message);
+        }
+      } catch {
+        if (!cancelled) {
+          setSubmitError('Unable to initialize exam session with the server.');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isHydrated, isSubmitted, paper.id, attemptEpoch, applyServerAttemptSnapshot]);
+
+  // 2. Synchronize responses monotonically on meaningful changes & 15s heartbeat
+  const flushSyncToServer = useCallback(
+    async (forceHeartbeat = false) => {
+      if (!attemptSession || isSubmitted || syncInFlightRef.current) return;
+
+      const fingerprint = JSON.stringify({ responses, paletteStatus });
+      if (!forceHeartbeat && fingerprint === lastSyncedFingerprintRef.current) {
+        return;
+      }
+
+      syncInFlightRef.current = true;
+      try {
+        const outcome = await syncAttemptSession({
+          attemptId: attemptSession.attemptId,
+          sessionToken: attemptSession.activeSessionToken,
+          expectedSyncVersion: syncVersionRef.current,
+          responses,
+          paletteStatus,
+        });
+
+        if (outcome.kind === 'synced') {
+          syncVersionRef.current = outcome.lastSyncVersion;
+          lastSyncedFingerprintRef.current = fingerprint;
+          setSyncNotice(null);
+        } else if (outcome.kind === 'conflict') {
+          setSyncNotice(
+            'Session conflict: this attempt was updated from another tab or window. Reload to resume safely.'
+          );
+        } else if (outcome.kind === 'expired') {
+          setSyncNotice('Authoritative exam time expired. Finalizing submission...');
+          finalSubmitRef.current();
+        }
+      } catch {
+        // Retain local buffer on transient network blip; retry next change or heartbeat
+      } finally {
+        syncInFlightRef.current = false;
+      }
+    },
+    [attemptSession, isSubmitted, responses, paletteStatus]
+  );
+
+  useEffect(() => {
+    if (!attemptSession || isSubmitted) return;
+    const timeoutId = setTimeout(() => {
+      void flushSyncToServer(false);
+    }, 800);
+    return () => clearTimeout(timeoutId);
+  }, [attemptSession, isSubmitted, responses, paletteStatus, flushSyncToServer]);
+
+  useEffect(() => {
+    if (!attemptSession || isSubmitted) return;
+    const intervalId = setInterval(() => {
+      void flushSyncToServer(true);
+    }, 15000);
+    return () => clearInterval(intervalId);
+  }, [attemptSession, isSubmitted, flushSyncToServer]);
+
+  // 3. Final submission trigger via POST /api/attempts/[attemptId]/submit
   const handleFinalSubmit = async () => {
     setIsSubmitModalOpen(false);
     setIsSubmitting(true);
@@ -105,36 +225,47 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     const idempotencyKey = getOrCreateSubmitIdempotencyKey();
 
     try {
-      const res = await fetch('/api/submit-test', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Idempotency-Key': idempotencyKey,
-        },
-        body: JSON.stringify({
+      if (attemptSession) {
+        const outcome = await submitAttemptSession({
+          attemptId: attemptSession.attemptId,
+          sessionToken: attemptSession.activeSessionToken,
+          idempotencyKey,
+          responses,
+          paletteStatus,
+        });
+
+        if (outcome.kind === 'evaluated') {
+          setServerResult(outcome.review);
+          submitExam();
+        } else {
+          setSubmitError(outcome.message);
+        }
+        return;
+      }
+
+      if (authRequired) {
+        setSubmitError('Please sign in to start and submit an official exam attempt.');
+        return;
+      }
+
+      if (demoUnavailableDb) {
+        const demoOutcome = await submitDevDemoPaper({
           paperId: paper.id,
           idempotencyKey,
           responses,
           paletteStatus,
-        }),
-      });
+        });
 
-      if (res.ok) {
-        const rawPayload: unknown = await res.json();
-        const validated = parseEvaluatedAttemptReview(rawPayload);
-        if (!validated) {
-          setSubmitError('Server returned an invalid or incomplete evaluation response. Please try again.');
-          return;
+        if (demoOutcome.kind === 'evaluated') {
+          setServerResult(demoOutcome.review);
+          submitExam();
+        } else {
+          setSubmitError(demoOutcome.message);
         }
-        setServerResult(validated);
-        submitExam();
-      } else if (res.status === 401) {
-        setSubmitError('Please sign in to submit and evaluate your official test attempt.');
-      } else if (res.status === 409) {
-        setSubmitError('Attempt submission conflict detected. Refresh or check your submitted results.');
-      } else {
-        setSubmitError('Unable to evaluate test on the server. Please try submitting again.');
+        return;
       }
+
+      setSubmitError('Exam attempt session has not been initialized yet. Please retry.');
     } catch {
       setSubmitError('Network error while submitting test. Your responses are saved locally; please retry.');
     } finally {
@@ -142,9 +273,21 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     }
   };
 
-  React.useEffect(() => {
+  useEffect(() => {
     finalSubmitRef.current = handleFinalSubmit;
   });
+
+  const handleRestartExam = useCallback(() => {
+    submitIdempotencyKeyRef.current = null;
+    syncVersionRef.current = 0;
+    lastSyncedFingerprintRef.current = '';
+    setAttemptSession(null);
+    setSyncNotice(null);
+    setServerResult(null);
+    setSubmitError(null);
+    resetExam();
+    setAttemptEpoch((prev) => prev + 1);
+  }, [resetExam]);
 
   const currentReview = useMemo(
     () => serverResult?.answerKey.find((item) => item.questionId === currentQuestion?.id) ?? null,
@@ -199,12 +342,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
             </p>
             <button
               type="button"
-              onClick={() => {
-                submitIdempotencyKeyRef.current = null;
-                setServerResult(null);
-                setSubmitError(null);
-                resetExam();
-              }}
+              onClick={handleRestartExam}
               className="w-full inline-flex items-center justify-center space-x-2 px-5 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm transition-colors"
             >
               <RotateCcw className="w-4 h-4" />
@@ -302,11 +440,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
 
               <button
                 type="button"
-                onClick={() => {
-                  setServerResult(null);
-                  setSubmitError(null);
-                  resetExam();
-                }}
+              onClick={handleRestartExam}
                 className="w-full sm:flex-1 inline-flex items-center justify-center space-x-2 px-5 py-3 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold text-sm transition-colors"
               >
                 <RotateCcw className="w-4 h-4" />
@@ -351,6 +485,13 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
           >
             Retry Submit
           </button>
+        </div>
+      )}
+
+      {(syncNotice || authRequired) && (
+        <div className="bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 px-4 py-2 text-center text-xs sm:text-sm font-medium border-b border-amber-200 dark:border-amber-800/60">
+          {syncNotice ??
+            'Sign-in required to persist and officially evaluate exam attempts. Practice responses remain saved locally in this tab.'}
         </div>
       )}
 

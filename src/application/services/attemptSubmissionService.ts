@@ -44,6 +44,13 @@ export class IdempotencyConflictError extends Error {
   }
 }
 
+export class SyncVersionConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SyncVersionConflictError';
+  }
+}
+
 export class AttemptAlreadyEvaluatedError extends Error {
   constructor(message: string) {
     super(message);
@@ -118,26 +125,53 @@ export interface EvaluationItemPersistenceInput {
   maxMarks: number;
 }
 
-export interface ClaimAttemptSubmittedInput {
+export interface StartOrResumeAttemptTxInput {
+  userId: string;
+  paperId: string;
+  paperIdentifier: string;
   attemptId: string;
-  submittedAt: string;
-  submissionReason: SubmissionReason;
-  idempotencyKey: string;
-  requestHash: string;
-  responses: Record<string, string>;
-  paletteStatus: Record<string, string>;
+  activeSessionToken: string;
+  durationMinutes: number;
+  createdAt: string;
+  startedAt: string;
+  expiresAt: string;
 }
 
-export type ClaimAttemptSubmittedResult =
-  | { claimed: true; attempt: StoredAttemptRecord }
-  | { claimed: false; latestAttempt: StoredAttemptRecord | null };
-
-export interface PersistEvaluationInput {
+export interface SyncAttemptResponsesTxInput {
   attemptId: string;
   actorUserId: string;
+  sessionToken: string;
+  expectedSyncVersion: number;
+  responses: Record<string, string>;
+  paletteStatus: Record<string, string>;
+  nowIso: string;
+}
+
+export interface SyncResponsesResult {
+  attemptId: string;
+  lastSyncVersion: number;
+  syncedAt: string;
+  expiresAt: string;
+}
+
+export interface FinalizeAttemptEvaluationTxInput {
+  attemptId: string;
+  actorUserId: string;
+  sessionToken?: string;
+  idempotencyKey: string;
+  requestHash: string;
+  submittedAt: string;
+  submissionReason: SubmissionReason;
+  responses: Record<string, string>;
+  paletteStatus: Record<string, string>;
   evaluatedAt: string;
   result: AssessmentResult;
   evaluationItems: EvaluationItemPersistenceInput[];
+}
+
+export interface FinalizeAttemptEvaluationTxResult {
+  outcome: 'EVALUATED' | 'REPLAY_EVALUATED';
+  attempt: StoredAttemptRecord;
 }
 
 export interface AttemptSubmissionRepository {
@@ -151,16 +185,16 @@ export interface AttemptSubmissionRepository {
     userId: string,
     idempotencyKey: string
   ): Promise<StoredAttemptRecord | null>;
-  insertStartedAttempt(record: StoredAttemptRecord): Promise<StoredAttemptRecord>;
+  startOrResumeAttemptTx(
+    input: StartOrResumeAttemptTxInput
+  ): Promise<{ resumed: boolean; attempt: StoredAttemptRecord }>;
+  syncAttemptResponsesTx(input: SyncAttemptResponsesTxInput): Promise<SyncResponsesResult>;
   listPaperQuestionsWithCurrentAnswerKeys(
     paperId: string
   ): Promise<StoredQuestionWithAnswerKey[]>;
-  claimAttemptSubmitted(
-    input: ClaimAttemptSubmittedInput
-  ): Promise<ClaimAttemptSubmittedResult>;
-  persistEvaluationAndFinalizeAttempt(
-    input: PersistEvaluationInput
-  ): Promise<StoredAttemptRecord>;
+  finalizeAttemptSubmissionAndEvaluationTx(
+    input: FinalizeAttemptEvaluationTxInput
+  ): Promise<FinalizeAttemptEvaluationTxResult>;
   getCurrentEvaluationReview(attemptId: string): Promise<EvaluatedAttemptReview | null>;
 }
 
@@ -186,6 +220,15 @@ export interface StartedAttemptResponse {
   paletteStatus: Record<string, string>;
   lastSyncVersion: number;
   resumed: boolean;
+}
+
+export interface SyncAttemptResponsesInput {
+  attemptId: string;
+  actorUserId: string;
+  sessionToken: string;
+  expectedSyncVersion: number;
+  responses: Record<string, string>;
+  paletteStatus?: Record<string, string>;
 }
 
 export interface SubmitAndEvaluateAttemptInput {
@@ -296,22 +339,6 @@ export class AttemptSubmissionService {
 
       if (existing.status === 'IN_PROGRESS' && existing.expiresAt) {
         const isExpired = currentNow.getTime() >= Date.parse(existing.expiresAt);
-        if (!isExpired && existing.startedAt && existing.activeSessionToken) {
-          return {
-            attemptId: existing.id,
-            paperId: existing.paperId,
-            status: existing.status,
-            startedAt: existing.startedAt,
-            expiresAt: existing.expiresAt,
-            durationMinutes: existing.durationMinutes,
-            activeSessionToken: existing.activeSessionToken,
-            responses: existing.responses,
-            paletteStatus: existing.paletteStatus,
-            lastSyncVersion: existing.lastSyncVersion,
-            resumed: true,
-          };
-        }
-
         if (isExpired) {
           await this.submitAndEvaluateAttempt({
             attemptId: existing.id,
@@ -341,43 +368,66 @@ export class AttemptSubmissionService {
       startedAt: currentNow,
     });
 
-    const persisted = await this.repo.insertStartedAttempt({
-      id: started.attempt.id,
+    const txResult = await this.repo.startOrResumeAttemptTx({
       userId: actorUserId,
       paperId: paper.id,
+      paperIdentifier,
+      attemptId: started.attempt.id,
+      activeSessionToken: started.attempt.activeSessionToken!,
       durationMinutes: paper.durationMinutes,
-      status: 'IN_PROGRESS',
       createdAt: started.attempt.createdAt,
-      startedAt: started.attempt.startedAt,
-      expiresAt: started.attempt.expiresAt,
-      submittedAt: null,
-      evaluatedAt: null,
-      submissionReason: null,
-      activeSessionToken: started.attempt.activeSessionToken,
-      submitIdempotencyKey: null,
-      submitRequestHash: null,
-      responses: {},
-      paletteStatus: {},
-      lastSyncVersion: 0,
-      score: 0,
-      maxScore: paper.totalMarks,
-      isSubmitted: false,
-      completedAt: null,
+      startedAt: started.attempt.startedAt!,
+      expiresAt: started.attempt.expiresAt!,
     });
 
     return {
-      attemptId: persisted.id,
-      paperId: persisted.paperId,
-      status: persisted.status,
-      startedAt: persisted.startedAt!,
-      expiresAt: persisted.expiresAt!,
-      durationMinutes: persisted.durationMinutes,
-      activeSessionToken: persisted.activeSessionToken!,
-      responses: persisted.responses,
-      paletteStatus: persisted.paletteStatus,
-      lastSyncVersion: persisted.lastSyncVersion,
-      resumed: false,
+      attemptId: txResult.attempt.id,
+      paperId: txResult.attempt.paperId,
+      status: txResult.attempt.status,
+      startedAt: txResult.attempt.startedAt!,
+      expiresAt: txResult.attempt.expiresAt!,
+      durationMinutes: txResult.attempt.durationMinutes,
+      activeSessionToken: txResult.attempt.activeSessionToken!,
+      responses: txResult.attempt.responses,
+      paletteStatus: txResult.attempt.paletteStatus,
+      lastSyncVersion: txResult.attempt.lastSyncVersion,
+      resumed: txResult.resumed,
     };
+  }
+
+  async syncAttemptResponses(
+    input: SyncAttemptResponsesInput
+  ): Promise<SyncResponsesResult> {
+    const attemptId = input.attemptId?.trim();
+    const actorUserId = input.actorUserId?.trim();
+    const sessionToken = input.sessionToken?.trim();
+
+    if (!attemptId || !actorUserId) {
+      throw new InvalidSubmissionInputError('attemptId and actorUserId are required.');
+    }
+    if (!sessionToken) {
+      throw new InvalidSubmissionInputError('sessionToken is required for response sync.');
+    }
+    if (
+      typeof input.expectedSyncVersion !== 'number' ||
+      !Number.isInteger(input.expectedSyncVersion) ||
+      input.expectedSyncVersion < 0
+    ) {
+      throw new InvalidSubmissionInputError(
+        'expectedSyncVersion must be a non-negative integer.'
+      );
+    }
+
+    const currentNow = this.now();
+    return this.repo.syncAttemptResponsesTx({
+      attemptId,
+      actorUserId,
+      sessionToken,
+      expectedSyncVersion: input.expectedSyncVersion,
+      responses: sortRecordKeys(input.responses),
+      paletteStatus: sortRecordKeys(input.paletteStatus),
+      nowIso: currentNow.toISOString(),
+    });
   }
 
   async submitAndEvaluateAttempt(
@@ -456,7 +506,6 @@ export class AttemptSubmissionService {
       );
     }
 
-    // Status is CREATED or IN_PROGRESS: enforce domain transition using server UTC clock.
     const currentNow = this.now();
     const domainState = toDomainAttemptState(attempt);
     const expiresAtMs = attempt.expiresAt ? Date.parse(attempt.expiresAt) : Number.NaN;
@@ -485,7 +534,6 @@ export class AttemptSubmissionService {
           submittedAt: currentNow,
         });
       } else {
-        // Legacy pre-002 IN_PROGRESS attempts lack an active_session_token; validate ownership/clock cleanly.
         if (input.sessionToken && input.sessionToken.trim().length > 0) {
           throw new SessionConflictError('Attempt does not match expected session token.');
         }
@@ -500,36 +548,15 @@ export class AttemptSubmissionService {
       authoritativePalette = sortRecordKeys(input.paletteStatus ?? attempt.paletteStatus);
     }
 
-    const claimResult = await this.repo.claimAttemptSubmitted({
-      attemptId: attempt.id,
-      submittedAt: submittedTransition.attempt.submittedAt!,
-      submissionReason: submittedTransition.attempt.submissionReason!,
+    return this.executeAtomicSubmitAndEvaluate({
+      submittedAttempt: submittedTransition.attempt,
+      actorUserId,
+      sessionToken: input.sessionToken,
       idempotencyKey,
       requestHash,
       responses: authoritativeResponses,
       paletteStatus: authoritativePalette,
     });
-
-    if (!claimResult.claimed) {
-      const latest = claimResult.latestAttempt;
-      if (!latest) {
-        throw new AttemptNotFoundError('Attempt no longer exists.');
-      }
-      if (latest.status === 'EVALUATED') {
-        return this.handleAlreadyEvaluatedAttempt(latest, idempotencyKey, requestHash);
-      }
-      if (latest.status === 'SUBMITTED') {
-        return this.recoverSubmittedAttemptEvaluation(
-          latest,
-          actorUserId,
-          idempotencyKey,
-          requestHash
-        );
-      }
-      throw new AttemptAlreadyEvaluatedError('Attempt could not be claimed for submission.');
-    }
-
-    return this.evaluateAndPersistSubmittedAttempt(claimResult.attempt, actorUserId);
   }
 
   private async handleAlreadyEvaluatedAttempt(
@@ -579,19 +606,32 @@ export class AttemptSubmissionService {
       return existingReview;
     }
 
-    return this.evaluateAndPersistSubmittedAttempt(attempt, actorUserId);
+    return this.executeAtomicSubmitAndEvaluate({
+      submittedAttempt: toDomainAttemptState(attempt),
+      actorUserId,
+      sessionToken: attempt.activeSessionToken ?? undefined,
+      idempotencyKey,
+      requestHash,
+      responses: attempt.responses,
+      paletteStatus: attempt.paletteStatus,
+    });
   }
 
-  private async evaluateAndPersistSubmittedAttempt(
-    submittedAttempt: StoredAttemptRecord,
-    actorUserId: string
-  ): Promise<EvaluatedAttemptReview> {
+  private async executeAtomicSubmitAndEvaluate(params: {
+    submittedAttempt: AttemptState;
+    actorUserId: string;
+    sessionToken?: string;
+    idempotencyKey: string;
+    requestHash: string;
+    responses: Record<string, string>;
+    paletteStatus: Record<string, string>;
+  }): Promise<EvaluatedAttemptReview> {
     const questions = await this.repo.listPaperQuestionsWithCurrentAnswerKeys(
-      submittedAttempt.paperId
+      params.submittedAttempt.paperVersionId
     );
     if (questions.length === 0) {
       throw new PaperNotFoundError(
-        `No questions or current answer keys found for paper "${submittedAttempt.paperId}".`
+        `No questions or current answer keys found for paper "${params.submittedAttempt.paperVersionId}".`
       );
     }
 
@@ -613,7 +653,7 @@ export class AttemptSubmissionService {
 
     const domainResponses: StudentResponse[] = questions.map((q) => ({
       questionId: q.id,
-      selectedOptionId: submittedAttempt.responses[q.id] ?? null,
+      selectedOptionId: params.responses[q.id] ?? null,
     }));
 
     const negativeMarkingEnabled = questions.some((q) => q.negativeMarks > 0);
@@ -628,16 +668,16 @@ export class AttemptSubmissionService {
     });
 
     const evaluatedAtDate = this.now();
-    const submittedMs = submittedAttempt.submittedAt
-      ? Date.parse(submittedAttempt.submittedAt)
+    const submittedMs = params.submittedAttempt.submittedAt
+      ? Date.parse(params.submittedAttempt.submittedAt)
       : evaluatedAtDate.getTime();
     const effectiveEvalDate =
       evaluatedAtDate.getTime() < submittedMs ? new Date(submittedMs) : evaluatedAtDate;
 
     const evaluatedTransition = markAttemptEvaluated({
-      attempt: toDomainAttemptState(submittedAttempt),
+      attempt: params.submittedAttempt,
       evaluatedAt: effectiveEvalDate,
-      actorUserId,
+      actorUserId: params.actorUserId,
     });
 
     const questionById = new Map(questions.map((q) => [q.id, q]));
@@ -656,13 +696,32 @@ export class AttemptSubmissionService {
         };
       });
 
-    const finalizedAttempt = await this.repo.persistEvaluationAndFinalizeAttempt({
-      attemptId: submittedAttempt.id,
-      actorUserId,
+    const txOutcome = await this.repo.finalizeAttemptSubmissionAndEvaluationTx({
+      attemptId: params.submittedAttempt.id,
+      actorUserId: params.actorUserId,
+      sessionToken: params.sessionToken,
+      idempotencyKey: params.idempotencyKey,
+      requestHash: params.requestHash,
+      submittedAt: params.submittedAttempt.submittedAt!,
+      submissionReason: params.submittedAttempt.submissionReason!,
+      responses: params.responses,
+      paletteStatus: params.paletteStatus,
       evaluatedAt: evaluatedTransition.attempt.evaluatedAt!,
       result: assessmentResult,
       evaluationItems,
     });
+
+    if (txOutcome.outcome === 'REPLAY_EVALUATED') {
+      const existingReview = await this.repo.getCurrentEvaluationReview(
+        txOutcome.attempt.id
+      );
+      if (!existingReview) {
+        throw new AttemptNotFoundError(
+          'Stored evaluation record could not be retrieved after concurrent finalization.'
+        );
+      }
+      return existingReview;
+    }
 
     const answerKeyReview: EvaluatedQuestionReview[] =
       assessmentResult.questionEvaluations.map((ev) => {
@@ -681,8 +740,8 @@ export class AttemptSubmissionService {
       });
 
     return {
-      attemptId: finalizedAttempt.id,
-      paperId: finalizedAttempt.paperId,
+      attemptId: txOutcome.attempt.id,
+      paperId: txOutcome.attempt.paperId,
       score: assessmentResult.totalScore,
       maxScore: assessmentResult.maxScore,
       percentage: assessmentResult.percentage,
@@ -690,8 +749,8 @@ export class AttemptSubmissionService {
       incorrectCount: assessmentResult.incorrectCount,
       unansweredCount: assessmentResult.unansweredCount,
       timeTakenSeconds: computeServerTimeTakenSeconds(
-        finalizedAttempt.startedAt,
-        finalizedAttempt.submittedAt
+        txOutcome.attempt.startedAt,
+        txOutcome.attempt.submittedAt
       ),
       answerKey: answerKeyReview,
     };
