@@ -498,4 +498,151 @@ describe('Authenticated submission and attempt API routes', () => {
     }
     expect(mockSubmitAndEvaluate).toHaveBeenCalledTimes(2);
   });
+
+  it('manual submit coordinator waits for in-flight sync and flushes pending edits before submitting', async () => {
+    const { executeManualSubmitFlow } = await import('@/lib/cbtAttemptClient');
+    const callOrder: string[] = [];
+
+    let resolveInFlight!: () => void;
+    const inFlightSync = new Promise<void>((resolve) => {
+      resolveInFlight = resolve;
+    });
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/sync')) {
+        callOrder.push(`sync:${init?.body}`);
+        return new Response(
+          JSON.stringify({
+            attemptId: 'att-1',
+            lastSyncVersion: 2,
+            syncedAt: '2026-12-11T10:02:00.000Z',
+            expiresAt: '2026-12-11T10:25:00.000Z',
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/submit')) {
+        callOrder.push(`submit:${init?.body}`);
+        return new Response(JSON.stringify(mockState.submitResult), { status: 200 });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    };
+
+    const submitPromise = executeManualSubmitFlow({
+      attemptId: 'att-1',
+      sessionToken: 'tok-1',
+      idempotencyKey: 'idem-manual-1',
+      expectedSyncVersion: 1,
+      pendingResponses: { q1: 'A' },
+      pendingPaletteStatus: { q1: 'answered' },
+      lastAcknowledgedSnapshot: { responses: {}, paletteStatus: {} },
+      hasPendingChanges: true,
+      inFlightSyncPromise: inFlightSync,
+      fetchImpl: mockFetch,
+    });
+
+    expect(callOrder).toHaveLength(0);
+    resolveInFlight();
+    const res = await submitPromise;
+
+    expect(res.kind).toBe('evaluated');
+    expect(callOrder).toHaveLength(2);
+    expect(callOrder[0]).toMatch(/^sync:/);
+    expect(callOrder[1]).toMatch(/^submit:/);
+  });
+
+  it('expiry submit coordinator waits for in-flight sync and submits ONLY last acknowledged snapshot (ignoring unacknowledged edits)', async () => {
+    const { executeExpirySubmitFlow } = await import('@/lib/cbtAttemptClient');
+
+    const capturedSubmitBodies: Array<Record<string, unknown>> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/sync')) {
+        throw new Error('sync must not flush unacknowledged edits at expiry');
+      }
+      if (url.endsWith('/submit')) {
+        capturedSubmitBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return new Response(JSON.stringify(mockState.submitResult), { status: 200 });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    };
+
+    const lastAck = {
+      responses: { 'd0000000-0000-0000-0000-000000000001': 'A' },
+      paletteStatus: { 'd0000000-0000-0000-0000-000000000001': 'answered' },
+    };
+
+    const res = await executeExpirySubmitFlow({
+      attemptId: 'att-1',
+      sessionToken: 'tok-1',
+      idempotencyKey: 'idem-expiry-1',
+      getLastAcknowledgedSnapshot: () => lastAck,
+      inFlightSyncPromise: Promise.resolve(),
+      fetchImpl: mockFetch,
+    });
+
+    expect(res.kind).toBe('evaluated');
+    expect(capturedSubmitBodies).toHaveLength(1);
+    expect(capturedSubmitBodies[0].responses).toEqual(lastAck.responses);
+    expect(capturedSubmitBodies[0].paletteStatus).toEqual(lastAck.paletteStatus);
+  });
+
+  it('preserves last acknowledged snapshot and idempotencyKey when pre-submit sync hits expiry or transient error', async () => {
+    const { executeManualSubmitFlow } = await import('@/lib/cbtAttemptClient');
+
+    const lastAck = {
+      responses: { q1: 'A' },
+      paletteStatus: { q1: 'answered' },
+    };
+
+    // Case 1: Pre-submit sync returns 422 expired -> submits only lastAck with same key
+    const submittedPayloads: Array<{ key: string | null; body: Record<string, unknown> }> = [];
+    const expiredSyncFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/sync')) {
+        return new Response(JSON.stringify({ error: 'Expired' }), { status: 422 });
+      }
+      submittedPayloads.push({
+        key: new Headers(init?.headers).get('Idempotency-Key'),
+        body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+      });
+      return new Response(JSON.stringify(mockState.submitResult), { status: 200 });
+    };
+
+    const expiredRes = await executeManualSubmitFlow({
+      attemptId: 'att-1',
+      sessionToken: 'tok-1',
+      idempotencyKey: 'fixed-idem-key',
+      expectedSyncVersion: 1,
+      pendingResponses: { q1: 'A', q2: 'B' },
+      pendingPaletteStatus: { q1: 'answered', q2: 'answered' },
+      lastAcknowledgedSnapshot: lastAck,
+      hasPendingChanges: true,
+      fetchImpl: expiredSyncFetch,
+    });
+
+    expect(expiredRes.kind).toBe('evaluated');
+    expect(submittedPayloads[0].key).toBe('fixed-idem-key');
+    expect(submittedPayloads[0].body.responses).toEqual(lastAck.responses);
+
+    // Case 2: Pre-submit sync returns 500 error -> returns retryable error without losing lastAck
+    const errorSyncFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: 'Transient error' }), { status: 500 });
+
+    const errRes = await executeManualSubmitFlow({
+      attemptId: 'att-1',
+      sessionToken: 'tok-1',
+      idempotencyKey: 'fixed-idem-key',
+      expectedSyncVersion: 1,
+      pendingResponses: { q1: 'A', q2: 'B' },
+      pendingPaletteStatus: { q1: 'answered', q2: 'answered' },
+      lastAcknowledgedSnapshot: lastAck,
+      hasPendingChanges: true,
+      fetchImpl: errorSyncFetch,
+    });
+
+    expect(errRes.kind).toBe('error');
+    expect(lastAck.responses).toEqual({ q1: 'A' });
+  });
 });

@@ -7,6 +7,7 @@ import {
   type StudentResponse,
 } from '@/src/domain/assessment';
 import {
+  AttemptExpiredError,
   AttemptOwnershipError,
   SessionConflictError,
   createAttempt,
@@ -132,9 +133,6 @@ export interface StartOrResumeAttemptTxInput {
   attemptId: string;
   activeSessionToken: string;
   durationMinutes: number;
-  createdAt: string;
-  startedAt: string;
-  expiresAt: string;
 }
 
 export interface SyncAttemptResponsesTxInput {
@@ -144,7 +142,6 @@ export interface SyncAttemptResponsesTxInput {
   expectedSyncVersion: number;
   responses: Record<string, string>;
   paletteStatus: Record<string, string>;
-  nowIso: string;
 }
 
 export interface SyncResponsesResult {
@@ -160,11 +157,9 @@ export interface FinalizeAttemptEvaluationTxInput {
   sessionToken?: string;
   idempotencyKey: string;
   requestHash: string;
-  submittedAt: string;
   submissionReason: SubmissionReason;
   responses: Record<string, string>;
   paletteStatus: Record<string, string>;
-  evaluatedAt: string;
   result: AssessmentResult;
   evaluationItems: EvaluationItemPersistenceInput[];
 }
@@ -375,9 +370,6 @@ export class AttemptSubmissionService {
       attemptId: started.attempt.id,
       activeSessionToken: started.attempt.activeSessionToken!,
       durationMinutes: paper.durationMinutes,
-      createdAt: started.attempt.createdAt,
-      startedAt: started.attempt.startedAt!,
-      expiresAt: started.attempt.expiresAt!,
     });
 
     return {
@@ -418,7 +410,6 @@ export class AttemptSubmissionService {
       );
     }
 
-    const currentNow = this.now();
     return this.repo.syncAttemptResponsesTx({
       attemptId,
       actorUserId,
@@ -426,7 +417,6 @@ export class AttemptSubmissionService {
       expectedSyncVersion: input.expectedSyncVersion,
       responses: sortRecordKeys(input.responses),
       paletteStatus: sortRecordKeys(input.paletteStatus),
-      nowIso: currentNow.toISOString(),
     });
   }
 
@@ -526,37 +516,60 @@ export class AttemptSubmissionService {
       authoritativeResponses = attempt.responses;
       authoritativePalette = attempt.paletteStatus;
     } else {
-      if (attempt.activeSessionToken !== null) {
-        submittedTransition = submitAttemptManually({
-          attempt: domainState,
-          actorUserId,
-          sessionToken: input.sessionToken ?? '',
-          submittedAt: currentNow,
-        });
-      } else {
-        if (input.sessionToken && input.sessionToken.trim().length > 0) {
-          throw new SessionConflictError('Attempt does not match expected session token.');
-        }
-        submittedTransition = submitAttemptManually({
-          attempt: { ...domainState, activeSessionToken: 'legacy-no-token' },
-          actorUserId,
-          sessionToken: 'legacy-no-token',
-          submittedAt: currentNow,
-        });
+      if (!attempt.activeSessionToken || attempt.activeSessionToken.trim().length === 0) {
+        throw new SessionConflictError('Attempt lacks a valid active session token.');
       }
+      submittedTransition = submitAttemptManually({
+        attempt: domainState,
+        actorUserId,
+        sessionToken: input.sessionToken ?? '',
+        submittedAt: currentNow,
+      });
       authoritativeResponses = sortRecordKeys(input.responses ?? attempt.responses);
       authoritativePalette = sortRecordKeys(input.paletteStatus ?? attempt.paletteStatus);
     }
 
-    return this.executeAtomicSubmitAndEvaluate({
-      submittedAttempt: submittedTransition.attempt,
-      actorUserId,
-      sessionToken: input.sessionToken,
-      idempotencyKey,
-      requestHash,
-      responses: authoritativeResponses,
-      paletteStatus: authoritativePalette,
-    });
+    try {
+      return await this.executeAtomicSubmitAndEvaluate({
+        submittedAttempt: submittedTransition.attempt,
+        actorUserId,
+        sessionToken: input.sessionToken,
+        idempotencyKey,
+        requestHash,
+        responses: authoritativeResponses,
+        paletteStatus: authoritativePalette,
+      });
+    } catch (err) {
+      // If DB authoritative clock crossed expires_at between pre-check and RPC,
+      // re-evaluate strictly using the DB's last acknowledged responses as TIME_EXPIRED.
+      if (!isExpired && err instanceof AttemptExpiredError) {
+        const refreshed = await this.repo.findAttemptById(attempt.id);
+        if (!refreshed) {
+          throw new AttemptNotFoundError('Attempt no longer exists.');
+        }
+        const expiredNow = this.now();
+        const refreshedExpiresMs = refreshed.expiresAt
+          ? Date.parse(refreshed.expiresAt)
+          : expiredNow.getTime();
+        const effectiveExpiryClock = new Date(Math.max(expiredNow.getTime(), refreshedExpiresMs));
+        const expiryTransition = submitAttemptOnExpiry({
+          attempt: toDomainAttemptState(refreshed),
+          now: effectiveExpiryClock,
+          actorUserId,
+          sessionToken: input.sessionToken,
+        });
+        return this.executeAtomicSubmitAndEvaluate({
+          submittedAttempt: expiryTransition.attempt,
+          actorUserId,
+          sessionToken: input.sessionToken,
+          idempotencyKey,
+          requestHash,
+          responses: refreshed.responses,
+          paletteStatus: refreshed.paletteStatus,
+        });
+      }
+      throw err;
+    }
   }
 
   private async handleAlreadyEvaluatedAttempt(
@@ -674,7 +687,7 @@ export class AttemptSubmissionService {
     const effectiveEvalDate =
       evaluatedAtDate.getTime() < submittedMs ? new Date(submittedMs) : evaluatedAtDate;
 
-    const evaluatedTransition = markAttemptEvaluated({
+    markAttemptEvaluated({
       attempt: params.submittedAttempt,
       evaluatedAt: effectiveEvalDate,
       actorUserId: params.actorUserId,
@@ -702,11 +715,9 @@ export class AttemptSubmissionService {
       sessionToken: params.sessionToken,
       idempotencyKey: params.idempotencyKey,
       requestHash: params.requestHash,
-      submittedAt: params.submittedAttempt.submittedAt!,
       submissionReason: params.submittedAttempt.submissionReason!,
       responses: params.responses,
       paletteStatus: params.paletteStatus,
-      evaluatedAt: evaluatedTransition.attempt.evaluatedAt!,
       result: assessmentResult,
       evaluationItems,
     });

@@ -1,6 +1,7 @@
 -- Migration: 003_transactional_attempt_lifecycle_rpcs.sql
 -- Description: Transactional RPCs for concurrency-safe attempt start/resume,
 --   monotonic versioned response synchronization, and atomic submission + evaluation persistence.
+--   All timestamps and deadline evaluations use PostgreSQL authoritative clock_timestamp().
 --   Preserves Stage A compatibility (Stage B RLS lockdown remains deferred).
 
 BEGIN;
@@ -9,15 +10,14 @@ SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '30s';
 
 -- ============================================================================
--- 1. Concurrency-safe start/resume active attempt transaction
+-- 1. Concurrency-safe start/resume active attempt transaction (DB clock)
 -- ============================================================================
 
 CREATE OR REPLACE FUNCTION public.start_or_resume_attempt_tx(
   p_user_id UUID,
   p_paper_identifier TEXT,
   p_new_attempt_id UUID,
-  p_new_session_token TEXT,
-  p_now TIMESTAMPTZ DEFAULT now()
+  p_new_session_token TEXT
 )
 RETURNS TABLE (
   attempt_id UUID,
@@ -37,17 +37,20 @@ SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
+  v_db_now TIMESTAMPTZ := clock_timestamp();
   v_paper RECORD;
   v_paper_found BOOLEAN := false;
   v_existing public.user_attempts%ROWTYPE;
   v_expires_at TIMESTAMPTZ;
+  v_session_token TEXT;
 BEGIN
   IF p_user_id IS NULL THEN
     RAISE EXCEPTION 'Authenticated user ID is required' USING ERRCODE = 'P0401';
   END IF;
 
-  IF NULLIF(btrim(p_new_session_token), '') IS NULL THEN
-    RAISE EXCEPTION 'Session token must be non-empty' USING ERRCODE = 'P0400';
+  v_session_token := NULLIF(btrim(p_new_session_token), '');
+  IF v_session_token IS NULL THEN
+    RAISE EXCEPTION 'active_session_token must be non-null and non-empty' USING ERRCODE = 'P0400';
   END IF;
 
   -- Resolve published test_paper either by UUID or via exam slug
@@ -94,13 +97,13 @@ BEGIN
 
   IF FOUND THEN
     IF v_existing.status = 'CREATED' THEN
-      v_expires_at := p_now + make_interval(mins => GREATEST(v_paper.duration_minutes, 1));
+      v_expires_at := v_db_now + make_interval(mins => GREATEST(v_paper.duration_minutes, 1));
       UPDATE public.user_attempts
       SET
         status = 'IN_PROGRESS',
-        started_at = p_now,
+        started_at = v_db_now,
         expires_at = v_expires_at,
-        active_session_token = p_new_session_token
+        active_session_token = v_session_token
       WHERE id = v_existing.id
       RETURNING * INTO v_existing;
     END IF;
@@ -120,7 +123,7 @@ BEGIN
     RETURN;
   END IF;
 
-  v_expires_at := p_now + make_interval(mins => GREATEST(v_paper.duration_minutes, 1));
+  v_expires_at := v_db_now + make_interval(mins => GREATEST(v_paper.duration_minutes, 1));
 
   INSERT INTO public.user_attempts (
     id,
@@ -143,16 +146,16 @@ BEGIN
     p_user_id,
     v_paper.id,
     'IN_PROGRESS',
-    p_now,
+    v_db_now,
     v_expires_at,
-    p_new_session_token,
+    v_session_token,
     '{}'::jsonb,
     '{}'::jsonb,
     0,
     0,
     v_paper.total_marks,
     false,
-    p_now
+    v_db_now
   )
   RETURNING * INTO v_existing;
 
@@ -172,7 +175,7 @@ END;
 $$;
 
 -- ============================================================================
--- 2. Monotonic versioned & deadline-enforced response synchronization
+-- 2. Monotonic versioned & DB-deadline-enforced response synchronization
 -- ============================================================================
 
 CREATE OR REPLACE FUNCTION public.sync_attempt_responses_tx(
@@ -181,8 +184,7 @@ CREATE OR REPLACE FUNCTION public.sync_attempt_responses_tx(
   p_session_token TEXT,
   p_expected_sync_version INT,
   p_responses JSONB,
-  p_palette_status JSONB,
-  p_now TIMESTAMPTZ DEFAULT now()
+  p_palette_status JSONB
 )
 RETURNS TABLE (
   attempt_id UUID,
@@ -195,7 +197,9 @@ SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
+  v_db_now TIMESTAMPTZ := clock_timestamp();
   v_attempt public.user_attempts%ROWTYPE;
+  v_caller_token TEXT := NULLIF(btrim(p_session_token), '');
 BEGIN
   SELECT * INTO v_attempt
   FROM public.user_attempts
@@ -215,12 +219,15 @@ BEGIN
       USING ERRCODE = 'P0409';
   END IF;
 
-  IF v_attempt.expires_at IS NOT NULL AND p_now >= v_attempt.expires_at THEN
+  IF v_attempt.expires_at IS NULL OR v_db_now >= v_attempt.expires_at THEN
     RAISE EXCEPTION 'Attempt deadline has expired' USING ERRCODE = 'P0422';
   END IF;
 
-  IF v_attempt.active_session_token IS NOT NULL
-     AND v_attempt.active_session_token IS DISTINCT FROM NULLIF(btrim(p_session_token), '') THEN
+  IF NULLIF(btrim(v_attempt.active_session_token), '') IS NULL THEN
+    RAISE EXCEPTION 'Attempt has no active session token' USING ERRCODE = 'P0409';
+  END IF;
+
+  IF v_caller_token IS NULL OR v_attempt.active_session_token IS DISTINCT FROM v_caller_token THEN
     RAISE EXCEPTION 'Attempt session token mismatch' USING ERRCODE = 'P0409';
   END IF;
 
@@ -243,13 +250,13 @@ BEGIN
   RETURN QUERY SELECT
     v_attempt.id,
     v_attempt.last_sync_version,
-    p_now,
+    v_db_now,
     v_attempt.expires_at;
 END;
 $$;
 
 -- ============================================================================
--- 3. Atomic submission, evaluation, items & attempt finalization RPC
+-- 3. Atomic submission, evaluation, items & attempt finalization RPC (DB clock)
 -- ============================================================================
 
 CREATE OR REPLACE FUNCTION public.finalize_attempt_submission_and_evaluation_tx(
@@ -258,11 +265,9 @@ CREATE OR REPLACE FUNCTION public.finalize_attempt_submission_and_evaluation_tx(
   p_session_token TEXT,
   p_idempotency_key TEXT,
   p_request_hash TEXT,
-  p_submitted_at TIMESTAMPTZ,
   p_submission_reason TEXT,
   p_responses JSONB,
   p_palette_status JSONB,
-  p_evaluated_at TIMESTAMPTZ,
   p_total_score NUMERIC,
   p_raw_score NUMERIC,
   p_max_score NUMERIC,
@@ -292,11 +297,20 @@ SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
+  v_db_now TIMESTAMPTZ := clock_timestamp();
   v_attempt public.user_attempts%ROWTYPE;
+  v_caller_token TEXT := NULLIF(btrim(p_session_token), '');
   v_eval_id UUID;
+  v_effective_responses JSONB;
+  v_effective_palette JSONB;
+  v_eval_at TIMESTAMPTZ;
 BEGIN
   IF NULLIF(btrim(p_idempotency_key), '') IS NULL OR NULLIF(btrim(p_request_hash), '') IS NULL THEN
     RAISE EXCEPTION 'idempotency_key and request_hash are required' USING ERRCODE = 'P0400';
+  END IF;
+
+  IF p_submission_reason IS NULL OR p_submission_reason NOT IN ('USER_SUBMITTED', 'TIME_EXPIRED') THEN
+    RAISE EXCEPTION 'Invalid submission_reason: %', p_submission_reason USING ERRCODE = 'P0400';
   END IF;
 
   SELECT * INTO v_attempt
@@ -351,30 +365,50 @@ BEGIN
     RETURN;
   END IF;
 
-  -- Transition IN_PROGRESS -> SUBMITTED inside the locked transaction
+  -- Validate and execute IN_PROGRESS -> SUBMITTED inside the locked transaction
   IF v_attempt.status = 'IN_PROGRESS' THEN
+    IF v_attempt.expires_at IS NULL THEN
+      RAISE EXCEPTION 'Attempt expires_at is missing' USING ERRCODE = 'P0422';
+    END IF;
+
     IF p_submission_reason = 'USER_SUBMITTED' THEN
-      IF v_attempt.expires_at IS NOT NULL AND p_submitted_at >= v_attempt.expires_at THEN
-        RAISE EXCEPTION 'Manual submission rejected at/after authoritative deadline'
+      IF NOT (v_db_now < v_attempt.expires_at) THEN
+        RAISE EXCEPTION 'Manual submission rejected at or after authoritative database deadline'
           USING ERRCODE = 'P0422';
       END IF;
-      IF v_attempt.active_session_token IS NOT NULL
-         AND v_attempt.active_session_token IS DISTINCT FROM NULLIF(btrim(p_session_token), '') THEN
+
+      IF NULLIF(btrim(v_attempt.active_session_token), '') IS NULL THEN
+        RAISE EXCEPTION 'Attempt has no active session token' USING ERRCODE = 'P0409';
+      END IF;
+
+      IF v_caller_token IS NULL OR v_attempt.active_session_token IS DISTINCT FROM v_caller_token THEN
         RAISE EXCEPTION 'Session token mismatch' USING ERRCODE = 'P0409';
       END IF;
+
+      v_effective_responses := COALESCE(p_responses, '{}'::jsonb);
+      v_effective_palette := COALESCE(p_palette_status, '{}'::jsonb);
+    ELSE
+      IF NOT (v_db_now >= v_attempt.expires_at) THEN
+        RAISE EXCEPTION 'Expiry submission rejected before authoritative database deadline'
+          USING ERRCODE = 'P0422';
+      END IF;
+
+      -- Zero grace period: evaluate strictly the last server-acknowledged response snapshot
+      v_effective_responses := COALESCE(v_attempt.responses, '{}'::jsonb);
+      v_effective_palette := COALESCE(v_attempt.palette_status, '{}'::jsonb);
     END IF;
 
     UPDATE public.user_attempts
     SET
       status = 'SUBMITTED',
-      submitted_at = p_submitted_at,
+      submitted_at = v_db_now,
       submission_reason = p_submission_reason,
       submit_idempotency_key = p_idempotency_key,
       submit_request_hash = p_request_hash,
-      responses = COALESCE(p_responses, '{}'::jsonb),
-      palette_status = COALESCE(p_palette_status, '{}'::jsonb),
+      responses = v_effective_responses,
+      palette_status = v_effective_palette,
       is_submitted = true,
-      completed_at = p_submitted_at
+      completed_at = v_db_now
     WHERE id = p_attempt_id
     RETURNING * INTO v_attempt;
   ELSIF v_attempt.status = 'SUBMITTED' THEN
@@ -392,6 +426,8 @@ BEGIN
     RAISE EXCEPTION 'Cannot submit attempt from status %', v_attempt.status
       USING ERRCODE = 'P0422';
   END IF;
+
+  v_eval_at := GREATEST(clock_timestamp(), v_attempt.submitted_at);
 
   -- Persist evaluation revision 1 + all evaluation items + final attempt status atomically.
   -- Any failure rolls back the entire transaction cleanly.
@@ -429,7 +465,7 @@ BEGIN
     p_unanswered_count,
     COALESCE(p_section_breakdown, '[]'::jsonb),
     p_actor_user_id,
-    p_evaluated_at
+    v_eval_at
   )
   RETURNING id INTO v_eval_id;
 
@@ -470,7 +506,7 @@ BEGIN
     status = 'EVALUATED',
     score = p_total_score,
     max_score = p_max_score,
-    evaluated_at = p_evaluated_at
+    evaluated_at = v_eval_at
   WHERE id = p_attempt_id
   RETURNING * INTO v_attempt;
 
@@ -490,18 +526,18 @@ END;
 $$;
 
 -- Restrict RPC execution strictly to server-side service_role
-REVOKE ALL ON FUNCTION public.start_or_resume_attempt_tx(UUID, TEXT, UUID, TEXT, TIMESTAMPTZ) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.start_or_resume_attempt_tx(UUID, TEXT, UUID, TEXT, TIMESTAMPTZ) TO service_role;
+REVOKE ALL ON FUNCTION public.start_or_resume_attempt_tx(UUID, TEXT, UUID, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.start_or_resume_attempt_tx(UUID, TEXT, UUID, TEXT) TO service_role;
 
-REVOKE ALL ON FUNCTION public.sync_attempt_responses_tx(UUID, UUID, TEXT, INT, JSONB, JSONB, TIMESTAMPTZ) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.sync_attempt_responses_tx(UUID, UUID, TEXT, INT, JSONB, JSONB, TIMESTAMPTZ) TO service_role;
+REVOKE ALL ON FUNCTION public.sync_attempt_responses_tx(UUID, UUID, TEXT, INT, JSONB, JSONB) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.sync_attempt_responses_tx(UUID, UUID, TEXT, INT, JSONB, JSONB) TO service_role;
 
 REVOKE ALL ON FUNCTION public.finalize_attempt_submission_and_evaluation_tx(
-  UUID, UUID, TEXT, TEXT, TEXT, TIMESTAMPTZ, TEXT, JSONB, JSONB, TIMESTAMPTZ,
+  UUID, UUID, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB,
   NUMERIC, NUMERIC, NUMERIC, NUMERIC, NUMERIC, INT, INT, INT, JSONB, JSONB
 ) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.finalize_attempt_submission_and_evaluation_tx(
-  UUID, UUID, TEXT, TEXT, TEXT, TIMESTAMPTZ, TEXT, JSONB, JSONB, TIMESTAMPTZ,
+  UUID, UUID, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB,
   NUMERIC, NUMERIC, NUMERIC, NUMERIC, NUMERIC, INT, INT, INT, JSONB, JSONB
 ) TO service_role;
 

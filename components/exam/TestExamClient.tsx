@@ -3,11 +3,13 @@
 import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { useCBT } from '@/hooks/useCBT';
 import {
+  executeExpirySubmitFlow,
+  executeManualSubmitFlow,
   startAttemptSession,
-  submitAttemptSession,
   submitDevDemoPaper,
   syncAttemptSession,
   type ClientAttemptSession,
+  type ResponseSnapshot,
 } from '@/lib/cbtAttemptClient';
 import TimerHeader from '@/components/exam/TimerHeader';
 import QuestionCard from '@/components/exam/QuestionCard';
@@ -63,6 +65,13 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
   const submitIdempotencyKeyRef = useRef<string | null>(null);
   const syncVersionRef = useRef<number>(0);
   const lastSyncedFingerprintRef = useRef<string>('');
+  const lastAcknowledgedSnapshotRef = useRef<ResponseSnapshot>({
+    responses: {},
+    paletteStatus: {},
+  });
+  const inFlightSyncPromiseRef = useRef<Promise<void> | null>(null);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSubmitTriggerRef = useRef<'manual' | 'expiry'>('manual');
   const syncInFlightRef = useRef<boolean>(false);
 
   const getOrCreateSubmitIdempotencyKey = useCallback(() => {
@@ -76,9 +85,9 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
   }, [paper.id]);
 
   // Reference to submit handler for auto-submit timer callback
-  const finalSubmitRef = useRef<() => void>(() => {});
+  const finalSubmitRef = useRef<(trigger?: 'manual' | 'expiry') => void>(() => {});
   const handleAutoSubmit = useCallback(() => {
-    finalSubmitRef.current();
+    finalSubmitRef.current('expiry');
   }, []);
 
   const {
@@ -127,10 +136,13 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
           setDemoUnavailableDb(false);
           setSyncNotice(null);
           syncVersionRef.current = outcome.session.lastSyncVersion;
-          lastSyncedFingerprintRef.current = JSON.stringify({
-            responses: outcome.session.responses,
-            paletteStatus: outcome.session.paletteStatus,
-          });
+          lastAcknowledgedSnapshotRef.current = {
+            responses: { ...outcome.session.responses },
+            paletteStatus: { ...outcome.session.paletteStatus },
+          };
+          lastSyncedFingerprintRef.current = JSON.stringify(
+            lastAcknowledgedSnapshotRef.current
+          );
           applyServerAttemptSnapshot({
             expiresAt: outcome.session.expiresAt,
             responses: outcome.session.responses,
@@ -162,62 +174,85 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
   // 2. Synchronize responses monotonically on meaningful changes & 15s heartbeat
   const flushSyncToServer = useCallback(
     async (forceHeartbeat = false) => {
-      if (!attemptSession || isSubmitted || syncInFlightRef.current) return;
+      if (!attemptSession || isSubmitted || isSubmitting || syncInFlightRef.current) return;
 
-      const fingerprint = JSON.stringify({ responses, paletteStatus });
+      const snapshot: ResponseSnapshot = {
+        responses: { ...responses },
+        paletteStatus: { ...paletteStatus },
+      };
+      const fingerprint = JSON.stringify(snapshot);
       if (!forceHeartbeat && fingerprint === lastSyncedFingerprintRef.current) {
         return;
       }
 
       syncInFlightRef.current = true;
-      try {
-        const outcome = await syncAttemptSession({
-          attemptId: attemptSession.attemptId,
-          sessionToken: attemptSession.activeSessionToken,
-          expectedSyncVersion: syncVersionRef.current,
-          responses,
-          paletteStatus,
-        });
+      const runPromise = (async () => {
+        try {
+          const outcome = await syncAttemptSession({
+            attemptId: attemptSession.attemptId,
+            sessionToken: attemptSession.activeSessionToken,
+            expectedSyncVersion: syncVersionRef.current,
+            responses: snapshot.responses,
+            paletteStatus: snapshot.paletteStatus,
+          });
 
-        if (outcome.kind === 'synced') {
-          syncVersionRef.current = outcome.lastSyncVersion;
-          lastSyncedFingerprintRef.current = fingerprint;
-          setSyncNotice(null);
-        } else if (outcome.kind === 'conflict') {
-          setSyncNotice(
-            'Session conflict: this attempt was updated from another tab or window. Reload to resume safely.'
-          );
-        } else if (outcome.kind === 'expired') {
-          setSyncNotice('Authoritative exam time expired. Finalizing submission...');
-          finalSubmitRef.current();
+          if (outcome.kind === 'synced') {
+            syncVersionRef.current = outcome.lastSyncVersion;
+            lastAcknowledgedSnapshotRef.current = snapshot;
+            lastSyncedFingerprintRef.current = fingerprint;
+            setSyncNotice(null);
+          } else if (outcome.kind === 'conflict') {
+            setSyncNotice(
+              'Session conflict: this attempt was updated from another tab or window. Reload to resume safely.'
+            );
+          } else if (outcome.kind === 'expired') {
+            setSyncNotice('Authoritative exam time expired. Finalizing submission...');
+            finalSubmitRef.current('expiry');
+          }
+        } catch {
+          // Retain local buffer & prior lastAcknowledgedSnapshot on transient network blip
+        } finally {
+          syncInFlightRef.current = false;
+          inFlightSyncPromiseRef.current = null;
         }
-      } catch {
-        // Retain local buffer on transient network blip; retry next change or heartbeat
-      } finally {
-        syncInFlightRef.current = false;
-      }
+      })();
+
+      inFlightSyncPromiseRef.current = runPromise;
+      await runPromise;
     },
-    [attemptSession, isSubmitted, responses, paletteStatus]
+    [attemptSession, isSubmitted, isSubmitting, responses, paletteStatus]
   );
 
   useEffect(() => {
-    if (!attemptSession || isSubmitted) return;
+    if (!attemptSession || isSubmitted || isSubmitting) return;
     const timeoutId = setTimeout(() => {
       void flushSyncToServer(false);
     }, 800);
-    return () => clearTimeout(timeoutId);
-  }, [attemptSession, isSubmitted, responses, paletteStatus, flushSyncToServer]);
+    debounceTimerRef.current = timeoutId;
+    return () => {
+      clearTimeout(timeoutId);
+      if (debounceTimerRef.current === timeoutId) {
+        debounceTimerRef.current = null;
+      }
+    };
+  }, [attemptSession, isSubmitted, isSubmitting, responses, paletteStatus, flushSyncToServer]);
 
   useEffect(() => {
-    if (!attemptSession || isSubmitted) return;
+    if (!attemptSession || isSubmitted || isSubmitting) return;
     const intervalId = setInterval(() => {
       void flushSyncToServer(true);
     }, 15000);
     return () => clearInterval(intervalId);
-  }, [attemptSession, isSubmitted, flushSyncToServer]);
+  }, [attemptSession, isSubmitted, isSubmitting, flushSyncToServer]);
 
   // 3. Final submission trigger via POST /api/attempts/[attemptId]/submit
-  const handleFinalSubmit = async () => {
+  const handleFinalSubmit = async (trigger: 'manual' | 'expiry' = 'manual') => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+
+    lastSubmitTriggerRef.current = trigger;
     setIsSubmitModalOpen(false);
     setIsSubmitting(true);
     setSubmitError(null);
@@ -226,13 +261,38 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
 
     try {
       if (attemptSession) {
-        const outcome = await submitAttemptSession({
-          attemptId: attemptSession.attemptId,
-          sessionToken: attemptSession.activeSessionToken,
-          idempotencyKey,
-          responses,
-          paletteStatus,
-        });
+        const currentFingerprint = JSON.stringify({ responses, paletteStatus });
+        const outcome =
+          trigger === 'expiry'
+            ? await executeExpirySubmitFlow({
+                attemptId: attemptSession.attemptId,
+                sessionToken: attemptSession.activeSessionToken,
+                idempotencyKey,
+                getLastAcknowledgedSnapshot: () => lastAcknowledgedSnapshotRef.current,
+                inFlightSyncPromise: inFlightSyncPromiseRef.current,
+              })
+            : await executeManualSubmitFlow({
+                attemptId: attemptSession.attemptId,
+                sessionToken: attemptSession.activeSessionToken,
+                idempotencyKey,
+                expectedSyncVersion: syncVersionRef.current,
+                pendingResponses: responses,
+                pendingPaletteStatus: paletteStatus,
+                lastAcknowledgedSnapshot: lastAcknowledgedSnapshotRef.current,
+                hasPendingChanges:
+                  currentFingerprint !== lastSyncedFingerprintRef.current,
+                inFlightSyncPromise: inFlightSyncPromiseRef.current,
+                getSyncVersion: () => syncVersionRef.current,
+                getHasPendingChanges: () =>
+                  JSON.stringify({ responses, paletteStatus }) !==
+                  lastSyncedFingerprintRef.current,
+                getLastAcknowledgedSnapshot: () => lastAcknowledgedSnapshotRef.current,
+                onSyncAcknowledged: (newVersion, ackSnapshot) => {
+                  syncVersionRef.current = newVersion;
+                  lastAcknowledgedSnapshotRef.current = ackSnapshot;
+                  lastSyncedFingerprintRef.current = JSON.stringify(ackSnapshot);
+                },
+              });
 
         if (outcome.kind === 'evaluated') {
           setServerResult(outcome.review);
@@ -278,9 +338,16 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
   });
 
   const handleRestartExam = useCallback(() => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
     submitIdempotencyKeyRef.current = null;
     syncVersionRef.current = 0;
     lastSyncedFingerprintRef.current = '';
+    lastAcknowledgedSnapshotRef.current = { responses: {}, paletteStatus: {} };
+    inFlightSyncPromiseRef.current = null;
+    lastSubmitTriggerRef.current = 'manual';
     setAttemptSession(null);
     setSyncNotice(null);
     setServerResult(null);
@@ -480,7 +547,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
           <span>{submitError}</span>
           <button
             type="button"
-            onClick={handleFinalSubmit}
+            onClick={() => void handleFinalSubmit(lastSubmitTriggerRef.current)}
             className="px-3 py-1 rounded-lg bg-white text-rose-700 font-semibold text-xs hover:bg-rose-50"
           >
             Retry Submit
@@ -573,7 +640,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
       <SubmitModal
         isOpen={isSubmitModalOpen}
         onClose={() => setIsSubmitModalOpen(false)}
-        onConfirm={handleFinalSubmit}
+        onConfirm={() => void handleFinalSubmit('manual')}
         stats={stats}
       />
     </div>

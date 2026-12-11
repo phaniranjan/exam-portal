@@ -64,7 +64,10 @@ function createFixtureQuestions(): StoredQuestionWithAnswerKey[] {
   ];
 }
 
-function makeInMemoryRepo(initialAttempts: StoredAttemptRecord[] = []) {
+function makeInMemoryRepo(
+  initialAttempts: StoredAttemptRecord[] = [],
+  nowClock: () => Date = () => new Date('2026-12-11T10:00:00.000Z')
+) {
   const paper = createFixturePaper();
   const questions = createFixtureQuestions();
   const attempts = new Map<string, StoredAttemptRecord>(
@@ -115,15 +118,20 @@ function makeInMemoryRepo(initialAttempts: StoredAttemptRecord[] = []) {
           return { resumed: true, attempt: a };
         }
       }
+      const nowDate = nowClock();
+      const nowIso = nowDate.toISOString();
+      const expiresAtIso = new Date(
+        nowDate.getTime() + input.durationMinutes * 60_000
+      ).toISOString();
       const created: StoredAttemptRecord = {
         id: input.attemptId,
         userId: input.userId,
         paperId: input.paperId,
         durationMinutes: input.durationMinutes,
         status: 'IN_PROGRESS',
-        createdAt: input.createdAt,
-        startedAt: input.startedAt,
-        expiresAt: input.expiresAt,
+        createdAt: nowIso,
+        startedAt: nowIso,
+        expiresAt: expiresAtIso,
         submittedAt: null,
         evaluatedAt: null,
         submissionReason: null,
@@ -142,6 +150,7 @@ function makeInMemoryRepo(initialAttempts: StoredAttemptRecord[] = []) {
       return { resumed: false, attempt: created };
     },
     async syncAttemptResponsesTx(input) {
+      const nowIso = nowClock().toISOString();
       const current = attempts.get(input.attemptId);
       if (!current) throw new Error('Attempt missing');
       if (current.userId !== input.actorUserId) {
@@ -150,13 +159,10 @@ function makeInMemoryRepo(initialAttempts: StoredAttemptRecord[] = []) {
       if (current.status !== 'IN_PROGRESS') {
         throw new AttemptAlreadyEvaluatedError('Not in progress');
       }
-      if (current.expiresAt && Date.parse(input.nowIso) >= Date.parse(current.expiresAt)) {
+      if (current.expiresAt && Date.parse(nowIso) >= Date.parse(current.expiresAt)) {
         throw new AttemptExpiredError('Attempt expired');
       }
-      if (
-        current.activeSessionToken &&
-        current.activeSessionToken !== input.sessionToken
-      ) {
+      if (!current.activeSessionToken || current.activeSessionToken !== input.sessionToken) {
         throw new SessionConflictError('Session mismatch');
       }
       if (input.expectedSyncVersion !== current.lastSyncVersion) {
@@ -172,7 +178,7 @@ function makeInMemoryRepo(initialAttempts: StoredAttemptRecord[] = []) {
       return {
         attemptId: updated.id,
         lastSyncVersion: updated.lastSyncVersion,
-        syncedAt: input.nowIso,
+        syncedAt: nowIso,
         expiresAt: updated.expiresAt!,
       };
     },
@@ -180,6 +186,7 @@ function makeInMemoryRepo(initialAttempts: StoredAttemptRecord[] = []) {
       return paperId === paper.id ? questions : [];
     },
     async finalizeAttemptSubmissionAndEvaluationTx(input) {
+      const dbNowIso = nowClock().toISOString();
       saveSubmitCalls += 1;
       const current = attempts.get(input.attemptId);
       if (!current) {
@@ -197,12 +204,30 @@ function makeInMemoryRepo(initialAttempts: StoredAttemptRecord[] = []) {
         }
         return { outcome: 'REPLAY_EVALUATED', attempt: current };
       }
+      if (current.expiresAt) {
+        const dbNowMs = Date.parse(dbNowIso);
+        const expiresMs = Date.parse(current.expiresAt);
+        if (input.submissionReason === 'USER_SUBMITTED' && dbNowMs >= expiresMs) {
+          throw new AttemptExpiredError('DB deadline expired');
+        }
+        if (input.submissionReason === 'TIME_EXPIRED' && dbNowMs < expiresMs) {
+          throw new AttemptExpiredError('Cannot expire before deadline');
+        }
+      }
+      if (input.submissionReason === 'USER_SUBMITTED') {
+        if (!current.activeSessionToken || current.activeSessionToken !== input.sessionToken) {
+          throw new SessionConflictError('Session mismatch');
+        }
+      }
       if (failNextEvalItemInsert) {
         failNextEvalItemInsert = false;
-        // Simulates PostgreSQL atomic transaction rollback: neither SUBMITTED nor evaluations persist
         throw new Error('Simulated evaluation-item insert FK failure');
       }
       saveEvalCalls += 1;
+      const effectiveResponses =
+        input.submissionReason === 'TIME_EXPIRED' ? current.responses : input.responses;
+      const effectivePalette =
+        input.submissionReason === 'TIME_EXPIRED' ? current.paletteStatus : input.paletteStatus;
       const evalId = `eval-${input.attemptId}-rev1`;
       evaluations.set(input.attemptId, {
         id: evalId,
@@ -222,7 +247,7 @@ function makeInMemoryRepo(initialAttempts: StoredAttemptRecord[] = []) {
         unanswered_count: input.result.unansweredCount,
         section_breakdown: input.result.sectionSummaries as unknown as Json,
         triggered_by: input.actorUserId,
-        evaluated_at: input.evaluatedAt,
+        evaluated_at: dbNowIso,
         items: input.evaluationItems.map((item, idx) => ({
           id: `item-${idx}`,
           evaluation_id: evalId,
@@ -234,24 +259,24 @@ function makeInMemoryRepo(initialAttempts: StoredAttemptRecord[] = []) {
           is_correct: item.isCorrect,
           marks_awarded: item.marksAwarded,
           max_marks: item.maxMarks,
-          created_at: input.evaluatedAt,
+          created_at: dbNowIso,
         })),
       });
 
       const finalized: StoredAttemptRecord = {
         ...current,
         status: 'EVALUATED',
-        submittedAt: input.submittedAt,
+        submittedAt: dbNowIso,
         submissionReason: input.submissionReason,
         submitIdempotencyKey: input.idempotencyKey,
         submitRequestHash: input.requestHash,
-        responses: { ...input.responses },
-        paletteStatus: { ...input.paletteStatus },
+        responses: { ...effectiveResponses },
+        paletteStatus: { ...effectivePalette },
         isSubmitted: true,
-        completedAt: input.submittedAt,
+        completedAt: dbNowIso,
         score: input.result.totalScore,
         maxScore: input.result.maxScore,
-        evaluatedAt: input.evaluatedAt,
+        evaluatedAt: dbNowIso,
       };
       attempts.set(finalized.id, finalized);
       return { outcome: 'EVALUATED', attempt: finalized };
@@ -458,9 +483,10 @@ describe('AttemptSubmissionService (PR #6)', () => {
       completedAt: null,
     };
 
-    const { repo, attempts, evaluations } = makeInMemoryRepo([activeAttempt]);
+    const testClock = () => new Date('2026-12-11T10:03:00.000Z');
+    const { repo, attempts, evaluations } = makeInMemoryRepo([activeAttempt], testClock);
     const service = new AttemptSubmissionService(repo, {
-      now: () => new Date('2026-12-11T10:03:00.000Z'),
+      now: testClock,
     });
 
     const review = await service.submitAndEvaluateAttempt({
@@ -521,10 +547,11 @@ describe('AttemptSubmissionService (PR #6)', () => {
       completedAt: null,
     };
 
-    const { repo, attempts } = makeInMemoryRepo([activeAttempt]);
+    // Exact deadline boundary (now === expiresAt): zero grace period
+    const expiryClock = () => new Date('2026-12-11T10:25:00.000Z');
+    const { repo, attempts } = makeInMemoryRepo([activeAttempt], expiryClock);
     const service = new AttemptSubmissionService(repo, {
-      // Exact deadline boundary (now === expiresAt): zero grace period
-      now: () => new Date('2026-12-11T10:25:00.000Z'),
+      now: expiryClock,
     });
 
     const review = await service.submitAndEvaluateAttempt({
@@ -633,9 +660,50 @@ describe('AttemptSubmissionService (PR #6)', () => {
     expect(() => assertNoAnswerKeyLeak(started)).not.toThrow();
   });
 
+  it('explicitly rejects null/empty activeSessionToken on manual submission instead of bypassing validation', async () => {
+    const nullTokenAttempt: StoredAttemptRecord = {
+      id: 'att-null-token',
+      userId: 'user-1',
+      paperId: 'b0000000-0000-0000-0000-000000000001',
+      durationMinutes: 25,
+      status: 'IN_PROGRESS',
+      createdAt: '2026-12-11T10:00:00.000Z',
+      startedAt: '2026-12-11T10:00:00.000Z',
+      expiresAt: '2026-12-11T10:25:00.000Z',
+      submittedAt: null,
+      evaluatedAt: null,
+      submissionReason: null,
+      activeSessionToken: null,
+      submitIdempotencyKey: null,
+      submitRequestHash: null,
+      responses: {},
+      paletteStatus: {},
+      lastSyncVersion: 0,
+      score: 0,
+      maxScore: 0,
+      isSubmitted: false,
+      completedAt: null,
+    };
+
+    const { repo } = makeInMemoryRepo([nullTokenAttempt]);
+    const service = new AttemptSubmissionService(repo, {
+      now: () => new Date('2026-12-11T10:05:00.000Z'),
+    });
+
+    await expect(
+      service.submitAndEvaluateAttempt({
+        attemptId: 'att-null-token',
+        actorUserId: 'user-1',
+        sessionToken: '',
+        idempotencyKey: 'idem-null',
+        responses: {},
+      })
+    ).rejects.toThrow(SessionConflictError);
+  });
+
   it('synchronizes responses with monotonic versions and rejects stale versions, bad sessions, non-owners, and late syncs', async () => {
     let clock = new Date('2026-12-11T10:00:00.000Z');
-    const { repo, attempts } = makeInMemoryRepo();
+    const { repo, attempts } = makeInMemoryRepo([], () => clock);
     const service = new AttemptSubmissionService(repo, { now: () => clock });
 
     const started = await service.startOrResumeAttempt({

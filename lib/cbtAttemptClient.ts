@@ -41,6 +41,37 @@ export type SubmitAttemptOutcome =
   | { kind: 'unauthenticated'; message: string }
   | { kind: 'error'; status: number; message: string };
 
+export interface ResponseSnapshot {
+  responses: Record<string, string>;
+  paletteStatus: Record<string, string>;
+}
+
+export interface ManualSubmitFlowInput {
+  attemptId: string;
+  sessionToken: string;
+  idempotencyKey: string;
+  expectedSyncVersion: number;
+  pendingResponses: Record<string, string>;
+  pendingPaletteStatus: Record<string, string>;
+  lastAcknowledgedSnapshot: ResponseSnapshot;
+  hasPendingChanges: boolean;
+  inFlightSyncPromise?: Promise<unknown> | null;
+  getSyncVersion?: () => number;
+  getHasPendingChanges?: () => boolean;
+  getLastAcknowledgedSnapshot?: () => ResponseSnapshot;
+  onSyncAcknowledged?: (newVersion: number, snapshot: ResponseSnapshot) => void;
+  fetchImpl?: typeof fetch;
+}
+
+export interface ExpirySubmitFlowInput {
+  attemptId: string;
+  sessionToken: string;
+  idempotencyKey: string;
+  getLastAcknowledgedSnapshot: () => ResponseSnapshot;
+  inFlightSyncPromise?: Promise<unknown> | null;
+  fetchImpl?: typeof fetch;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -307,4 +338,109 @@ export async function submitDevDemoPaper(
   }
 
   return { kind: 'evaluated', review: validated };
+}
+
+
+/**
+ * Coordinates manual submission so it cannot race with an in-flight sync:
+ * 1) waits for any active sync request to settle,
+ * 2) flushes remaining local edits and waits for server acknowledgement,
+ * 3) if deadline expired during flush, falls back cleanly to submitting ONLY
+ *    the last server-acknowledged snapshot.
+ */
+export async function executeManualSubmitFlow(
+  input: ManualSubmitFlowInput
+): Promise<SubmitAttemptOutcome> {
+  const fetchFn = input.fetchImpl ?? fetch;
+
+  if (input.inFlightSyncPromise) {
+    try {
+      await input.inFlightSyncPromise;
+    } catch {
+      // Previous transient sync failure leaves lastAcknowledgedSnapshot intact
+    }
+  }
+
+  const syncVersion = input.getSyncVersion?.() ?? input.expectedSyncVersion;
+  const stillPending = input.getHasPendingChanges?.() ?? input.hasPendingChanges;
+  const lastAck = input.getLastAcknowledgedSnapshot?.() ?? input.lastAcknowledgedSnapshot;
+
+  let snapshotToSubmit: ResponseSnapshot = lastAck;
+
+  if (stillPending) {
+    const pendingSnapshot: ResponseSnapshot = {
+      responses: input.pendingResponses,
+      paletteStatus: input.pendingPaletteStatus,
+    };
+    const syncOutcome = await syncAttemptSession(
+      {
+        attemptId: input.attemptId,
+        sessionToken: input.sessionToken,
+        expectedSyncVersion: syncVersion,
+        responses: pendingSnapshot.responses,
+        paletteStatus: pendingSnapshot.paletteStatus,
+      },
+      fetchFn
+    );
+
+    if (syncOutcome.kind === 'synced') {
+      input.onSyncAcknowledged?.(syncOutcome.lastSyncVersion, pendingSnapshot);
+      snapshotToSubmit = pendingSnapshot;
+    } else if (syncOutcome.kind === 'expired') {
+      snapshotToSubmit = lastAck;
+    } else if (syncOutcome.kind === 'conflict') {
+      return { kind: 'conflict', message: syncOutcome.message };
+    } else if (syncOutcome.kind === 'unauthenticated') {
+      return { kind: 'unauthenticated', message: syncOutcome.message };
+    } else {
+      return {
+        kind: 'error',
+        status: syncOutcome.status,
+        message:
+          'Could not synchronize your latest answers before submitting. Your answers remain saved locally; please retry.',
+      };
+    }
+  }
+
+  return submitAttemptSession(
+    {
+      attemptId: input.attemptId,
+      sessionToken: input.sessionToken,
+      idempotencyKey: input.idempotencyKey,
+      responses: snapshotToSubmit.responses,
+      paletteStatus: snapshotToSubmit.paletteStatus,
+    },
+    fetchFn
+  );
+}
+
+/**
+ * Coordinates expiry submission so unacknowledged local edits are never flushed
+ * at or after deadline; waits for any in-flight sync to settle and submits only
+ * the last server-acknowledged snapshot.
+ */
+export async function executeExpirySubmitFlow(
+  input: ExpirySubmitFlowInput
+): Promise<SubmitAttemptOutcome> {
+  const fetchFn = input.fetchImpl ?? fetch;
+
+  if (input.inFlightSyncPromise) {
+    try {
+      await input.inFlightSyncPromise;
+    } catch {
+      // Preserve last server-acknowledged snapshot on failed/rejected in-flight sync
+    }
+  }
+
+  const lastAck = input.getLastAcknowledgedSnapshot();
+  return submitAttemptSession(
+    {
+      attemptId: input.attemptId,
+      sessionToken: input.sessionToken,
+      idempotencyKey: input.idempotencyKey,
+      responses: lastAck.responses,
+      paletteStatus: lastAck.paletteStatus,
+    },
+    fetchFn
+  );
 }

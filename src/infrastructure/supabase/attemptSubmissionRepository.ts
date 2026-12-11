@@ -68,7 +68,7 @@ const EVALUATION_COLUMNS =
   'id, attempt_id, total_score, max_score, percentage, correct_count, incorrect_count, unanswered_count, evaluated_at';
 
 const EVALUATION_ITEM_COLUMNS =
-  'question_id, answer_key_id, selected_option, is_correct, marks_awarded';
+  'question_id, answer_key_id, answer_key_revision, selected_option, is_correct, marks_awarded';
 
 function mapAttemptRow(
   row: Record<string, unknown>,
@@ -307,7 +307,6 @@ export function createSupabaseAttemptSubmissionRepository(
         p_paper_identifier: input.paperIdentifier,
         p_new_attempt_id: input.attemptId,
         p_new_session_token: input.activeSessionToken,
-        p_now: input.startedAt,
       });
 
       if (error) {
@@ -365,7 +364,6 @@ export function createSupabaseAttemptSubmissionRepository(
         p_expected_sync_version: input.expectedSyncVersion,
         p_responses: input.responses,
         p_palette_status: input.paletteStatus,
-        p_now: input.nowIso,
       });
 
       if (error) {
@@ -465,11 +463,9 @@ export function createSupabaseAttemptSubmissionRepository(
           p_session_token: input.sessionToken ?? '',
           p_idempotency_key: input.idempotencyKey,
           p_request_hash: input.requestHash,
-          p_submitted_at: input.submittedAt,
           p_submission_reason: input.submissionReason,
           p_responses: input.responses,
           p_palette_status: input.paletteStatus,
-          p_evaluated_at: input.evaluatedAt,
           p_total_score: input.result.totalScore,
           p_raw_score: input.result.rawScore,
           p_max_score: input.result.maxScore,
@@ -532,53 +528,95 @@ export function createSupabaseAttemptSubmissionRepository(
         throw new Error(`Failed to load attempt evaluation items: ${itemsErr.message}`);
       }
 
-      const questionsWithKeys = await this.listPaperQuestionsWithCurrentAnswerKeys(
-        attempt.paperId
-      );
+      const { data: questionsData, error: qError } = await client
+        .from('questions')
+        .select(PUBLIC_QUESTION_COLUMNS)
+        .eq('paper_id', attempt.paperId)
+        .order('question_number', { ascending: true });
+
+      if (qError) {
+        throw new Error(`Failed to load paper questions for review: ${qError.message}`);
+      }
+
+      const questionById = new Map<string, Record<string, unknown>>();
+      for (const qRow of (questionsData ?? []) as unknown as Array<Record<string, unknown>>) {
+        questionById.set(String(qRow.id), qRow);
+      }
 
       const itemRows = (itemsData ?? []) as unknown as Array<Record<string, unknown>>;
-      const itemsByQuestionId = new Map(
-        itemRows.map((item) => [String(item.question_id), item])
+      const keyIds = Array.from(
+        new Set(itemRows.map((item) => String(item.answer_key_id)).filter((id) => id.length > 0))
       );
 
-      const keyIds = itemRows
-        .map((item) => String(item.answer_key_id))
-        .filter((id) => UUID_REGEX.test(id));
       const keyDetailsById = new Map<
         string,
-        { correct_option: string; explanation: string | null }
+        {
+          question_id: string;
+          revision_number: number;
+          correct_option: string;
+          explanation: string | null;
+        }
       >();
 
       if (keyIds.length > 0) {
-        const { data: exactKeys } = await client
+        const { data: exactKeys, error: exactKeysErr } = await client
           .from('question_answer_keys')
-          .select('id, correct_option, explanation')
+          .select('id, question_id, revision_number, correct_option, explanation')
           .in('id', keyIds);
+
+        if (exactKeysErr) {
+          throw new Error(
+            `Failed to load historical answer-key revisions: ${exactKeysErr.message}`
+          );
+        }
+
         for (const k of (exactKeys ?? []) as unknown as Array<Record<string, unknown>>) {
           keyDetailsById.set(String(k.id), {
+            question_id: String(k.question_id),
+            revision_number: Number(k.revision_number),
             correct_option: String(k.correct_option),
             explanation: k.explanation ? String(k.explanation) : null,
           });
         }
       }
 
-      const answerKey: EvaluatedQuestionReview[] = questionsWithKeys.map((q) => {
-        const evalItem = itemsByQuestionId.get(q.id);
-        const pinnedKey = evalItem
-          ? keyDetailsById.get(String(evalItem.answer_key_id))
-          : undefined;
-        return {
-          questionId: q.id,
-          questionNumber: q.questionNumber,
-          section: q.section,
-          questionText: q.questionText,
-          userOption: evalItem?.selected_option ? String(evalItem.selected_option) : null,
-          correctOption: pinnedKey?.correct_option ?? q.correctOption,
-          isCorrect: Boolean(evalItem?.is_correct ?? false),
-          marks: Number(evalItem?.marks_awarded ?? 0),
-          explanation: pinnedKey?.explanation ?? q.explanation,
-        };
-      });
+      const answerKey: EvaluatedQuestionReview[] = itemRows
+        .map((evalItem) => {
+          const questionId = String(evalItem.question_id);
+          const answerKeyId = String(evalItem.answer_key_id);
+          const expectedRevision = Number(evalItem.answer_key_revision);
+
+          const questionRow = questionById.get(questionId);
+          if (!questionRow) {
+            throw new Error(
+              `Evaluation item references missing question "${questionId}" on paper "${attempt.paperId}".`
+            );
+          }
+
+          const pinnedKey = keyDetailsById.get(answerKeyId);
+          if (
+            !pinnedKey ||
+            pinnedKey.question_id !== questionId ||
+            pinnedKey.revision_number !== expectedRevision
+          ) {
+            throw new Error(
+              `Historical answer-key revision "${answerKeyId}" (rev ${expectedRevision}) could not be loaded for question "${questionId}".`
+            );
+          }
+
+          return {
+            questionId,
+            questionNumber: Number(questionRow.question_number),
+            section: String(questionRow.section),
+            questionText: String(questionRow.question_text),
+            userOption: evalItem.selected_option ? String(evalItem.selected_option) : null,
+            correctOption: pinnedKey.correct_option,
+            isCorrect: Boolean(evalItem.is_correct),
+            marks: Number(evalItem.marks_awarded ?? 0),
+            explanation: pinnedKey.explanation,
+          };
+        })
+        .sort((a, b) => a.questionNumber - b.questionNumber);
 
       const startMs = attempt.startedAt ? Date.parse(attempt.startedAt) : 0;
       const submitMs = attempt.submittedAt ? Date.parse(attempt.submittedAt) : 0;

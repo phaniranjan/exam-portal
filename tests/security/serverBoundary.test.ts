@@ -228,7 +228,8 @@ describe('Module dependency graph and RSC boundary verification', () => {
     );
     expect(testClientSrc).toContain('startAttemptSession');
     expect(testClientSrc).toContain('syncAttemptSession');
-    expect(testClientSrc).toContain('submitAttemptSession');
+    expect(testClientSrc).toContain('executeManualSubmitFlow');
+    expect(testClientSrc).toContain('executeExpirySubmitFlow');
     expect(testClientSrc).not.toContain('localResultSummary');
     expect(testClientSrc).not.toContain('correct_option');
     expect(testClientSrc).not.toContain('startedAt');
@@ -239,6 +240,7 @@ describe('Module dependency graph and RSC boundary verification', () => {
       'utf8'
     );
     expect(cbtClientSrc).toContain('parseEvaluatedAttemptReview');
+    expect(cbtClientSrc).toContain('submitAttemptSession');
 
     const serverFilesToGuard = [
       'lib/authServer.ts',

@@ -27,6 +27,18 @@ describe('Phase 1 PR 6 migration 003 transactional RPC verification', () => {
       /CREATE OR REPLACE FUNCTION public\.finalize_attempt_submission_and_evaluation_tx/i
     );
 
+    // Database-authoritative time only: no caller timestamp parameters allowed
+    expect(sql).not.toMatch(/\bp_now\b/i);
+    expect(sql).not.toMatch(/\bp_submitted_at\b/i);
+    expect(sql).not.toMatch(/\bp_evaluated_at\b/i);
+    expect(sql).toMatch(/clock_timestamp\(\)/i);
+
+    // Explicit session token, reason, and deadline validation
+    expect(sql).toMatch(/p_submission_reason NOT IN \('USER_SUBMITTED', 'TIME_EXPIRED'\)/i);
+    expect(sql).toMatch(/v_db_now < v_attempt\.expires_at/i);
+    expect(sql).toMatch(/v_db_now >= v_attempt\.expires_at/i);
+    expect(sql).toMatch(/NULLIF\(btrim\(v_attempt\.active_session_token\), ''\) IS NULL/i);
+
     // Concurrency & security hygiene
     expect(sql).toMatch(/pg_advisory_xact_lock/i);
     expect(sql).toMatch(/FOR UPDATE/i);
