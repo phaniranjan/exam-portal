@@ -7,11 +7,12 @@ import QuestionCard from '@/components/exam/QuestionCard';
 import QuestionPalette from '@/components/exam/QuestionPalette';
 import SubmitModal from '@/components/exam/SubmitModal';
 import MathText from '@/components/exam/MathText';
-import type {
-  EvaluatedAttemptReview,
-  PublicPassage,
-  PublicQuestion,
-  PublicTestPaper,
+import {
+  parseEvaluatedAttemptReview,
+  type EvaluatedAttemptReview,
+  type PublicPassage,
+  type PublicQuestion,
+  type PublicTestPaper,
 } from '@/src/application/dto/exam';
 import {
   Trophy,
@@ -108,8 +109,13 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
       });
 
       if (res.ok) {
-        const data: EvaluatedAttemptReview = await res.json();
-        setServerResult(data);
+        const rawPayload: unknown = await res.json();
+        const validated = parseEvaluatedAttemptReview(rawPayload);
+        if (!validated) {
+          setSubmitError('Server returned an invalid or incomplete evaluation response. Please try again.');
+          return;
+        }
+        setServerResult(validated);
         submitExam();
       } else {
         setSubmitError('Unable to evaluate test on the server. Please try submitting again.');
@@ -194,6 +200,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     }
 
     const timeFormatted = `${Math.floor(serverResult.timeTakenSeconds / 60)}m ${serverResult.timeTakenSeconds % 60}s`;
+    const isDemoUnpersisted = serverResult.attemptId.startsWith('mock-attempt-');
 
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950 py-10 px-4 sm:px-6 lg:px-8">
@@ -207,7 +214,11 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
             <div>
               <div className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 text-xs font-semibold mb-2">
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>Test Completed & Evaluated</span>
+                <span>
+                  {isDemoUnpersisted
+                    ? 'Demo Score Summary (Not Persisted)'
+                    : 'Test Completed & Evaluated'}
+                </span>
               </div>
               <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-slate-100 mt-1">
                 {paper.title}

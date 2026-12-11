@@ -5,12 +5,13 @@ import {
   PUBLIC_PASSAGE_COLUMNS,
   PUBLIC_QUESTION_COLUMNS,
   PUBLIC_TEST_PAPER_COLUMNS,
-  assertNoAnswerKeyLeak,
 } from '@/src/application/dto/exam';
+import { assertNoAnswerKeyLeak } from '@/src/application/dto/serverAssertions';
 import { mockQuestions } from '@/lib/mockData';
 
 const mockSelectCalls: Array<{ table: string; columns: string }> = [];
 let mockServerConfigured = false;
+let mockDbError: { message: string } | null = null;
 let mockDbRows: {
   exam: Record<string, unknown> | null;
   paper: Record<string, unknown> | null;
@@ -41,11 +42,16 @@ function makeQueryBuilder(table: string) {
       return builder;
     },
     maybeSingle: async () => {
+      if (mockDbError) return { data: null, error: mockDbError };
       if (table === 'exams') return { data: mockDbRows.exam, error: null };
       if (table === 'test_papers') return { data: mockDbRows.paper, error: null };
       return { data: null, error: null };
     },
-    then(resolve: (value: { data: Array<Record<string, unknown>>; error: null }) => void) {
+    then(resolve: (value: { data: Array<Record<string, unknown>> | null; error: { message: string } | null }) => void) {
+      if (mockDbError) {
+        resolve({ data: null, error: mockDbError });
+        return;
+      }
       if (table === 'passages') {
         resolve({ data: mockDbRows.passages, error: null });
       } else if (table === 'questions') {
@@ -70,10 +76,14 @@ vi.mock('@/lib/supabaseServer', () => ({
       : null,
 }));
 
-describe('examService safe DTO boundary', () => {
+describe('examService safe DTO and fail-closed boundary', () => {
+  const originalNodeEnv = process.env.NODE_ENV;
+  const originalDemoFlag = process.env.ALLOW_UNAUTHENTICATED_DEMO;
+
   beforeEach(() => {
     mockSelectCalls.length = 0;
     mockServerConfigured = false;
+    mockDbError = null;
     mockDbRows = {
       exam: null,
       paper: null,
@@ -81,22 +91,35 @@ describe('examService safe DTO boundary', () => {
       passages: [],
       questions: [],
     };
+    vi.stubEnv('NODE_ENV', 'test');
+    delete process.env.ALLOW_UNAUTHENTICATED_DEMO;
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
+    if (originalNodeEnv !== undefined) {
+      vi.stubEnv('NODE_ENV', originalNodeEnv);
+    }
+    if (originalDemoFlag !== undefined) {
+      process.env.ALLOW_UNAUTHENTICATED_DEMO = originalDemoFlag;
+    } else {
+      delete process.env.ALLOW_UNAUTHENTICATED_DEMO;
+    }
     vi.clearAllMocks();
   });
 
-  it('returns public-only DTOs without answer keys or explanations when Supabase is unconfigured', async () => {
+  it('serves stripped public mock DTOs only when non-production AND ALLOW_UNAUTHENTICATED_DEMO=true', async () => {
+    process.env.ALLOW_UNAUTHENTICATED_DEMO = 'true';
     const { getTestPaperBySlug, getPublishedPapers } = await import('@/lib/examService');
 
     const bundle = await getTestPaperBySlug('aissee-2024-class-6');
     const papers = await getPublishedPapers();
 
-    expect(bundle.questions).toHaveLength(mockQuestions.length);
+    expect(bundle).not.toBeNull();
+    expect(bundle?.questions).toHaveLength(mockQuestions.length);
     expect(papers.length).toBeGreaterThan(0);
 
-    for (const q of bundle.questions) {
+    for (const q of bundle?.questions ?? []) {
       expect('correct_option' in q).toBe(false);
       expect('explanation' in q).toBe(false);
     }
@@ -106,6 +129,51 @@ describe('examService safe DTO boundary', () => {
     expect(serialized).not.toContain('explanation');
     expect(serialized).not.toContain(mockQuestions[0].explanation as string);
     expect(() => assertNoAnswerKeyLeak(bundle)).not.toThrow();
+  });
+
+  it('fails closed in production when Supabase is unconfigured even if ALLOW_UNAUTHENTICATED_DEMO=true', async () => {
+    vi.stubEnv('NODE_ENV', 'production');
+    process.env.ALLOW_UNAUTHENTICATED_DEMO = 'true';
+    mockServerConfigured = false;
+
+    const { ExamCatalogError, getPublishedPapers, getTestPaperBySlug } = await import(
+      '@/lib/examService'
+    );
+
+    await expect(getTestPaperBySlug('aissee-2024-class-6')).rejects.toThrow(ExamCatalogError);
+    await expect(getPublishedPapers()).rejects.toThrow(ExamCatalogError);
+  });
+
+  it('fails closed in non-production when ALLOW_UNAUTHENTICATED_DEMO is not explicitly true', async () => {
+    vi.stubEnv('NODE_ENV', 'development');
+    delete process.env.ALLOW_UNAUTHENTICATED_DEMO;
+    mockServerConfigured = false;
+
+    const { ExamCatalogError, getPublishedPapers, getTestPaperBySlug } = await import(
+      '@/lib/examService'
+    );
+
+    await expect(getTestPaperBySlug('aissee-2024-class-6')).rejects.toThrow(ExamCatalogError);
+    await expect(getPublishedPapers()).rejects.toThrow(ExamCatalogError);
+  });
+
+  it('fails closed in production when database queries fail or return missing paper/questions', async () => {
+    vi.stubEnv('NODE_ENV', 'production');
+    process.env.ALLOW_UNAUTHENTICATED_DEMO = 'true';
+    mockServerConfigured = true;
+
+    const { ExamCatalogError, getPublishedPapers, getTestPaperBySlug } = await import(
+      '@/lib/examService'
+    );
+
+    // 1. Missing paper in DB -> returns null / empty list (never mock fallback)
+    await expect(getTestPaperBySlug('aissee-2024-class-6')).resolves.toBeNull();
+    await expect(getPublishedPapers()).resolves.toEqual([]);
+
+    // 2. DB query failure -> throws ExamCatalogError (never mock fallback)
+    mockDbError = { message: 'connection refused' };
+    await expect(getTestPaperBySlug('aissee-2024-class-6')).rejects.toThrow(ExamCatalogError);
+    await expect(getPublishedPapers()).rejects.toThrow(ExamCatalogError);
   });
 
   it('selects explicit safe columns instead of * and strips unexpected keys returned by DB', async () => {
@@ -166,7 +234,7 @@ describe('examService safe DTO boundary', () => {
           marks: 3,
           negative_marks: 0,
           created_at: '2026-01-01T00:00:00.000Z',
-          // Simulated unexpected leak from unhardened driver/mock: must still be stripped
+          // Simulated unexpected leak: stripped before returning
           correct_option: 'B',
           explanation: 'Hidden server explanation',
         },
@@ -194,9 +262,10 @@ describe('examService safe DTO boundary', () => {
       }
     }
 
-    expect(bundle.questions).toHaveLength(1);
-    expect('correct_option' in bundle.questions[0]).toBe(false);
-    expect('explanation' in bundle.questions[0]).toBe(false);
+    expect(bundle).not.toBeNull();
+    expect(bundle?.questions).toHaveLength(1);
+    expect('correct_option' in (bundle?.questions[0] ?? {})).toBe(false);
+    expect('explanation' in (bundle?.questions[0] ?? {})).toBe(false);
     expect(() => assertNoAnswerKeyLeak(bundle)).not.toThrow();
   });
 });

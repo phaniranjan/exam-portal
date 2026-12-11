@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import ts from 'typescript';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('server-only', () => ({}));
 import {
@@ -24,6 +25,77 @@ function collectSourceFiles(dir: string): string[] {
     }
   }
   return files;
+}
+
+function resolveImportTarget(fromFile: string, specifier: string): string | null {
+  let base: string | null = null;
+  if (specifier.startsWith('@/')) {
+    base = path.join(ROOT_DIR, specifier.slice(2));
+  } else if (specifier.startsWith('.')) {
+    base = path.resolve(path.dirname(fromFile), specifier);
+  }
+  if (!base) return null;
+
+  const candidates = [
+    base,
+    `${base}.ts`,
+    `${base}.tsx`,
+    `${base}.js`,
+    `${base}.jsx`,
+    path.join(base, 'index.ts'),
+    path.join(base, 'index.tsx'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return path.normalize(candidate);
+    }
+  }
+  return null;
+}
+
+function extractModuleSpecifiers(filePath: string): string[] {
+  const sourceText = fs.readFileSync(filePath, 'utf8');
+  const sourceFile = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
+  const specifiers: string[] = [];
+
+  function visit(node: ts.Node) {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      if (node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+        specifiers.push(node.moduleSpecifier.text);
+      }
+    } else if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments.length > 0 &&
+      ts.isStringLiteral(node.arguments[0])
+    ) {
+      specifiers.push(node.arguments[0].text);
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sourceFile);
+  return specifiers;
+}
+
+function collectClientDependencyGraph(entrypoints: string[]): string[] {
+  const visited = new Set<string>();
+  const queue = entrypoints.map((f) => path.normalize(f));
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (visited.has(current) || !fs.existsSync(current)) continue;
+    visited.add(current);
+
+    for (const specifier of extractModuleSpecifiers(current)) {
+      const target = resolveImportTarget(current, specifier);
+      if (target && !visited.has(target)) {
+        queue.push(target);
+      }
+    }
+  }
+
+  return Array.from(visited);
 }
 
 describe('Server Supabase security boundaries', () => {
@@ -72,7 +144,7 @@ describe('Server Supabase security boundaries', () => {
     ).toThrow(/SUPABASE_SERVICE_ROLE_KEY/i);
   });
 
-  it('requires explicit authorization context for privileged service_role access', () => {
+  it('requires explicit authorization context and actorId for user/admin privileged access', () => {
     process.env.SUPABASE_SERVICE_ROLE_KEY = 'server-secret-service-role-key';
 
     expect(() =>
@@ -83,12 +155,33 @@ describe('Server Supabase security boundaries', () => {
       })
     ).toThrow(/reason/i);
 
-    const client = createPrivilegedServiceRoleClient({
+    expect(() =>
+      createPrivilegedServiceRoleClient({
+        authorizedBy: 'authenticated_owner',
+        reason: 'Evaluate attempt',
+        actorId: '',
+      })
+    ).toThrow(/actorId/i);
+
+    expect(() =>
+      createPrivilegedServiceRoleClient({
+        authorizedBy: 'rbac_admin',
+        reason: 'Publish paper',
+      })
+    ).toThrow(/actorId/i);
+
+    const ownerClient = createPrivilegedServiceRoleClient({
       authorizedBy: 'authenticated_owner',
       reason: 'Server evaluation of verified user attempt',
       actorId: 'user-1',
     });
-    expect(client).toBeDefined();
+    expect(ownerClient).toBeDefined();
+
+    const workerClient = createPrivilegedServiceRoleClient({
+      authorizedBy: 'system_worker',
+      reason: 'Scheduled expiry auto-submission',
+    });
+    expect(workerClient).toBeDefined();
   });
 
   it('blocks server clients if window is defined (browser execution guard)', () => {
@@ -106,8 +199,8 @@ describe('Server Supabase security boundaries', () => {
   });
 });
 
-describe('Static import and client-bundle leak guards', () => {
-  it('enforces server-only marker and explicit queries on server Supabase modules', () => {
+describe('Module dependency graph and RSC boundary verification', () => {
+  it('enforces server-only marker, explicit queries, and RSC leak assertion', () => {
     const supabaseServerSrc = fs.readFileSync(
       path.join(ROOT_DIR, 'lib/supabaseServer.ts'),
       'utf8'
@@ -121,39 +214,56 @@ describe('Static import and client-bundle leak guards', () => {
     );
     expect(examServiceSrc).toMatch(/import\s+['"]server-only['"]/);
     expect(examServiceSrc).not.toMatch(/\.select\(\s*['"]\*['"]\s*\)/);
+    expect(examServiceSrc).toContain('assertNoAnswerKeyLeak');
+
+    const testPageSrc = fs.readFileSync(
+      path.join(ROOT_DIR, 'app/test/[paperId]/page.tsx'),
+      'utf8'
+    );
+    expect(testPageSrc).toContain('assertNoAnswerKeyLeak');
+
+    const testClientSrc = fs.readFileSync(
+      path.join(ROOT_DIR, 'components/exam/TestExamClient.tsx'),
+      'utf8'
+    );
+    expect(testClientSrc).toContain('parseEvaluatedAttemptReview');
+    expect(testClientSrc).not.toContain('localResultSummary');
+    expect(testClientSrc).not.toContain('correct_option');
   });
 
-  it('forbids client modules from importing server modules, raw answer fixtures, or service keys', () => {
-    const candidateFiles = [
+  it('verifies transitive TypeScript dependency graph from client modules reaches zero server/secret modules', () => {
+    const clientEntrypoints = [
       ...collectSourceFiles(path.join(ROOT_DIR, 'components')),
       ...collectSourceFiles(path.join(ROOT_DIR, 'hooks')),
-      ...collectSourceFiles(path.join(ROOT_DIR, 'app')).filter(
-        (file) => !file.includes(`${path.sep}api${path.sep}`)
-      ),
+      ...collectSourceFiles(path.join(ROOT_DIR, 'app')).filter((file) => {
+        if (file.includes(`${path.sep}api${path.sep}`)) return false;
+        return /^['"]use client['"]/m.test(fs.readFileSync(file, 'utf8'));
+      }),
     ];
 
-    for (const filePath of candidateFiles) {
+    const reachableFiles = collectClientDependencyGraph(clientEntrypoints);
+    expect(reachableFiles.length).toBeGreaterThan(0);
+
+    const forbiddenTargets = [
+      path.normalize(path.join(ROOT_DIR, 'lib/supabaseServer.ts')),
+      path.normalize(path.join(ROOT_DIR, 'lib/examService.ts')),
+      path.normalize(path.join(ROOT_DIR, 'lib/mockData.ts')),
+    ];
+
+    for (const filePath of reachableFiles) {
+      for (const forbidden of forbiddenTargets) {
+        expect(filePath, `Client dependency graph must not reach ${forbidden}`).not.toBe(
+          forbidden
+        );
+      }
+      expect(filePath).not.toContain(`${path.sep}app${path.sep}api${path.sep}`);
+
       const content = fs.readFileSync(filePath, 'utf8');
-      const isClientComponent =
-        filePath.includes(`${path.sep}components${path.sep}`) ||
-        filePath.includes(`${path.sep}hooks${path.sep}`) ||
-        /^['"]use client['"]/m.test(content);
-
-      if (!isClientComponent) continue;
-
-      expect(content, `${filePath} must not import supabaseServer`).not.toContain(
-        'supabaseServer'
-      );
-      expect(content, `${filePath} must not import examService`).not.toContain('examService');
-      expect(content, `${filePath} must not import raw mockData`).not.toContain('lib/mockData');
       expect(content, `${filePath} must not reference SUPABASE_SERVICE_ROLE_KEY`).not.toContain(
         'SUPABASE_SERVICE_ROLE_KEY'
       );
-      expect(content, `${filePath} must not use client-side correct_option`).not.toContain(
+      expect(content, `${filePath} must not reference correct_option`).not.toContain(
         'correct_option'
-      );
-      expect(content, `${filePath} must not compute localResultSummary`).not.toContain(
-        'localResultSummary'
       );
       expect(content, `${filePath} must not embed mock answer explanations`).not.toContain(
         mockQuestions[0].explanation as string

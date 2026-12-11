@@ -38,6 +38,9 @@ jobs:
       - name: Run Next.js production build
         run: npm run build
 
+      - name: Verify client bundles and RSC output for leaks
+        run: npm run verify:bundle
+
   postgres-migration-test:
     name: PostgreSQL Migration & RLS Integration
     runs-on: ubuntu-latest

@@ -2,6 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { supabase, isSupabaseConfigured } from '@/lib/supabaseClient';
 import { mockQuestions, mockTestPaper } from '@/lib/mockData';
 import type { Question } from '@/types/database';
+import type {
+  EvaluatedAttemptReview,
+  EvaluatedQuestionReview,
+} from '@/src/application/dto/exam';
 
 export interface SubmitTestRequestBody {
   paperId: string;
@@ -12,30 +16,8 @@ export interface SubmitTestRequestBody {
   completedAt?: string;
 }
 
-export interface QuestionAnswerDetail {
-  questionId: string;
-  questionNumber: number;
-  section: string;
-  questionText: string;
-  userOption: string | null;
-  correctOption: string;
-  isCorrect: boolean;
-  marks: number;
-  explanation: string | null;
-}
-
-export interface SubmitTestResponse {
-  attemptId: string;
-  paperId: string;
-  score: number;
-  maxScore: number;
-  percentage: number;
-  correctCount: number;
-  incorrectCount: number;
-  unansweredCount: number;
-  timeTakenSeconds: number;
-  answerKey: QuestionAnswerDetail[];
-}
+export type QuestionAnswerDetail = EvaluatedQuestionReview;
+export type SubmitTestResponse = EvaluatedAttemptReview;
 
 export async function POST(req: NextRequest) {
   try {

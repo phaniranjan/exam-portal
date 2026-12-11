@@ -1,22 +1,61 @@
 import { Suspense } from 'react';
+import Link from 'next/link';
+import { notFound } from 'next/navigation';
 import TestExamClient from '@/components/exam/TestExamClient';
-import { getTestPaperBySlug } from '@/lib/examService';
-
-export function generateStaticParams() {
-  return [
-    { paperId: 'aissee-2024-class-6' },
-    { paperId: 'aissee' },
-  ];
-}
+import { ExamCatalogError, getTestPaperBySlug } from '@/lib/examService';
+import { assertNoAnswerKeyLeak } from '@/src/application/dto/serverAssertions';
 
 interface PageProps {
   params: Promise<{ paperId: string }>;
 }
 
-export default async function TestPage({ params }: PageProps) {
+async function ExamPaperLoader({ params }: PageProps) {
   const { paperId } = await params;
-  const bundle = await getTestPaperBySlug(paperId);
 
+  let bundle;
+  try {
+    bundle = await getTestPaperBySlug(paperId);
+  } catch (err) {
+    if (err instanceof ExamCatalogError) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-4">
+          <div className="max-w-md w-full bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-md p-6 text-center space-y-4">
+            <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">
+              Exam Service Unavailable
+            </h1>
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              We could not load this examination paper right now. Please try again later.
+            </p>
+            <Link
+              href="/"
+              className="inline-flex items-center justify-center px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors"
+            >
+              Return Home
+            </Link>
+          </div>
+        </div>
+      );
+    }
+    throw err;
+  }
+
+  if (!bundle) {
+    notFound();
+  }
+
+  assertNoAnswerKeyLeak(bundle);
+
+  return (
+    <TestExamClient
+      paperId={paperId}
+      initialPaper={bundle.paper}
+      initialQuestions={bundle.questions}
+      initialPassages={bundle.passages}
+    />
+  );
+}
+
+export default function TestPage({ params }: PageProps) {
   return (
     <Suspense
       fallback={
@@ -30,12 +69,7 @@ export default async function TestPage({ params }: PageProps) {
         </div>
       }
     >
-      <TestExamClient
-        paperId={paperId}
-        initialPaper={bundle.paper}
-        initialQuestions={bundle.questions}
-        initialPassages={bundle.passages}
-      />
+      <ExamPaperLoader params={params} />
     </Suspense>
   );
 }

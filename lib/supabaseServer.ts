@@ -151,8 +151,10 @@ export function createUserScopedSupabaseClient(accessToken: string): SupabaseCli
  * SECURITY CONTRACT:
  * - Must NEVER be imported by client components, hooks, or client utilities.
  * - Must NEVER be exposed in RSC props, API responses, logs, or NEXT_PUBLIC_* env vars.
- * - Callers MUST complete authentication, role (RBAC), and resource ownership verification
- *   at the application layer BEFORE invoking any database operation through this client.
+ * - `PrivilegedAccessContext` is an audit declaration at this low-level factory only; it
+ *   does NOT perform authentication, RBAC, or ownership checks by itself. Every call site
+ *   MUST independently verify authentication, role (RBAC), and ownership before invoking
+ *   any database operation through this client.
  */
 export function createPrivilegedServiceRoleClient(
   context: PrivilegedAccessContext
@@ -162,6 +164,15 @@ export function createPrivilegedServiceRoleClient(
   if (!context || !context.reason || context.reason.trim().length === 0) {
     throw new Error(
       'A non-empty authorization reason in PrivilegedAccessContext is required to obtain a service_role client.'
+    );
+  }
+
+  if (
+    context.authorizedBy !== 'system_worker' &&
+    (!context.actorId || context.actorId.trim().length === 0)
+  ) {
+    throw new Error(
+      'A non-empty actorId in PrivilegedAccessContext is required when authorizedBy is not system_worker.'
     );
   }
 

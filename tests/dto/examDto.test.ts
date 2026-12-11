@@ -1,18 +1,20 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+vi.mock('server-only', () => ({}));
 import {
   PUBLIC_EXAM_COLUMNS,
   PUBLIC_PASSAGE_COLUMNS,
   PUBLIC_QUESTION_COLUMNS,
   PUBLIC_TEST_PAPER_COLUMNS,
-  assertNoAnswerKeyLeak,
   toPublicExam,
   toPublicExamPaperBundle,
   toPublicPassage,
   toPublicQuestion,
   toPublicTestPaper,
+  parseEvaluatedAttemptReview,
   type EvaluatedAttemptReview,
   type PublicQuestion,
 } from '@/src/application/dto/exam';
+import { assertNoAnswerKeyLeak } from '@/src/application/dto/serverAssertions';
 import { mockExam, mockPassages, mockQuestions, mockTestPaper } from '@/lib/mockData';
 
 describe('Public Exam DTO boundary', () => {
@@ -163,5 +165,50 @@ describe('Public Exam DTO boundary', () => {
 
     expect(review.answerKey[0].correctOption).toBe('B');
     expect(review.answerKey[0].explanation).toBe('Basic addition');
+  });
+
+  it('validates EvaluatedAttemptReview at runtime and rejects malformed payloads', () => {
+    const valid = {
+      attemptId: 'attempt-123',
+      paperId: 'paper-1',
+      score: 3,
+      maxScore: 3,
+      percentage: 100,
+      correctCount: 1,
+      incorrectCount: 0,
+      unansweredCount: 0,
+      timeTakenSeconds: 45,
+      extraIgnoredField: 'strip-me',
+      answerKey: [
+        {
+          questionId: 'q1',
+          questionNumber: 1,
+          section: 'Mathematics',
+          questionText: '2 + 2 = ?',
+          userOption: 'B',
+          correctOption: 'B',
+          isCorrect: true,
+          marks: 3,
+          explanation: null,
+        },
+      ],
+    };
+
+    const parsed = parseEvaluatedAttemptReview(valid);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.attemptId).toBe('attempt-123');
+    expect('extraIgnoredField' in (parsed as Record<string, unknown>)).toBe(false);
+
+    expect(parseEvaluatedAttemptReview(null)).toBeNull();
+    expect(parseEvaluatedAttemptReview({ ...valid, attemptId: '  ' })).toBeNull();
+    expect(parseEvaluatedAttemptReview({ ...valid, score: '3' })).toBeNull();
+    expect(parseEvaluatedAttemptReview({ ...valid, score: Number.NaN })).toBeNull();
+    expect(parseEvaluatedAttemptReview({ ...valid, answerKey: 'invalid' })).toBeNull();
+    expect(
+      parseEvaluatedAttemptReview({
+        ...valid,
+        answerKey: [{ questionId: 'q1', isCorrect: 'yes' }],
+      })
+    ).toBeNull();
   });
 });

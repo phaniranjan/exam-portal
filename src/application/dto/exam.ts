@@ -43,8 +43,7 @@ export type PublicPassage = {
 
 /**
  * Student-facing question DTO rendered during active CBT sessions.
- * Deliberately excludes correct_option, explanation, answer-key revisions,
- * and internal authoring/approval metadata.
+ * Deliberately excludes answer-key fields and internal authoring/approval metadata.
  */
 export type PublicQuestion = {
   id: string;
@@ -99,6 +98,96 @@ export type EvaluatedAttemptReview = {
   timeTakenSeconds: number;
   answerKey: EvaluatedQuestionReview[];
 };
+
+export function parseEvaluatedQuestionReview(raw: unknown): EvaluatedQuestionReview | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+
+  if (
+    typeof obj.questionId !== 'string' ||
+    obj.questionId.trim().length === 0 ||
+    typeof obj.questionNumber !== 'number' ||
+    !Number.isFinite(obj.questionNumber) ||
+    typeof obj.section !== 'string' ||
+    typeof obj.questionText !== 'string' ||
+    (obj.userOption !== null && typeof obj.userOption !== 'string') ||
+    typeof obj.correctOption !== 'string' ||
+    obj.correctOption.trim().length === 0 ||
+    typeof obj.isCorrect !== 'boolean' ||
+    typeof obj.marks !== 'number' ||
+    !Number.isFinite(obj.marks) ||
+    (obj.explanation !== null && obj.explanation !== undefined && typeof obj.explanation !== 'string')
+  ) {
+    return null;
+  }
+
+  return {
+    questionId: obj.questionId,
+    questionNumber: obj.questionNumber,
+    section: obj.section,
+    questionText: obj.questionText,
+    userOption: obj.userOption,
+    correctOption: obj.correctOption,
+    isCorrect: obj.isCorrect,
+    marks: obj.marks,
+    explanation: obj.explanation ?? null,
+  };
+}
+
+/**
+ * Runtime contract validator for submission/evaluation responses.
+ * Ensures the UI does not treat arbitrary HTTP 200 JSON as an evaluated attempt.
+ */
+export function parseEvaluatedAttemptReview(raw: unknown): EvaluatedAttemptReview | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+
+  const numericFields = [
+    obj.score,
+    obj.maxScore,
+    obj.percentage,
+    obj.correctCount,
+    obj.incorrectCount,
+    obj.unansweredCount,
+    obj.timeTakenSeconds,
+  ];
+  if (
+    typeof obj.attemptId !== 'string' ||
+    obj.attemptId.trim().length === 0 ||
+    typeof obj.paperId !== 'string' ||
+    obj.paperId.trim().length === 0 ||
+    numericFields.some((val) => typeof val !== 'number' || !Number.isFinite(val)) ||
+    !Array.isArray(obj.answerKey)
+  ) {
+    return null;
+  }
+
+  const parsedItems: EvaluatedQuestionReview[] = [];
+  for (const item of obj.answerKey) {
+    const parsedItem = parseEvaluatedQuestionReview(item);
+    if (!parsedItem) {
+      return null;
+    }
+    parsedItems.push(parsedItem);
+  }
+
+  return {
+    attemptId: obj.attemptId,
+    paperId: obj.paperId,
+    score: obj.score as number,
+    maxScore: obj.maxScore as number,
+    percentage: obj.percentage as number,
+    correctCount: obj.correctCount as number,
+    incorrectCount: obj.incorrectCount as number,
+    unansweredCount: obj.unansweredCount as number,
+    timeTakenSeconds: obj.timeTakenSeconds as number,
+    answerKey: parsedItems,
+  };
+}
 
 export function normalizeOptionMap(rawOptions: unknown): PublicOptionMap {
   if (!rawOptions) return {};
@@ -238,43 +327,4 @@ export function toPublicExamPaperBundle(input: {
     passages: input.passages.map((p) => toPublicPassage(p)),
     exam: input.exam ? toPublicExam(input.exam) : null,
   };
-}
-
-const FORBIDDEN_PUBLIC_KEYS = new Set([
-  'correct_option',
-  'correctOption',
-  'explanation',
-  'explanation_image_url',
-  'question_answer_keys',
-  'revision_number',
-  'is_current',
-  'prepared_by',
-  'approved_by',
-  'approved_at',
-  'SUPABASE_SERVICE_ROLE_KEY',
-  'NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY',
-]);
-
-/**
- * Recursively asserts that no answer-key, explanation, or privileged secret keys
- * are present on a student-facing payload.
- */
-export function assertNoAnswerKeyLeak(value: unknown, currentPath = 'root'): void {
-  if (value === null || typeof value !== 'object') {
-    return;
-  }
-
-  if (Array.isArray(value)) {
-    value.forEach((item, index) => assertNoAnswerKeyLeak(item, `${currentPath}[${index}]`));
-    return;
-  }
-
-  for (const [key, nested] of Object.entries(value)) {
-    if (FORBIDDEN_PUBLIC_KEYS.has(key)) {
-      throw new Error(
-        `Forbidden secret or answer-key field "${key}" detected at ${currentPath}.${key}`
-      );
-    }
-    assertNoAnswerKeyLeak(nested, `${currentPath}.${key}`);
-  }
 }
