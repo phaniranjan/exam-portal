@@ -1,15 +1,18 @@
 'use client';
 
 import React, { useState, useMemo, useCallback } from 'react';
-import { getMockPaperBundle } from '@/lib/mockData';
 import { useCBT } from '@/hooks/useCBT';
 import TimerHeader from '@/components/exam/TimerHeader';
 import QuestionCard from '@/components/exam/QuestionCard';
 import QuestionPalette from '@/components/exam/QuestionPalette';
 import SubmitModal from '@/components/exam/SubmitModal';
 import MathText from '@/components/exam/MathText';
-import type { TestPaper, Question, Passage } from '@/types/database';
-import type { SubmitTestResponse } from '@/app/api/submit-test/route';
+import type {
+  EvaluatedAttemptReview,
+  PublicPassage,
+  PublicQuestion,
+  PublicTestPaper,
+} from '@/src/application/dto/exam';
 import {
   Trophy,
   RotateCcw,
@@ -20,45 +23,31 @@ import {
   BookOpen,
   Loader2,
   Sparkles,
+  AlertCircle,
 } from 'lucide-react';
 
 interface TestExamClientProps {
   paperId?: string;
-  initialPaper?: TestPaper;
-  initialQuestions?: Question[];
-  initialPassages?: Passage[];
+  initialPaper: PublicTestPaper;
+  initialQuestions: PublicQuestion[];
+  initialPassages: PublicPassage[];
 }
 
 export const TestExamClient: React.FC<TestExamClientProps> = ({
-  paperId = 'aissee-2024-class-6',
   initialPaper,
   initialQuestions,
   initialPassages,
 }) => {
-  // Use server-provided bundle or fallback to mockData bundle
-  const bundle = useMemo(() => {
-    if (initialPaper && initialQuestions && initialQuestions.length > 0) {
-      return {
-        paper: initialPaper,
-        questions: initialQuestions,
-        passages: initialPassages || [],
-      };
-    }
-    const mock = getMockPaperBundle(paperId);
-    return {
-      paper: mock.paper,
-      questions: mock.questions,
-      passages: mock.passages,
-    };
-  }, [initialPaper, initialQuestions, initialPassages, paperId]);
-
-  const { paper, questions, passages } = bundle;
+  const paper = initialPaper;
+  const questions = initialQuestions;
+  const passages = initialPassages;
   const questionIds = useMemo(() => questions.map((q) => q.id), [questions]);
 
   const [isSubmitModalOpen, setIsSubmitModalOpen] = useState(false);
   const [reviewMode, setReviewMode] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [serverResult, setServerResult] = useState<SubmitTestResponse | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [serverResult, setServerResult] = useState<EvaluatedAttemptReview | null>(null);
 
   // Reference to submit handler for auto-submit timer callback
   const finalSubmitRef = React.useRef<() => void>(() => {});
@@ -99,6 +88,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
   const handleFinalSubmit = async () => {
     setIsSubmitModalOpen(false);
     setIsSubmitting(true);
+    setSubmitError(null);
 
     const elapsedSeconds = paper.duration_minutes * 60 - secondsRemaining;
     const startedAt = new Date(Date.now() - elapsedSeconds * 1000).toISOString();
@@ -118,16 +108,16 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
       });
 
       if (res.ok) {
-        const data: SubmitTestResponse = await res.json();
+        const data: EvaluatedAttemptReview = await res.json();
         setServerResult(data);
+        submitExam();
       } else {
-        console.warn('[TestExamClient] Server returned non-ok status during submission.');
+        setSubmitError('Unable to evaluate test on the server. Please try submitting again.');
       }
-    } catch (err) {
-      console.error('[TestExamClient] Network error during submission, falling back to local calculation:', err);
+    } catch {
+      setSubmitError('Network error while submitting test. Your responses are saved locally; please retry.');
     } finally {
       setIsSubmitting(false);
-      submitExam();
     }
   };
 
@@ -135,49 +125,10 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     finalSubmitRef.current = handleFinalSubmit;
   });
 
-  // Local fallback calculations in case of offline / network issue
-  const localResultSummary = useMemo(() => {
-    let score = 0;
-    let correct = 0;
-    let incorrect = 0;
-    let unanswered = 0;
-
-    questions.forEach((q) => {
-      const selected = responses[q.id];
-      if (!selected) {
-        unanswered++;
-      } else if (selected.toUpperCase() === q.correct_option.toUpperCase()) {
-        correct++;
-        score += Number(q.marks);
-      } else {
-        incorrect++;
-        score -= Number(q.negative_marks || 0);
-      }
-    });
-
-    const maxScore = paper.total_marks;
-    const finalScore = Math.max(0, score);
-    const percentage = maxScore > 0 ? Math.round((finalScore / maxScore) * 100) : 0;
-
-    return {
-      score: finalScore,
-      maxScore,
-      percentage,
-      correct,
-      incorrect,
-      unanswered,
-      timeTakenSeconds: paper.duration_minutes * 60 - secondsRemaining,
-    };
-  }, [questions, responses, paper, secondsRemaining]);
-
-  // Consolidated score results (preferring server calculation)
-  const displayScore = serverResult ? serverResult.score : localResultSummary.score;
-  const displayMaxScore = serverResult ? serverResult.maxScore : localResultSummary.maxScore;
-  const displayPercentage = serverResult ? serverResult.percentage : localResultSummary.percentage;
-  const displayCorrect = serverResult ? serverResult.correctCount : localResultSummary.correct;
-  const displayIncorrect = serverResult ? serverResult.incorrectCount : localResultSummary.incorrect;
-  const displayUnanswered = serverResult ? serverResult.unansweredCount : localResultSummary.unanswered;
-  const displayTime = serverResult ? serverResult.timeTakenSeconds : localResultSummary.timeTakenSeconds;
+  const currentReview = useMemo(
+    () => serverResult?.answerKey.find((item) => item.questionId === currentQuestion?.id) ?? null,
+    [serverResult, currentQuestion]
+  );
 
   // Loading state during hydration
   if (!isHydrated) {
@@ -212,9 +163,37 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     );
   }
 
-  // Submitted Screen: Show Scorecard and Option to Review
+  // Submitted Screen: Show Server-Evaluated Scorecard and Option to Review
   if (isSubmitted && !reviewMode) {
-    const timeFormatted = `${Math.floor(displayTime / 60)}m ${displayTime % 60}s`;
+    if (!serverResult) {
+      return (
+        <div className="min-h-screen bg-slate-50 dark:bg-slate-950 py-10 px-4 sm:px-6 lg:px-8 flex items-center justify-center">
+          <div className="max-w-md w-full bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-md p-6 sm:p-8 text-center space-y-4">
+            <AlertCircle className="w-12 h-12 text-amber-500 mx-auto" />
+            <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">
+              {paper.title}
+            </h1>
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              This session has already been submitted, and server evaluation details are not loaded in this browser tab.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setServerResult(null);
+                setSubmitError(null);
+                resetExam();
+              }}
+              className="w-full inline-flex items-center justify-center space-x-2 px-5 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm transition-colors"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>Start New Attempt</span>
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    const timeFormatted = `${Math.floor(serverResult.timeTakenSeconds / 60)}m ${serverResult.timeTakenSeconds % 60}s`;
 
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950 py-10 px-4 sm:px-6 lg:px-8">
@@ -238,13 +217,13 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
             {/* Score Highlight */}
             <div className="py-4 border-y border-slate-200 dark:border-slate-800">
               <div className="text-4xl sm:text-5xl font-black text-blue-600 dark:text-blue-400">
-                {displayScore}{' '}
+                {serverResult.score}{' '}
                 <span className="text-2xl sm:text-3xl text-slate-400 font-bold">
-                  / {displayMaxScore}
+                  / {serverResult.maxScore}
                 </span>
               </div>
               <p className="text-sm font-medium text-slate-500 dark:text-slate-400 mt-1">
-                Total Score ({displayPercentage}% Accuracy)
+                Total Score ({serverResult.percentage}% Accuracy)
               </p>
             </div>
 
@@ -253,7 +232,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
               <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60">
                 <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 mx-auto mb-1" />
                 <div className="text-lg font-bold text-emerald-700 dark:text-emerald-300">
-                  {displayCorrect}
+                  {serverResult.correctCount}
                 </div>
                 <div className="text-xs text-slate-600 dark:text-slate-400">Correct</div>
               </div>
@@ -261,7 +240,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
               <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/60">
                 <XCircle className="w-5 h-5 text-rose-600 dark:text-rose-400 mx-auto mb-1" />
                 <div className="text-lg font-bold text-rose-700 dark:text-rose-300">
-                  {displayIncorrect}
+                  {serverResult.incorrectCount}
                 </div>
                 <div className="text-xs text-slate-600 dark:text-slate-400">Incorrect</div>
               </div>
@@ -269,7 +248,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
               <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60">
                 <HelpCircle className="w-5 h-5 text-amber-600 dark:text-amber-400 mx-auto mb-1" />
                 <div className="text-lg font-bold text-amber-700 dark:text-amber-300">
-                  {displayUnanswered}
+                  {serverResult.unansweredCount}
                 </div>
                 <div className="text-xs text-slate-600 dark:text-slate-400">Unanswered</div>
               </div>
@@ -298,6 +277,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
                 type="button"
                 onClick={() => {
                   setServerResult(null);
+                  setSubmitError(null);
                   resetExam();
                 }}
                 className="w-full sm:flex-1 inline-flex items-center justify-center space-x-2 px-5 py-3 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold text-sm transition-colors"
@@ -312,17 +292,40 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     );
   }
 
+  if (!currentQuestion) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-4">
+        <p className="text-sm font-medium text-slate-600 dark:text-slate-400">
+          No questions available for this paper.
+        </p>
+      </div>
+    );
+  }
+
   // Active Exam View or Review Mode View
   return (
     <div className="min-h-screen flex flex-col bg-slate-100 dark:bg-slate-950">
       {/* Timer / Navigation Header */}
       <TimerHeader
         paperTitle={paper.title}
-        classLevel={paper.target_class ?? paper.class_level ?? 6}
+        classLevel={paper.target_class}
         secondsRemaining={secondsRemaining}
         onSubmitClick={() => setIsSubmitModalOpen(true)}
         isSubmitted={isSubmitted}
       />
+
+      {submitError && (
+        <div className="bg-rose-600 text-white px-4 py-2.5 text-center text-sm font-medium flex flex-wrap items-center justify-center gap-3">
+          <span>{submitError}</span>
+          <button
+            type="button"
+            onClick={handleFinalSubmit}
+            className="px-3 py-1 rounded-lg bg-white text-rose-700 font-semibold text-xs hover:bg-rose-50"
+          >
+            Retry Submit
+          </button>
+        </div>
+      )}
 
       {/* Review Banner if in review mode */}
       {reviewMode && (
@@ -358,28 +361,28 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
             onSubmitClick={() => setIsSubmitModalOpen(true)}
           />
 
-          {/* Solution & Explanation accordion in Review Mode */}
-          {reviewMode && (
+          {/* Solution & Explanation accordion in Review Mode (server-evaluated only) */}
+          {reviewMode && currentReview && (
             <div className="mt-4 p-5 rounded-xl bg-emerald-50 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800/60 text-slate-800 dark:text-slate-200">
               <div className="flex items-center space-x-2 font-bold text-sm text-emerald-800 dark:text-emerald-400 mb-2">
                 <CheckCircle2 className="w-4 h-4" />
                 <span>
-                  Correct Answer: Option {currentQuestion.correct_option}
+                  Correct Answer: Option {currentReview.correctOption}
                 </span>
                 <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
                   (Your choice:{' '}
-                  {responses[currentQuestion.id]
-                    ? `Option ${responses[currentQuestion.id]}`
+                  {currentReview.userOption
+                    ? `Option ${currentReview.userOption}`
                     : 'Not Attempted'}
                   )
                 </span>
               </div>
-              {currentQuestion.explanation && (
+              {currentReview.explanation && (
                 <div className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
                   <span className="font-semibold text-slate-900 dark:text-slate-100">
                     Explanation:{' '}
                   </span>
-                  <MathText text={currentQuestion.explanation} />
+                  <MathText text={currentReview.explanation} />
                 </div>
               )}
             </div>

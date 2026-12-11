@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import type { Question, Passage } from '@/types/database';
+import type { PublicQuestion, PublicPassage } from '@/src/application/dto/exam';
 import type { OptionChoice, PaletteStatus } from '@/hooks/useCBT';
 import MathText from './MathText';
 import {
@@ -14,8 +14,8 @@ import {
 } from 'lucide-react';
 
 interface QuestionCardProps {
-  question: Question;
-  passage?: Passage | null;
+  question: PublicQuestion;
+  passage?: PublicPassage | null;
   currentIndex: number;
   totalQuestions: number;
   currentResponse?: OptionChoice;

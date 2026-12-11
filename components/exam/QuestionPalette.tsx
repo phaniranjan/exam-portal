@@ -2,10 +2,10 @@
 
 import React from 'react';
 import type { PaletteStatus } from '@/hooks/useCBT';
-import type { Question } from '@/types/database';
+import type { PublicQuestion } from '@/src/application/dto/exam';
 
 interface QuestionPaletteProps {
-  questions: Question[];
+  questions: PublicQuestion[];
   currentIndex: number;
   paletteStatus: Record<string, PaletteStatus>;
   onSelectQuestion: (index: number) => void;
