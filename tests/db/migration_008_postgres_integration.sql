@@ -78,7 +78,7 @@ BEGIN
     ) ON CONFLICT (id) DO NOTHING;
 
     INSERT INTO public.questions (
-      id, paper_id, section, question_number, question_text, options, marks, negative_marks
+      id, paper_id, section, question_number, question_text, options, correct_option, marks, negative_marks, explanation
     ) VALUES (
       v_unpublished_question,
       v_unpublished_paper,
@@ -86,8 +86,10 @@ BEGIN
       1,
       'Draft secret question 008',
       '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb,
+      'B',
       2,
-      0
+      0,
+      'Draft secret explanation'
     ) ON CONFLICT (id) DO NOTHING;
 
     INSERT INTO public.question_answer_keys (
@@ -201,6 +203,28 @@ BEGIN
 
     IF v_unpub_present <> 0 THEN
       RAISE EXCEPTION 'Expected unpublished paper to be excluded from list_published_paper_summaries() for authenticated';
+    END IF;
+
+    v_threw := false;
+    BEGIN
+      PERFORM correct_option FROM public.questions LIMIT 1;
+    EXCEPTION WHEN insufficient_privilege THEN
+      GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
+      IF v_sqlstate = '42501' THEN v_threw := true; END IF;
+    END;
+    IF NOT v_threw THEN
+      RAISE EXCEPTION 'Expected authenticated SELECT correct_option ON public.questions to remain denied (42501)';
+    END IF;
+
+    v_threw := false;
+    BEGIN
+      PERFORM explanation FROM public.questions LIMIT 1;
+    EXCEPTION WHEN insufficient_privilege THEN
+      GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
+      IF v_sqlstate = '42501' THEN v_threw := true; END IF;
+    END;
+    IF NOT v_threw THEN
+      RAISE EXCEPTION 'Expected authenticated SELECT explanation ON public.questions to remain denied (42501)';
     END IF;
 
     v_threw := false;
