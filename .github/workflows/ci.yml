@@ -140,6 +140,8 @@ jobs:
             exit 1
           fi
 
+          bash tests/db/test_migration_007_rollback_guards.sh
+
           psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 \
             -c "CREATE DATABASE exam_portal_lifecycle_guard_test;"
           psql -h 127.0.0.1 -U postgres -d exam_portal_lifecycle_guard_test -v ON_ERROR_STOP=1 \

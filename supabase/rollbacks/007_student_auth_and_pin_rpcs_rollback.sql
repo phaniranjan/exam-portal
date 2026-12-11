@@ -1,5 +1,6 @@
 -- Non-destructive rollback for 007_student_auth_and_pin_rpcs.sql
--- Refuses rollback if persisted auth_rate_limits rows exist.
+-- Refuses rollback if persisted auth_rate_limits rows or migration-007
+-- PIN setup / PIN reset / UNLOCK audit events in account_recovery_events exist.
 
 BEGIN;
 
@@ -10,6 +11,21 @@ DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM public.auth_rate_limits) THEN
     RAISE EXCEPTION 'Refusing destructive rollback of migration 007: auth_rate_limits state exists.';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM public.account_recovery_events arev
+    WHERE arev.event_type = 'UNLOCK'
+       OR (
+         arev.event_type = 'PIN_RESET'
+         AND (
+           arev.verification_context = 'guardian_authenticated'
+           OR arev.metadata_json->>'action' IN ('initial_setup', 'pin_reset')
+         )
+       )
+  ) THEN
+    RAISE EXCEPTION 'Refusing destructive rollback of migration 007: PIN setup, PIN reset, or UNLOCK audit events exist in account_recovery_events.';
   END IF;
 END $$;
 

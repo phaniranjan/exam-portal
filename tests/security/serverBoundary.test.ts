@@ -8,6 +8,8 @@ import {
   createPublicServerSupabaseClient,
   createUserScopedSupabaseClient,
 } from '@/lib/supabaseServer';
+import { isProvisionalGuardianOnboardingEnabled } from '@/lib/guardianAuthServer';
+import { isProvisionalOnboardingEnabled } from '@/src/application/services/provisionalOnboardingFlag';
 import { mockQuestions } from '@/lib/mockData';
 
 const ROOT_DIR = process.cwd();
@@ -196,6 +198,21 @@ describe('Server Supabase security boundaries', () => {
       })
     ).toThrow(/server/i);
     expect(() => createPublicServerSupabaseClient()).toThrow(/server/i);
+  });
+
+  it('uses canonical EXAM_PORTAL_ALLOW_PROVISIONAL_ONBOARDING consistently across guardian and student auth', () => {
+    delete process.env.EXAM_PORTAL_ALLOW_PROVISIONAL_ONBOARDING;
+    process.env.ENABLE_PROVISIONAL_GUARDIAN_ONBOARDING = 'true';
+    expect(isProvisionalOnboardingEnabled()).toBe(false);
+    expect(isProvisionalGuardianOnboardingEnabled()).toBe(false);
+
+    process.env.EXAM_PORTAL_ALLOW_PROVISIONAL_ONBOARDING = 'false';
+    expect(isProvisionalOnboardingEnabled()).toBe(false);
+    expect(isProvisionalGuardianOnboardingEnabled()).toBe(false);
+
+    process.env.EXAM_PORTAL_ALLOW_PROVISIONAL_ONBOARDING = 'true';
+    expect(isProvisionalOnboardingEnabled()).toBe(true);
+    expect(isProvisionalGuardianOnboardingEnabled()).toBe(true);
   });
 });
 

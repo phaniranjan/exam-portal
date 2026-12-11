@@ -194,7 +194,22 @@ function createInMemoryStudentAuthEnv() {
 
       const existing = credentials.get(input.studentUserId);
       const student = profiles.get(input.studentUserId)!;
-      if (input.activateIfPending && student.accountStatus === 'pending_consent') {
+      const latestConsent = consents
+        .filter((c) => c.studentUserId === input.studentUserId)
+        .sort((a, b) => Date.parse(b.grantedAt) - Date.parse(a.grantedAt))[0];
+      const consentEligible =
+        latestConsent?.consentStatus === 'granted' &&
+        (latestConsent.legalAssuranceLevel === 'statutory_dpdp_verified' ||
+          (input.allowProvisional &&
+            latestConsent.legalAssuranceLevel === 'provisional_non_statutory'));
+
+      if (input.activateIfPending && !consentEligible) {
+        throw new StudentAuthForbiddenError(
+          'Eligible parental consent is required before activating student credentials.'
+        );
+      }
+
+      if (input.activateIfPending && consentEligible && student.accountStatus === 'pending_consent') {
         profiles.set(student.id, { ...student, accountStatus: 'active', updatedAt: nowIso });
       }
 
@@ -326,10 +341,22 @@ function createInMemoryStudentAuthEnv() {
       };
     },
 
-    async rotateStudentSessionTx({ oldTokenHash, newTokenHash, ttlMinutes, deviceLabel }) {
+    async rotateStudentSessionTx({ oldTokenHash, newTokenHash, ttlMinutes, deviceLabel, allowProvisional }) {
       const existing = Array.from(sessions.values()).find((s) => s.tokenHash === oldTokenHash);
       if (!existing || existing.revokedAt !== null || Date.parse(nowIso) >= Date.parse(existing.expiresAt)) {
         throw new StudentSessionInvalidError('Session cannot be rotated.');
+      }
+      const account = profiles.get(existing.userId)!;
+      const latestConsent = consents
+        .filter((c) => c.studentUserId === account.id)
+        .sort((a, b) => Date.parse(b.grantedAt) - Date.parse(a.grantedAt))[0];
+      const consentEligible =
+        account.accountStatus === 'active' &&
+        latestConsent?.consentStatus === 'granted' &&
+        (latestConsent.legalAssuranceLevel === 'statutory_dpdp_verified' ||
+          (allowProvisional && latestConsent.legalAssuranceLevel === 'provisional_non_statutory'));
+      if (!consentEligible) {
+        throw new StudentAuthForbiddenError('Active eligible parental consent required for session rotation.');
       }
       sessions.set(existing.id, {
         ...existing,
@@ -351,7 +378,6 @@ function createInMemoryStudentAuthEnv() {
         deviceLabel: deviceLabel ?? existing.deviceLabel,
       };
       sessions.set(nextSess.id, nextSess);
-      const account = profiles.get(existing.userId)!;
       return {
         session: nextSess,
         account,
@@ -624,5 +650,114 @@ describe('Phase 2.3a StudentAuthService (TDD)', () => {
     await expect(service.validateStudentSession(rotated.rawSessionToken)).rejects.toThrow(
       StudentSessionInvalidError
     );
+  });
+
+  it('uses canonical EXAM_PORTAL_ALLOW_PROVISIONAL_ONBOARDING consistently across activation, login, validation, and rotation while always permitting statutory consent', async () => {
+    const env = createInMemoryStudentAuthEnv();
+    const fixedNow = () => '2026-12-11T17:00:00.000Z';
+    const service = new StudentAuthService(env.repo, { nowProvider: fixedNow });
+
+    // Missing canonical flag (even if deprecated env var is set) rejects provisional activation
+    delete process.env.EXAM_PORTAL_ALLOW_PROVISIONAL_ONBOARDING;
+    process.env.ENABLE_PROVISIONAL_GUARDIAN_ONBOARDING = 'true';
+    await expect(
+      service.guardianSetStudentCredentials({
+        guardianUserId: 'guard-A',
+        emailVerified: true,
+        studentUserId: 'stu-1',
+        username: 'aarav.flag',
+        pin: '482915',
+      })
+    ).rejects.toThrow(StudentAuthForbiddenError);
+
+    // Explicit false rejects provisional activation
+    process.env.EXAM_PORTAL_ALLOW_PROVISIONAL_ONBOARDING = 'false';
+    await expect(
+      service.guardianSetStudentCredentials({
+        guardianUserId: 'guard-A',
+        emailVerified: true,
+        studentUserId: 'stu-1',
+        username: 'aarav.flag',
+        pin: '482915',
+      })
+    ).rejects.toThrow(StudentAuthForbiddenError);
+
+    // Canonical flag enabled ('true') permits provisional activation, login, validation, and rotation
+    process.env.EXAM_PORTAL_ALLOW_PROVISIONAL_ONBOARDING = 'true';
+    const provisioned = await service.guardianSetStudentCredentials({
+      guardianUserId: 'guard-A',
+      emailVerified: true,
+      studentUserId: 'stu-1',
+      username: 'aarav.flag',
+      pin: '482915',
+    });
+    expect(provisioned.username).toBe('aarav.flag');
+
+    const session = await service.loginWithPin({
+      username: 'aarav.flag',
+      pin: '482915',
+      clientIp: '203.0.113.20',
+    });
+    expect((await service.validateStudentSession(session.rawSessionToken)).student.id).toBe('stu-1');
+
+    const rotated = await service.rotateStudentSession(session.rawSessionToken);
+    expect(rotated.student.id).toBe('stu-1');
+
+    // Disabling canonical flag immediately rejects provisional login, validation, and rotation
+    process.env.EXAM_PORTAL_ALLOW_PROVISIONAL_ONBOARDING = 'false';
+    await expect(
+      service.loginWithPin({
+        username: 'aarav.flag',
+        pin: '482915',
+        clientIp: '203.0.113.20',
+      })
+    ).rejects.toThrow(StudentAuthForbiddenError);
+    await expect(service.validateStudentSession(rotated.rawSessionToken)).rejects.toThrow(
+      StudentAuthForbiddenError
+    );
+    await expect(service.rotateStudentSession(rotated.rawSessionToken)).rejects.toThrow(
+      StudentAuthForbiddenError
+    );
+
+    delete process.env.EXAM_PORTAL_ALLOW_PROVISIONAL_ONBOARDING;
+    await expect(
+      service.loginWithPin({
+        username: 'aarav.flag',
+        pin: '482915',
+        clientIp: '203.0.113.20',
+      })
+    ).rejects.toThrow(StudentAuthForbiddenError);
+    await expect(service.validateStudentSession(rotated.rawSessionToken)).rejects.toThrow(
+      StudentAuthForbiddenError
+    );
+    await expect(service.rotateStudentSession(rotated.rawSessionToken)).rejects.toThrow(
+      StudentAuthForbiddenError
+    );
+
+    // Statutory verified consent remains accepted regardless of canonical provisional flag being unset/false
+    env.consents[1] = {
+      ...env.consents[1]!,
+      verificationMethod: 'statutory_dpdp_verified',
+      legalAssuranceLevel: 'statutory_dpdp_verified',
+    };
+    const statutoryProvisioned = await service.guardianSetStudentCredentials({
+      guardianUserId: 'guard-B',
+      emailVerified: true,
+      studentUserId: 'stu-2',
+      username: 'diya.statutory',
+      pin: '947261',
+    });
+    expect(statutoryProvisioned.username).toBe('diya.statutory');
+
+    const statutoryLogin = await service.loginWithPin({
+      username: 'diya.statutory',
+      pin: '947261',
+      clientIp: '203.0.113.21',
+    });
+    expect((await service.validateStudentSession(statutoryLogin.rawSessionToken)).student.id).toBe(
+      'stu-2'
+    );
+    const statutoryRotated = await service.rotateStudentSession(statutoryLogin.rawSessionToken);
+    expect(statutoryRotated.student.id).toBe('stu-2');
   });
 });

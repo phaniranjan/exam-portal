@@ -13,6 +13,7 @@ import {
   extractBearerToken,
   isSupabaseServerConfigured,
 } from '@/lib/supabaseServer';
+import { isProvisionalOnboardingEnabled } from '@/src/application/services/provisionalOnboardingFlag';
 
 export const GUARDIAN_ACCESS_COOKIE = 'sb-access-token';
 export const GUARDIAN_REFRESH_COOKIE = 'sb-refresh-token';
@@ -59,7 +60,7 @@ export interface GuardianLoginResult {
  * legal approval is completed. Only an explicit server-side flag enables gated pilot/dev flows.
  */
 export function isProvisionalGuardianOnboardingEnabled(): boolean {
-  return process.env.EXAM_PORTAL_ALLOW_PROVISIONAL_ONBOARDING === 'true';
+  return isProvisionalOnboardingEnabled();
 }
 
 export function sanitizeRedirectPath(

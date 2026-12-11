@@ -63,5 +63,8 @@ describe('Phase 2.3a migration 007 student auth & rate-limit RPCs', () => {
     expect(sql).toMatch(/SET search_path = public, pg_temp/i);
     expect(sql).not.toMatch(/UPDATE\s+public\.user_attempts|DELETE\s+FROM\s+public\.user_attempts/i);
     expect(rollbackSql).toMatch(/DROP TABLE IF EXISTS public\.auth_rate_limits/i);
+    expect(rollbackSql).toMatch(/public\.account_recovery_events/i);
+    expect(rollbackSql).toMatch(/PIN_RESET/i);
+    expect(rollbackSql).toMatch(/UNLOCK/i);
   });
 });

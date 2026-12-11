@@ -23,6 +23,7 @@ import {
   generateOpaqueSessionToken,
   hashSessionToken,
 } from '@/src/infrastructure/auth/sessionTokens';
+import { isProvisionalOnboardingEnabled } from '@/src/application/services/provisionalOnboardingFlag';
 import type {
   StudentCredentialSummaryDto,
   StudentLogoutResultDto,
@@ -268,7 +269,7 @@ export class StudentAuthService {
   ) {
     this.provisionalSetting =
       options.provisionalOnboardingEnabled ??
-      (() => process.env.ENABLE_PROVISIONAL_GUARDIAN_ONBOARDING === 'true');
+      (() => isProvisionalOnboardingEnabled());
     this.nowProvider = options.nowProvider ?? (() => new Date().toISOString());
     this.sessionTtlMinutes = options.sessionTtlMinutes ?? DEFAULT_SESSION_TTL_MINUTES;
     this.lockoutPolicy = options.lockoutPolicy ?? DEFAULT_LOCKOUT_POLICY;
