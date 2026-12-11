@@ -45,7 +45,10 @@ describe('Phase 1 PR 4 migration 002 verification', () => {
       expect(sql).toMatch(/prepared_by IS DISTINCT FROM approved_by/i);
       expect(sql).toMatch(/prevent_answer_key_mutation/i);
       expect(sql).toMatch(/ensure_one_current_answer_key/i);
+      expect(sql).toMatch(/ensure_question_has_current_answer_key/i);
+      expect(sql).toMatch(/trg_questions_require_current_answer_key[\s\S]*AFTER INSERT OR UPDATE OF id ON public\.questions[\s\S]*DEFERRABLE INITIALLY DEFERRED/i);
       expect(sql).toMatch(/DEFERRABLE INITIALLY DEFERRED/i);
+      expect(readRollbackSql()).toMatch(/DROP TRIGGER IF EXISTS trg_questions_require_current_answer_key ON public\.questions/i);
     });
 
     it('backfills revision 1 answer keys idempotently from public.questions', () => {

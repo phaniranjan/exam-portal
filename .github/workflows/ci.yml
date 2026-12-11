@@ -79,6 +79,24 @@ jobs:
             -f tests/db/migration_002_postgres_integration.sql \
             -f supabase/seed.sql
 
+          set +e
+          stderr_output=$(psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+            -f tests/db/test_commit_question_without_key_fails.sql 2>&1)
+          commit_exit=$?
+          set -e
+          echo "$stderr_output"
+          if [ "$commit_exit" -eq 0 ]; then
+            echo "Expected committing question without answer key to fail at COMMIT"
+            exit 1
+          fi
+          echo "$stderr_output" | grep -q "must have a current question_answer_keys revision"
+          missing_row_cnt=$(psql -h 127.0.0.1 -U postgres -d exam_portal_test -tAc \
+            "SELECT COUNT(*) FROM public.questions WHERE id = 'd0000000-0000-0000-0000-000000000097';")
+          if [ "$missing_row_cnt" != "0" ]; then
+            echo "Expected failed question commit to leave 0 persisted rows, got $missing_row_cnt"
+            exit 1
+          fi
+
       - name: Verify non-destructive rollback guard and clean pre-evaluation rollback
         env:
           PGPASSWORD: postgres

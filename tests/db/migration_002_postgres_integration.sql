@@ -60,7 +60,7 @@ BEGIN
     RAISE EXCEPTION 'Found % mismatched backfilled answer keys', v_mismatch_count;
   END IF;
 
-  -- Verify missing-key invariant catches a newly inserted question without a current answer key (rolled back cleanly)
+  -- Verify deferred trigger catches a newly inserted question without a current answer key at constraint check / commit time
   v_threw := false;
   BEGIN
     INSERT INTO public.questions (
@@ -76,6 +76,33 @@ BEGIN
       1
     );
 
+    SET CONSTRAINTS public.trg_questions_require_current_answer_key IMMEDIATE;
+  EXCEPTION WHEN raise_exception THEN
+    GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
+    IF v_msg NOT LIKE '%must have a current question_answer_keys revision (found 0)%' THEN
+      RAISE EXCEPTION 'Unexpected missing-key trigger message: %', v_msg;
+    END IF;
+    v_threw := true;
+  END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected trg_questions_require_current_answer_key to fail when a question lacks a current key';
+  END IF;
+
+  -- Also verify assert_all_questions_have_current_answer_key() directly when an existing key is missing
+  v_threw := false;
+  BEGIN
+    INSERT INTO public.questions (
+      id, paper_id, section, question_number, question_text, options, correct_option, marks
+    ) VALUES (
+      'd0000000-0000-0000-0000-000000000098',
+      'b0000000-0000-0000-0000-000000000001',
+      'Mathematics',
+      98,
+      'Invariant helper probe',
+      '{"A": "1", "B": "2"}'::jsonb,
+      'A',
+      1
+    );
     PERFORM public.assert_all_questions_have_current_answer_key();
   EXCEPTION WHEN raise_exception THEN
     GET STACKED DIAGNOSTICS v_msg = MESSAGE_TEXT;
@@ -594,3 +621,120 @@ BEGIN;
     END IF;
   END $$;
 ROLLBACK;
+
+-- 8. Future Question Creation & Revision Supersession Across Real Transactions
+-- Test 1: A question and its initial answer key inserted in separate statements within one transaction COMMIT cleanly
+BEGIN;
+  INSERT INTO public.questions (
+    id, paper_id, section, question_number, question_text, options, correct_option, marks
+  ) VALUES (
+    'd0000000-0000-0000-0000-000000000088',
+    'b0000000-0000-0000-0000-000000000001',
+    'Mathematics',
+    88,
+    'Future committed question',
+    '{"A": "10", "B": "20"}'::jsonb,
+    'B',
+    4
+  );
+
+  INSERT INTO public.question_answer_keys (
+    question_id, revision_number, is_current, correct_option, marks, negative_marks, explanation,
+    prepared_by, approved_by, approved_at
+  ) VALUES (
+    'd0000000-0000-0000-0000-000000000088',
+    1,
+    true,
+    'B',
+    4,
+    1,
+    'Inserted atomically in same transaction',
+    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+    now()
+  );
+COMMIT;
+
+-- Test 3 & Test 4: Second current answer key fails exact unique constraint, while valid supersession commits
+DO $$
+DECLARE
+  v_threw BOOLEAN;
+  v_constraint TEXT;
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM public.questions q
+    JOIN public.question_answer_keys k ON k.question_id = q.id AND k.is_current = true
+    WHERE q.id = 'd0000000-0000-0000-0000-000000000088' AND k.revision_number = 1
+  ) THEN
+    RAISE EXCEPTION 'Expected committed question d...88 with revision 1 current key';
+  END IF;
+
+  -- Inserting a second is_current = true row while rev 1 is current must fail exact partial unique index
+  v_threw := false;
+  BEGIN
+    INSERT INTO public.question_answer_keys (
+      question_id, revision_number, is_current, correct_option, marks, negative_marks,
+      prepared_by, approved_by, approved_at
+    ) VALUES (
+      'd0000000-0000-0000-0000-000000000088',
+      2,
+      true,
+      'A',
+      4,
+      1,
+      'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+      'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+      now()
+    );
+  EXCEPTION WHEN unique_violation THEN
+    GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+    IF v_constraint <> 'uq_question_answer_keys_current' THEN
+      RAISE EXCEPTION 'Unexpected constraint for duplicate current key: %', v_constraint;
+    END IF;
+    v_threw := true;
+  END;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'Expected inserting a second current answer key to fail';
+  END IF;
+END $$;
+
+-- Real committed supersession on question d...88 (rev 1 false -> rev 2 true)
+BEGIN;
+  UPDATE public.question_answer_keys
+  SET is_current = false
+  WHERE question_id = 'd0000000-0000-0000-0000-000000000088' AND revision_number = 1;
+
+  INSERT INTO public.question_answer_keys (
+    question_id, revision_number, is_current, correct_option, marks, negative_marks, explanation,
+    prepared_by, approved_by, approved_at
+  ) VALUES (
+    'd0000000-0000-0000-0000-000000000088',
+    2,
+    true,
+    'B',
+    4,
+    1,
+    'Controlled revision 2 supersession',
+    'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+    'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+    now()
+  );
+COMMIT;
+
+DO $$
+DECLARE
+  v_current_rev INT;
+  v_total_revs INT;
+BEGIN
+  SELECT COUNT(*) INTO v_total_revs
+  FROM public.question_answer_keys
+  WHERE question_id = 'd0000000-0000-0000-0000-000000000088';
+
+  SELECT revision_number INTO v_current_rev
+  FROM public.question_answer_keys
+  WHERE question_id = 'd0000000-0000-0000-0000-000000000088' AND is_current = true;
+
+  IF v_total_revs <> 2 OR v_current_rev <> 2 THEN
+    RAISE EXCEPTION 'Expected 2 revisions with revision 2 current, got total=% current=%', v_total_revs, v_current_rev;
+  END IF;
+END $$;

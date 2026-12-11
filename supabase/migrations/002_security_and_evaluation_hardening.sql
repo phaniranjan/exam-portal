@@ -189,6 +189,42 @@ SELECT
 FROM public.questions q
 ON CONFLICT (question_id, revision_number) DO NOTHING;
 
+-- Enforce that all future committed questions have exactly one current answer key revision.
+-- Deferred until COMMIT so multi-statement transactions (INSERT question -> INSERT initial key) succeed atomically,
+-- while committing a question without a current key fails at COMMIT.
+CREATE OR REPLACE FUNCTION public.ensure_question_has_current_answer_key()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_current_count INT;
+BEGIN
+  IF EXISTS (SELECT 1 FROM public.questions WHERE id = NEW.id) THEN
+    SELECT COUNT(*) INTO v_current_count
+    FROM public.question_answer_keys
+    WHERE question_id = NEW.id AND is_current = true;
+
+    IF v_current_count <> 1 THEN
+      RAISE EXCEPTION 'Question % must have a current question_answer_keys revision (found %)',
+        NEW.id, v_current_count;
+    END IF;
+  END IF;
+
+  RETURN NULL;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.ensure_question_has_current_answer_key() FROM PUBLIC;
+
+DROP TRIGGER IF EXISTS trg_questions_require_current_answer_key ON public.questions;
+CREATE CONSTRAINT TRIGGER trg_questions_require_current_answer_key
+  AFTER INSERT OR UPDATE OF id ON public.questions
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW
+  EXECUTE FUNCTION public.ensure_question_has_current_answer_key();
+
 -- ============================================================================
 -- 3. Expand public.user_attempts & Backfill Lifecycle State
 -- ============================================================================
