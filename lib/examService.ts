@@ -1,159 +1,290 @@
-import { supabase, isSupabaseConfigured } from '@/lib/supabaseClient';
+import 'server-only';
+import {
+  createPublicServerSupabaseClient,
+  isSupabaseServerConfigured,
+} from '@/lib/supabaseServer';
 import {
   mockTestPaper,
   mockQuestions,
   mockPassages,
   mockExam,
 } from '@/lib/mockData';
-import type { TestPaper, Question, Passage, Exam, QuestionOptionMap } from '@/types/database';
+import {
+  PUBLIC_EXAM_COLUMNS,
+  PUBLIC_PASSAGE_COLUMNS,
+  PUBLIC_QUESTION_COLUMNS,
+  PUBLIC_TEST_PAPER_COLUMNS,
+  toPublicExamPaperBundle,
+  toPublicTestPaper,
+  type PublicExamInput,
+  type PublicExamPaperBundle,
+  type PublicPassageInput,
+  type PublicQuestionInput,
+  type PublicTestPaper,
+  type PublicTestPaperInput,
+} from '@/src/application/dto/exam';
+import { assertNoAnswerKeyLeak } from '@/src/application/dto/serverAssertions';
 
-export interface ExamPaperBundle {
-  paper: TestPaper;
-  questions: Question[];
-  passages: Passage[];
-  exam?: Exam | null;
-}
+export type ExamPaperBundle = PublicExamPaperBundle;
 
-/**
- * Normalizes question options safely to QuestionOptionMap.
- */
-function normalizeOptions(rawOptions: unknown): QuestionOptionMap {
-  if (!rawOptions) return {};
-  if (typeof rawOptions === 'string') {
-    try {
-      return JSON.parse(rawOptions) as QuestionOptionMap;
-    } catch {
-      return {};
-    }
+export class ExamCatalogError extends Error {
+  readonly code: 'UNAVAILABLE';
+
+  constructor(code: 'UNAVAILABLE', message: string) {
+    super(message);
+    this.name = 'ExamCatalogError';
+    this.code = code;
   }
-  return rawOptions as QuestionOptionMap;
 }
 
-/**
- * Fetches an exam paper and its associated questions/passages by slug or paper ID.
- * Falls back gracefully to realistic mock data if Supabase is unconfigured or encounters an error.
- */
-export async function getTestPaperBySlug(slug: string): Promise<ExamPaperBundle> {
-  const defaultFallback: ExamPaperBundle = {
+export function isDemoFallbackAllowed(): boolean {
+  return (
+    process.env.NODE_ENV !== 'production' &&
+    process.env.ALLOW_UNAUTHENTICATED_DEMO === 'true'
+  );
+}
+
+function getMockPublicPaperBundle(): PublicExamPaperBundle {
+  const bundle = toPublicExamPaperBundle({
     paper: mockTestPaper,
     questions: mockQuestions,
     passages: mockPassages,
     exam: mockExam,
-  };
+  });
+  assertNoAnswerKeyLeak(bundle);
+  return bundle;
+}
 
-  if (!isSupabaseConfigured()) {
-    return defaultFallback;
+/**
+ * Fetches a published exam paper and its public questions/passages by slug or paper ID.
+ * Fails closed when Supabase is unconfigured or errors occur unless explicit dev demo mode is enabled.
+ * Returns `null` when Supabase succeeds cleanly and no published paper matches `slug`.
+ */
+export async function getTestPaperBySlug(slug: string): Promise<PublicExamPaperBundle | null> {
+  if (!isSupabaseServerConfigured()) {
+    if (isDemoFallbackAllowed()) {
+      return getMockPublicPaperBundle();
+    }
+    throw new ExamCatalogError(
+      'UNAVAILABLE',
+      'Exam catalog service is not configured.'
+    );
+  }
+
+  const supabase = createPublicServerSupabaseClient();
+  if (!supabase) {
+    if (isDemoFallbackAllowed()) {
+      return getMockPublicPaperBundle();
+    }
+    throw new ExamCatalogError(
+      'UNAVAILABLE',
+      'Exam catalog client could not be initialized.'
+    );
   }
 
   try {
-    let paper: TestPaper | null = null;
-    let exam: Exam | null = null;
+    let paper: PublicTestPaperInput | null = null;
+    let exam: PublicExamInput | null = null;
 
     // 1. Try finding exam by slug first (e.g., 'aissee', 'jnvst')
-    const { data: examData } = await supabase
+    const { data: examData, error: examError } = await supabase
       .from('exams')
-      .select('*')
+      .select(PUBLIC_EXAM_COLUMNS)
       .eq('slug', slug)
       .maybeSingle();
 
+    if (examError) {
+      throw new ExamCatalogError(
+        'UNAVAILABLE',
+        `Failed to query exam catalog: ${examError.message}`
+      );
+    }
+
     if (examData) {
-      exam = examData;
+      exam = examData as unknown as PublicExamInput;
       // Get the latest published paper for this exam
-      const { data: paperData } = await supabase
+      const { data: paperData, error: paperError } = await supabase
         .from('test_papers')
-        .select('*')
-        .eq('exam_id', examData.id)
+        .select(PUBLIC_TEST_PAPER_COLUMNS)
+        .eq('exam_id', exam.id)
         .eq('is_published', true)
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle();
 
-      paper = paperData;
+      if (paperError) {
+        throw new ExamCatalogError(
+          'UNAVAILABLE',
+          `Failed to query published papers: ${paperError.message}`
+        );
+      }
+
+      paper = (paperData as unknown as PublicTestPaperInput | null) ?? null;
     }
 
-    // 2. If not found by exam slug, check if slug is directly a paper ID or matches mock paper
+    // 2. If not found by exam slug, check if slug is directly a published paper ID
     if (!paper) {
-      const { data: paperById } = await supabase
+      const { data: paperById, error: paperByIdError } = await supabase
         .from('test_papers')
-        .select('*')
+        .select(PUBLIC_TEST_PAPER_COLUMNS)
         .eq('id', slug)
         .eq('is_published', true)
         .maybeSingle();
 
+      if (paperByIdError) {
+        throw new ExamCatalogError(
+          'UNAVAILABLE',
+          `Failed to query paper by identifier: ${paperByIdError.message}`
+        );
+      }
+
       if (paperById) {
-        paper = paperById;
-        const { data: linkedExam } = await supabase
+        paper = paperById as unknown as PublicTestPaperInput;
+        const { data: linkedExam, error: linkedExamError } = await supabase
           .from('exams')
-          .select('*')
+          .select(PUBLIC_EXAM_COLUMNS)
           .eq('id', paper.exam_id)
           .maybeSingle();
-        exam = linkedExam;
+
+        if (linkedExamError) {
+          throw new ExamCatalogError(
+            'UNAVAILABLE',
+            `Failed to query linked exam: ${linkedExamError.message}`
+          );
+        }
+
+        exam = (linkedExam as unknown as PublicExamInput | null) ?? null;
       }
     }
 
-    // If still no paper found in database, fall back
     if (!paper) {
-      console.warn(`[examService] No published paper found for "${slug}". Using mock data fallback.`);
-      return defaultFallback;
+      if (isDemoFallbackAllowed()) {
+        return getMockPublicPaperBundle();
+      }
+      return null;
     }
 
-    // 3. Fetch linked reading passages
-    const { data: passagesData } = await supabase
+    // 3. Fetch linked reading passages with explicit safe column list
+    const { data: passagesData, error: passagesError } = await supabase
       .from('passages')
-      .select('*')
+      .select(PUBLIC_PASSAGE_COLUMNS)
       .eq('paper_id', paper.id);
 
-    // 4. Fetch questions ordered by question_number
+    if (passagesError) {
+      throw new ExamCatalogError(
+        'UNAVAILABLE',
+        `Failed to query paper passages: ${passagesError.message}`
+      );
+    }
+
+    // 4. Fetch questions with explicit safe column list (NEVER correct_option or explanation)
     const { data: questionsData, error: questionsError } = await supabase
       .from('questions')
-      .select('*')
+      .select(PUBLIC_QUESTION_COLUMNS)
       .eq('paper_id', paper.id)
       .order('question_number', { ascending: true });
 
-    if (questionsError || !questionsData || questionsData.length === 0) {
-      console.warn(`[examService] No questions found for paper "${paper.id}". Falling back.`);
-      return defaultFallback;
+    if (questionsError) {
+      throw new ExamCatalogError(
+        'UNAVAILABLE',
+        `Failed to query paper questions: ${questionsError.message}`
+      );
     }
 
-    const formattedQuestions: Question[] = questionsData.map((q) => ({
-      ...q,
-      options: normalizeOptions(q.options),
-    }));
+    if (!questionsData || questionsData.length === 0) {
+      if (isDemoFallbackAllowed()) {
+        return getMockPublicPaperBundle();
+      }
+      return null;
+    }
 
-    return {
+    const bundle = toPublicExamPaperBundle({
       paper,
-      questions: formattedQuestions,
-      passages: passagesData || [],
+      questions: questionsData as unknown as PublicQuestionInput[],
+      passages: (passagesData as unknown as PublicPassageInput[] | null) ?? [],
       exam,
-    };
+    });
+    assertNoAnswerKeyLeak(bundle);
+    return bundle;
   } catch (err) {
-    console.error('[examService] Error fetching test paper from Supabase:', err);
-    return defaultFallback;
+    if (isDemoFallbackAllowed()) {
+      return getMockPublicPaperBundle();
+    }
+    if (err instanceof ExamCatalogError) {
+      throw err;
+    }
+    throw new ExamCatalogError(
+      'UNAVAILABLE',
+      'Unexpected error while fetching exam paper.'
+    );
   }
 }
 
 /**
- * Fetches all published test papers for the portal directory.
+ * Fetches all published test papers as safe public DTOs for the portal directory.
+ * Fails closed when Supabase is unconfigured or query fails unless explicit dev demo mode is enabled.
  */
-export async function getPublishedPapers(): Promise<TestPaper[]> {
-  if (!isSupabaseConfigured()) {
-    return [mockTestPaper];
+export async function getPublishedPapers(): Promise<PublicTestPaper[]> {
+  if (!isSupabaseServerConfigured()) {
+    if (isDemoFallbackAllowed()) {
+      const demo = [toPublicTestPaper(mockTestPaper)];
+      assertNoAnswerKeyLeak(demo);
+      return demo;
+    }
+    throw new ExamCatalogError(
+      'UNAVAILABLE',
+      'Exam catalog service is not configured.'
+    );
+  }
+
+  const supabase = createPublicServerSupabaseClient();
+  if (!supabase) {
+    if (isDemoFallbackAllowed()) {
+      const demo = [toPublicTestPaper(mockTestPaper)];
+      assertNoAnswerKeyLeak(demo);
+      return demo;
+    }
+    throw new ExamCatalogError(
+      'UNAVAILABLE',
+      'Exam catalog client could not be initialized.'
+    );
   }
 
   try {
     const { data, error } = await supabase
       .from('test_papers')
-      .select('*')
+      .select(PUBLIC_TEST_PAPER_COLUMNS)
       .eq('is_published', true)
       .order('year', { ascending: false });
 
-    if (error || !data || data.length === 0) {
-      return [mockTestPaper];
+    if (error) {
+      throw new ExamCatalogError(
+        'UNAVAILABLE',
+        `Failed to fetch published papers: ${error.message}`
+      );
     }
 
-    return data;
+    if (!data || data.length === 0) {
+      return [];
+    }
+
+    const papers = (data as unknown as PublicTestPaperInput[]).map((row) =>
+      toPublicTestPaper(row)
+    );
+    assertNoAnswerKeyLeak(papers);
+    return papers;
   } catch (err) {
-    console.error('[examService] Error fetching published papers:', err);
-    return [mockTestPaper];
+    if (isDemoFallbackAllowed()) {
+      const demo = [toPublicTestPaper(mockTestPaper)];
+      assertNoAnswerKeyLeak(demo);
+      return demo;
+    }
+    if (err instanceof ExamCatalogError) {
+      throw err;
+    }
+    throw new ExamCatalogError(
+      'UNAVAILABLE',
+      'Unexpected error while fetching published papers.'
+    );
   }
 }
