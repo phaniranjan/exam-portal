@@ -89,6 +89,7 @@ describe('Phase 2.3b student auth & guardian credential route contracts (TDD)', 
 
   afterEach(() => {
     vi.unstubAllEnvs();
+    delete process.env.APP_ORIGIN;
     if (originalNodeEnv !== undefined) vi.stubEnv('NODE_ENV', originalNodeEnv);
     if (originalSecret !== undefined) {
       process.env.STUDENT_SESSION_SECRET = originalSecret;
@@ -119,6 +120,7 @@ describe('Phase 2.3b student auth & guardian credential route contracts (TDD)', 
     expect(missingOriginRes.status).toBe(403);
 
     vi.stubEnv('NODE_ENV', 'production');
+    process.env.APP_ORIGIN = 'https://portal.example';
     mockStudentAuthService.loginWithPin.mockResolvedValueOnce({
       rawSessionToken: 'opaque-raw-secret-token-value',
       expiresAt: '2026-12-12T02:00:00.000Z',
@@ -136,7 +138,7 @@ describe('Phase 2.3b student auth & guardian credential route contracts (TDD)', 
       new NextRequest('http://localhost/api/auth/student/login', {
         method: 'POST',
         headers: {
-          Origin: 'http://localhost',
+          Origin: 'https://portal.example',
           'x-forwarded-for': '203.0.113.10, 10.0.0.1',
         },
         body: JSON.stringify({ username: 'aarav.06', pin: '482915' }),

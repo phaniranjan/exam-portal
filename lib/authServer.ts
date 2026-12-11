@@ -125,47 +125,88 @@ export function readCookieValue(req: Request, cookieName: string): string | null
   return null;
 }
 
-const VALID_HOST_PATTERN = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/;
+const LOCAL_DEV_ORIGINS = [
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  'http://localhost',
+  'http://127.0.0.1',
+] as const;
 
-function collectAllowedOrigins(req: Request): Set<string> {
-  const allowed = new Set<string>();
-  let reqProtocol = 'http:';
+function addNormalizedHttpOrigin(
+  target: Set<string>,
+  rawCandidate: string | undefined
+): void {
+  const trimmed = rawCandidate?.trim();
+  if (!trimmed) return;
   try {
-    const reqUrl = new URL(req.url);
-    reqProtocol = reqUrl.protocol;
-    allowed.add(reqUrl.origin);
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return;
+    }
+    if (parsed.origin && parsed.origin !== 'null') {
+      target.add(parsed.origin);
+    }
   } catch {
-    // Ignore unparseable URL fallback
+    // Ignore malformed configured origin entries
   }
+}
 
-  const forwardedHost = req.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
-  const hostHeader = req.headers.get('host')?.trim();
-  const forwardedProto = req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim();
+/**
+ * Resolves trusted browser origins strictly from configured canonical application
+ * origins (`APP_ORIGIN`, `NEXT_PUBLIC_APP_URL`, `CSRF_TRUSTED_ORIGINS`) and explicit
+ * local development origins outside production. Never trusts `Host`, `X-Forwarded-*`,
+ * or `req.url` as browser-origin authorities.
+ */
+export function getTrustedCsrfOrigins(): ReadonlySet<string> {
+  const trusted = new Set<string>();
 
-  for (const candidateHost of [forwardedHost, hostHeader]) {
-    if (candidateHost && VALID_HOST_PATTERN.test(candidateHost)) {
-      if (forwardedProto === 'http' || forwardedProto === 'https') {
-        allowed.add(`${forwardedProto}://${candidateHost}`);
-      }
-      allowed.add(`${reqProtocol}//${candidateHost}`);
+  addNormalizedHttpOrigin(trusted, process.env.APP_ORIGIN);
+  addNormalizedHttpOrigin(trusted, process.env.NEXT_PUBLIC_APP_URL);
+
+  const allowlist = process.env.CSRF_TRUSTED_ORIGINS;
+  if (allowlist) {
+    for (const candidate of allowlist.split(',')) {
+      addNormalizedHttpOrigin(trusted, candidate);
     }
   }
 
-  const configuredAppUrl = process.env.NEXT_PUBLIC_APP_URL?.trim();
-  if (configuredAppUrl) {
-    try {
-      allowed.add(new URL(configuredAppUrl).origin);
-    } catch {
-      // Ignore invalid configured URL
+  if (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test') {
+    for (const localOrigin of LOCAL_DEV_ORIGINS) {
+      trusted.add(localOrigin);
     }
   }
 
-  return allowed;
+  return trusted;
+}
+
+function assertHeaderMatchesTrustedOrigin(
+  rawHeaderValue: string,
+  headerLabel: 'Origin' | 'Referer',
+  trustedOrigins: ReadonlySet<string>
+): void {
+  const trimmed = rawHeaderValue.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') {
+    throw new CsrfForbiddenError(`Missing or null ${headerLabel} header is not permitted.`);
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new CsrfForbiddenError(`Malformed ${headerLabel} header.`);
+  }
+
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    !trustedOrigins.has(parsed.origin)
+  ) {
+    throw new CsrfForbiddenError(`Request ${headerLabel} does not match a trusted server origin.`);
+  }
 }
 
 /**
  * Protects cookie-authenticated state-changing routes against CSRF via
- * Fetch-Metadata + Origin/Referer same-origin verification.
+ * Fetch-Metadata + configured trusted-origin Origin/Referer verification.
  */
 export function assertSameOriginForCookieMutation(
   req: Request,
@@ -176,36 +217,20 @@ export function assertSameOriginForCookieMutation(
     throw new CsrfForbiddenError('Cross-site requests are prohibited.');
   }
 
-  const allowedOrigins = collectAllowedOrigins(req);
+  const trustedOrigins = getTrustedCsrfOrigins();
   const originHeader = req.headers.get('origin');
+  const refererHeader = req.headers.get('referer');
+
   if (originHeader !== null) {
-    const trimmed = originHeader.trim();
-    if (!trimmed || trimmed.toLowerCase() === 'null') {
-      throw new CsrfForbiddenError('Missing or null Origin header is not permitted.');
-    }
-    let parsedOrigin: string;
-    try {
-      parsedOrigin = new URL(trimmed).origin;
-    } catch {
-      throw new CsrfForbiddenError('Malformed Origin header.');
-    }
-    if (!allowedOrigins.has(parsedOrigin)) {
-      throw new CsrfForbiddenError('Request Origin does not match server origin.');
+    assertHeaderMatchesTrustedOrigin(originHeader, 'Origin', trustedOrigins);
+    if (refererHeader !== null) {
+      assertHeaderMatchesTrustedOrigin(refererHeader, 'Referer', trustedOrigins);
     }
     return;
   }
 
-  const refererHeader = req.headers.get('referer');
   if (refererHeader !== null) {
-    let parsedRefererOrigin: string;
-    try {
-      parsedRefererOrigin = new URL(refererHeader.trim()).origin;
-    } catch {
-      throw new CsrfForbiddenError('Malformed Referer header.');
-    }
-    if (!allowedOrigins.has(parsedRefererOrigin)) {
-      throw new CsrfForbiddenError('Request Referer does not match server origin.');
-    }
+    assertHeaderMatchesTrustedOrigin(refererHeader, 'Referer', trustedOrigins);
     return;
   }
 
