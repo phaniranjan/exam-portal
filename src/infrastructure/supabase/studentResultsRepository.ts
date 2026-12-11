@@ -68,10 +68,22 @@ export class SupabaseStudentResultsRepository implements StudentResultsRepositor
     });
   }
 
+  private assertOwnedAttemptRows(attemptRows: readonly Record<string, unknown>[]): void {
+    for (const row of attemptRows) {
+      const attemptOwnerId = row.user_id ? String(row.user_id) : null;
+      if (!attemptOwnerId || attemptOwnerId !== this.normalizedActorUserId) {
+        throw new AttemptOwnershipError(
+          'You do not have permission to view this attempt result.'
+        );
+      }
+    }
+  }
+
   private async hydrateAttemptRecords(
     attemptRows: Array<Record<string, unknown>>
   ): Promise<PersistedEvaluatedAttemptRecord[]> {
     if (attemptRows.length === 0) return [];
+    this.assertOwnedAttemptRows(attemptRows);
 
     const supabase = this.getServiceClient(
       'Load persisted evaluation summaries and exam metadata for authenticated student'
@@ -205,9 +217,9 @@ export class SupabaseStudentResultsRepository implements StudentResultsRepositor
       throw new Error(`Failed to fetch evaluated attempts: ${error.message}`);
     }
 
-    return this.hydrateAttemptRecords(
-      (data ?? []) as unknown as Array<Record<string, unknown>>
-    );
+    const attemptRows = (data ?? []) as unknown as Array<Record<string, unknown>>;
+    this.assertOwnedAttemptRows(attemptRows);
+    return this.hydrateAttemptRecords(attemptRows);
   }
 
   async findAttemptResultRecord(
@@ -230,15 +242,10 @@ export class SupabaseStudentResultsRepository implements StudentResultsRepositor
     }
     if (!data) return null;
 
-    const attemptRow = data as unknown as Record<string, unknown>;
-    const attemptOwnerId = attemptRow.user_id ? String(attemptRow.user_id) : null;
-    if (!attemptOwnerId || attemptOwnerId !== this.normalizedActorUserId) {
-      throw new AttemptOwnershipError(
-        'You do not have permission to view this attempt result.'
-      );
-    }
+    const attemptRows = [data as unknown as Record<string, unknown>];
+    this.assertOwnedAttemptRows(attemptRows);
 
-    const hydrated = await this.hydrateAttemptRecords([attemptRow]);
+    const hydrated = await this.hydrateAttemptRecords(attemptRows);
     return hydrated[0] ?? null;
   }
 
@@ -267,9 +274,9 @@ export class SupabaseStudentResultsRepository implements StudentResultsRepositor
       throw new Error(`Failed to fetch paper attempt history: ${error.message}`);
     }
 
-    return this.hydrateAttemptRecords(
-      (data ?? []) as unknown as Array<Record<string, unknown>>
-    );
+    const attemptRows = (data ?? []) as unknown as Array<Record<string, unknown>>;
+    this.assertOwnedAttemptRows(attemptRows);
+    return this.hydrateAttemptRecords(attemptRows);
   }
 
   async getCurrentEvaluationReviewForUser(

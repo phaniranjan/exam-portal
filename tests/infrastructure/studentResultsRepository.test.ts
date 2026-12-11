@@ -8,6 +8,7 @@ const ATTEMPT_B_ID = 'e1000000-0000-0000-0000-000000000002';
 const PAPER_ID = 'b0000000-0000-0000-0000-000000000001';
 
 const queriedTables: string[] = [];
+let mockAttemptListRows: Array<Record<string, unknown>> = [];
 
 const studentAAttemptRow = {
   id: ATTEMPT_A_ID,
@@ -149,6 +150,68 @@ function makeTableBuilder(table: string) {
         });
         return;
       }
+      if (table === 'user_attempts') {
+        resolve({ data: mockAttemptListRows, error: null });
+        return;
+      }
+      if (table === 'attempt_evaluations') {
+        resolve({
+          data: [
+            {
+              id: 'ae000000-0000-0000-0000-000000000001',
+              attempt_id: ATTEMPT_A_ID,
+              evaluation_revision: 1,
+              evaluation_reason: 'INITIAL_SUBMISSION',
+              scoring_algorithm_version: 'assessment-v1',
+              total_score: 3,
+              raw_score: 3,
+              max_score: 3,
+              percentage: 100,
+              accuracy: 100,
+              correct_count: 1,
+              incorrect_count: 0,
+              unanswered_count: 0,
+              section_breakdown: [],
+              evaluated_at: '2026-12-11T10:10:00.000Z',
+            },
+          ],
+          error: null,
+        });
+        return;
+      }
+      if (table === 'test_papers') {
+        resolve({
+          data: [
+            {
+              id: PAPER_ID,
+              exam_id: 'a0000000-0000-0000-0000-000000000001',
+              title: 'AISSEE Paper',
+              year: 2024,
+              target_class: 6,
+              duration_minutes: 25,
+              total_marks: 3,
+              sections: ['Mathematics'],
+              is_published: true,
+            },
+          ],
+          error: null,
+        });
+        return;
+      }
+      if (table === 'exams') {
+        resolve({
+          data: [
+            {
+              id: 'a0000000-0000-0000-0000-000000000001',
+              slug: 'aissee',
+              name: 'AISSEE',
+              target_classes: [6, 9],
+            },
+          ],
+          error: null,
+        });
+        return;
+      }
       resolve({ data: [], error: null });
     },
   };
@@ -165,6 +228,7 @@ vi.mock('@/lib/supabaseServer', () => ({
 describe('SupabaseStudentResultsRepository repository-level ownership enforcement', () => {
   beforeEach(() => {
     queriedTables.length = 0;
+    mockAttemptListRows = [studentAAttemptRow];
   });
 
   it('rejects getCurrentEvaluationReviewForUser when Student A repository tries to read Student B attempt or passes mismatched actorUserId', async () => {
@@ -226,5 +290,36 @@ describe('SupabaseStudentResultsRepository repository-level ownership enforcemen
     expect(review?.attemptId).toBe(ATTEMPT_A_ID);
     expect(review?.answerKey[0]?.correctOption).toBe('A');
     expect(review?.answerKey[0]?.explanation).toBe('Pinned rev 1 explanation');
+  });
+
+  it('rejects foreign or unowned attempt rows returned by list queries before hydrating evaluations or papers', async () => {
+    const { AttemptOwnershipError } = await import('@/src/domain/attempts');
+    const { SupabaseStudentResultsRepository } = await import(
+      '@/src/infrastructure/supabase/studentResultsRepository'
+    );
+
+    const repoForStudentA = new SupabaseStudentResultsRepository(STUDENT_A_ID);
+
+    mockAttemptListRows = [studentAAttemptRow, studentBAttemptRow];
+    await expect(repoForStudentA.listEvaluatedAttemptsForStudent(STUDENT_A_ID)).rejects.toThrow(
+      AttemptOwnershipError
+    );
+    expect(queriedTables).not.toContain('attempt_evaluations');
+    expect(queriedTables).not.toContain('test_papers');
+
+    queriedTables.length = 0;
+    mockAttemptListRows = [{ ...studentAAttemptRow, user_id: null }];
+    await expect(
+      repoForStudentA.listEvaluatedAttemptsForStudentPaper(STUDENT_A_ID, PAPER_ID)
+    ).rejects.toThrow(AttemptOwnershipError);
+    expect(queriedTables).not.toContain('attempt_evaluations');
+    expect(queriedTables).not.toContain('test_papers');
+
+    queriedTables.length = 0;
+    mockAttemptListRows = [studentAAttemptRow];
+    const ownedHistory = await repoForStudentA.listEvaluatedAttemptsForStudent(STUDENT_A_ID);
+    expect(ownedHistory).toHaveLength(1);
+    expect(ownedHistory[0]?.attemptId).toBe(ATTEMPT_A_ID);
+    expect(ownedHistory[0]?.totalScore).toBe(3);
   });
 });
