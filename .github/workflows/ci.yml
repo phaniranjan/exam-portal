@@ -96,7 +96,9 @@ jobs:
             -f supabase/migrations/006_guardian_onboarding_rpcs.sql \
             -f tests/db/migration_006_postgres_integration.sql \
             -f supabase/migrations/007_student_auth_and_pin_rpcs.sql \
-            -f tests/db/migration_007_postgres_integration.sql
+            -f tests/db/migration_007_postgres_integration.sql \
+            -f supabase/migrations/008_published_paper_summaries.sql \
+            -f tests/db/migration_008_postgres_integration.sql
           bash tests/db/test_migration_007_session_rotation_race.sh
 
           set +e
@@ -179,4 +181,7 @@ jobs:
             -f supabase/migrations/006_guardian_onboarding_rpcs.sql \
             -f supabase/migrations/007_student_auth_and_pin_rpcs.sql \
             -f supabase/rollbacks/007_student_auth_and_pin_rpcs_rollback.sql \
-            -f supabase/migrations/007_student_auth_and_pin_rpcs.sql
+            -f supabase/migrations/007_student_auth_and_pin_rpcs.sql \
+            -f supabase/migrations/008_published_paper_summaries.sql \
+            -f supabase/rollbacks/008_published_paper_summaries_rollback.sql \
+            -f supabase/migrations/008_published_paper_summaries.sql

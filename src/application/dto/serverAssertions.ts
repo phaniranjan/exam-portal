@@ -20,26 +20,68 @@ const FORBIDDEN_PUBLIC_KEYS = new Set([
   'NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY',
 ]);
 
-/**
- * Recursively asserts that no answer-key, explanation, or privileged secret keys
- * are present on a student-facing payload before crossing the RSC/API boundary.
- */
-export function assertNoAnswerKeyLeak(value: unknown, currentPath = 'root'): void {
+const FORBIDDEN_SESSION_TOKEN_KEYS = new Set([
+  'activeSessionToken',
+  'active_session_token',
+  'rawSessionToken',
+  'sessionToken',
+  'session_token',
+  'tokenHash',
+  'token_hash',
+  'pinHash',
+  'pin_hash',
+]);
+
+const FORBIDDEN_STUDENT_PAYLOAD_KEYS = new Set([
+  ...FORBIDDEN_PUBLIC_KEYS,
+  ...FORBIDDEN_SESSION_TOKEN_KEYS,
+]);
+
+function assertNoForbiddenKeys(
+  value: unknown,
+  forbiddenKeys: ReadonlySet<string>,
+  currentPath = 'root'
+): void {
   if (value === null || typeof value !== 'object') {
     return;
   }
 
   if (Array.isArray(value)) {
-    value.forEach((item, index) => assertNoAnswerKeyLeak(item, `${currentPath}[${index}]`));
+    value.forEach((item, index) =>
+      assertNoForbiddenKeys(item, forbiddenKeys, `${currentPath}[${index}]`)
+    );
     return;
   }
 
   for (const [key, nested] of Object.entries(value)) {
-    if (FORBIDDEN_PUBLIC_KEYS.has(key)) {
+    if (forbiddenKeys.has(key)) {
       throw new Error(
-        `Forbidden secret or answer-key field "${key}" detected at ${currentPath}.${key}`
+        `Forbidden secret or sensitive field "${key}" detected at ${currentPath}.${key}`
       );
     }
-    assertNoAnswerKeyLeak(nested, `${currentPath}.${key}`);
+    assertNoForbiddenKeys(nested, forbiddenKeys, `${currentPath}.${key}`);
   }
+}
+
+/**
+ * Recursively asserts that no answer-key, explanation, or privileged secret keys
+ * are present on a student-facing payload before crossing the RSC/API boundary.
+ */
+export function assertNoAnswerKeyLeak(value: unknown, currentPath = 'root'): void {
+  assertNoForbiddenKeys(value, FORBIDDEN_PUBLIC_KEYS, currentPath);
+}
+
+/**
+ * Recursively asserts that no session tokens, attempt concurrency tokens, or credential
+ * digests are exposed on dashboard/results payloads.
+ */
+export function assertNoSessionTokenLeak(value: unknown, currentPath = 'root'): void {
+  assertNoForbiddenKeys(value, FORBIDDEN_SESSION_TOKEN_KEYS, currentPath);
+}
+
+/**
+ * Enforces both answer-key and session-token leak checks on student dashboard/catalog payloads.
+ */
+export function assertSafeStudentPayload(value: unknown, currentPath = 'root'): void {
+  assertNoForbiddenKeys(value, FORBIDDEN_STUDENT_PAYLOAD_KEYS, currentPath);
 }

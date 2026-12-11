@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation';
 import {
   AlertCircle,
   ArrowRight,
+  Award,
   BookOpen,
   Clock,
   GraduationCap,
@@ -15,6 +16,7 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
+import { formatDurationTimer, formatTargetClassLabel } from '@/lib/utils';
 import type { StudentDashboardDto } from '@/src/application/dto/studentDashboard';
 
 export interface DashboardErrorState {
@@ -25,25 +27,6 @@ export interface DashboardErrorState {
 interface StudentDashboardClientProps {
   readonly initialDashboard: StudentDashboardDto | null;
   readonly initialError?: DashboardErrorState | null;
-}
-
-function formatRemainingDuration(totalSeconds: number): string {
-  const safe = Math.max(0, Math.floor(totalSeconds));
-  const hours = Math.floor(safe / 3600);
-  const minutes = Math.floor((safe % 3600) / 60);
-  const seconds = safe % 60;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  if (hours > 0) {
-    return `${hours}:${pad(minutes)}:${pad(seconds)}`;
-  }
-  return `${pad(minutes)}:${pad(seconds)}`;
-}
-
-function formatClassLabel(targetClass: number | null): string {
-  if (targetClass === 6 || targetClass === 9) {
-    return `Class ${targetClass}`;
-  }
-  return 'All Classes';
 }
 
 export default function StudentDashboardClient({
@@ -262,6 +245,14 @@ export default function StudentDashboardClient({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+            <Link
+              href="/results"
+              className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/70 text-blue-700 dark:text-blue-200 text-xs sm:text-sm font-semibold transition-colors"
+            >
+              <Award className="w-4 h-4" />
+              <span>My Results</span>
+            </Link>
+
             <button
               type="button"
               onClick={() => void refreshDashboard()}
@@ -323,7 +314,7 @@ export default function StudentDashboardClient({
 
             <div className="flex flex-wrap items-center gap-2.5">
               <span className="inline-flex items-center px-3 py-1 rounded-full text-xs sm:text-sm font-bold bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-200">
-                {formatClassLabel(profile.targetClass)}
+                {formatTargetClassLabel(profile.targetClass)}
               </span>
               <span className="inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-xs sm:text-sm font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
                 <ShieldCheck className="w-4 h-4" />
@@ -370,7 +361,7 @@ export default function StudentDashboardClient({
                     </span>
                   )}
                   <span className="px-2.5 py-0.5 rounded-full bg-white/15 text-xs font-semibold">
-                    {formatClassLabel(activeAttempt.targetClass)}
+                    {formatTargetClassLabel(activeAttempt.targetClass)}
                   </span>
                 </div>
 
@@ -379,7 +370,7 @@ export default function StudentDashboardClient({
                 <div className="flex flex-wrap items-center gap-4 text-sm text-blue-100">
                   <span className="inline-flex items-center space-x-1.5 font-semibold">
                     <Clock className="w-4 h-4" />
-                    <span>Time left: {formatRemainingDuration(remainingSeconds)}</span>
+                    <span>Time left: {formatDurationTimer(remainingSeconds)}</span>
                   </span>
                   <span>
                     {activeAttempt.answeredCount}{' '}
@@ -425,7 +416,7 @@ export default function StudentDashboardClient({
                 No examinations are available right now
               </p>
               <p className="text-sm text-slate-500 dark:text-slate-400">
-                Published practice papers for {formatClassLabel(profile.targetClass)} will appear here
+                Published practice papers for {formatTargetClassLabel(profile.targetClass)} will appear here
                 once ready.
               </p>
             </div>
@@ -442,7 +433,7 @@ export default function StudentDashboardClient({
                         {paper.examName ?? 'Entrance Exam'}
                       </span>
                       <span className="text-xs font-semibold px-2.5 py-1 rounded-md bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                        {formatClassLabel(paper.targetClass)} • {paper.year}
+                        {formatTargetClassLabel(paper.targetClass)} • {paper.year}
                       </span>
                     </div>
 

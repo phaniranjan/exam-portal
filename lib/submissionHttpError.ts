@@ -10,6 +10,7 @@ import {
   PaperNotFoundError,
   SyncVersionConflictError,
 } from '@/src/application/services/attemptSubmissionService';
+import { AttemptNotEvaluatedError } from '@/src/application/services/studentResultsService';
 import {
   StudentAuthForbiddenError,
   StudentPinResetRequiredError,
@@ -46,7 +47,8 @@ export function toSubmissionErrorResponse(err: unknown): NextResponse {
     err instanceof SessionConflictError ||
     err instanceof SyncVersionConflictError ||
     err instanceof IdempotencyConflictError ||
-    err instanceof AttemptAlreadyEvaluatedError
+    err instanceof AttemptAlreadyEvaluatedError ||
+    err instanceof AttemptNotEvaluatedError
   ) {
     return NextResponse.json({ error: err.message }, { status: 409 });
   }

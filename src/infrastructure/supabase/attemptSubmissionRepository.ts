@@ -148,10 +148,15 @@ function throwMappedRpcError(error: { code?: string; message?: string }): never 
 export function createSupabaseAttemptSubmissionRepository(
   actorUserId: string
 ): AttemptSubmissionRepository {
+  const normalizedActorUserId = actorUserId?.trim() ?? '';
+  if (!normalizedActorUserId) {
+    throw new Error('Authenticated actorUserId is required for attempt submission repository.');
+  }
+
   const client = createPrivilegedServiceRoleClient({
     authorizedBy: 'authenticated_owner',
     reason: 'Authenticated student attempt lifecycle, sync, protected answer-key scoring, and transactional evaluation persistence',
-    actorId: actorUserId,
+    actorId: normalizedActorUserId,
   });
 
   async function resolvePaperDuration(paperId: string): Promise<number> {
@@ -506,10 +511,16 @@ export function createSupabaseAttemptSubmissionRepository(
       const attempt = await this.findAttemptById(attemptId);
       if (!attempt) return null;
 
+      if (!attempt.userId || attempt.userId !== normalizedActorUserId) {
+        throw new AttemptOwnershipError(
+          'Authenticated user does not own this attempt evaluation.'
+        );
+      }
+
       const { data: evalData, error: evalErr } = await client
         .from('attempt_evaluations')
         .select(EVALUATION_COLUMNS)
-        .eq('attempt_id', attemptId)
+        .eq('attempt_id', attempt.id)
         .eq('is_current', true)
         .maybeSingle();
 
@@ -519,6 +530,11 @@ export function createSupabaseAttemptSubmissionRepository(
       if (!evalData) return null;
 
       const evalRow = evalData as unknown as Record<string, unknown>;
+      if (String(evalRow.attempt_id) !== attempt.id) {
+        throw new Error(
+          `Attempt evaluation "${String(evalRow.id)}" does not match verified attempt "${attempt.id}".`
+        );
+      }
       const { data: itemsData, error: itemsErr } = await client
         .from('attempt_evaluation_items')
         .select(EVALUATION_ITEM_COLUMNS)

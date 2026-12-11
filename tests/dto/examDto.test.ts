@@ -14,7 +14,11 @@ import {
   type EvaluatedAttemptReview,
   type PublicQuestion,
 } from '@/src/application/dto/exam';
-import { assertNoAnswerKeyLeak } from '@/src/application/dto/serverAssertions';
+import {
+  assertNoAnswerKeyLeak,
+  assertNoSessionTokenLeak,
+  assertSafeStudentPayload,
+} from '@/src/application/dto/serverAssertions';
 import { mockExam, mockPassages, mockQuestions, mockTestPaper } from '@/lib/mockData';
 
 describe('Public Exam DTO boundary', () => {
@@ -210,5 +214,20 @@ describe('Public Exam DTO boundary', () => {
         answerKey: [{ questionId: 'q1', isCorrect: 'yes' }],
       })
     ).toBeNull();
+  });
+
+  it('assertNoSessionTokenLeak and assertSafeStudentPayload reject activeSessionToken, active_session_token, and auth session secrets', () => {
+    expect(() =>
+      assertNoSessionTokenLeak({ activeAttempt: { activeSessionToken: 'tok-1' } })
+    ).toThrow(/activeSessionToken/i);
+    expect(() =>
+      assertNoSessionTokenLeak({ active_session_token: 'tok-2' })
+    ).toThrow(/active_session_token/i);
+    expect(() =>
+      assertSafeStudentPayload({ profile: { sessionToken: 'tok-3' } })
+    ).toThrow(/sessionToken/i);
+    expect(() =>
+      assertSafeStudentPayload({ profile: { id: 'stu-1', displayName: 'Aarav' } })
+    ).not.toThrow();
   });
 });
