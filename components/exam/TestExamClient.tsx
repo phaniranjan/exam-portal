@@ -49,6 +49,17 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [serverResult, setServerResult] = useState<EvaluatedAttemptReview | null>(null);
+  const submitIdempotencyKeyRef = React.useRef<string | null>(null);
+
+  const getOrCreateSubmitIdempotencyKey = useCallback(() => {
+    if (!submitIdempotencyKeyRef.current) {
+      submitIdempotencyKeyRef.current =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `submit-${paper.id}-${Date.now()}`;
+    }
+    return submitIdempotencyKeyRef.current;
+  }, [paper.id]);
 
   // Reference to submit handler for auto-submit timer callback
   const finalSubmitRef = React.useRef<() => void>(() => {});
@@ -85,26 +96,26 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     [passages, currentQuestion]
   );
 
-  // Final submission trigger - calls /api/submit-test
+  // Final submission trigger - calls authenticated/idempotent /api/submit-test
   const handleFinalSubmit = async () => {
     setIsSubmitModalOpen(false);
     setIsSubmitting(true);
     setSubmitError(null);
 
-    const elapsedSeconds = paper.duration_minutes * 60 - secondsRemaining;
-    const startedAt = new Date(Date.now() - elapsedSeconds * 1000).toISOString();
-    const completedAt = new Date().toISOString();
+    const idempotencyKey = getOrCreateSubmitIdempotencyKey();
 
     try {
       const res = await fetch('/api/submit-test', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idempotencyKey,
+        },
         body: JSON.stringify({
           paperId: paper.id,
+          idempotencyKey,
           responses,
           paletteStatus,
-          startedAt,
-          completedAt,
         }),
       });
 
@@ -117,6 +128,10 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
         }
         setServerResult(validated);
         submitExam();
+      } else if (res.status === 401) {
+        setSubmitError('Please sign in to submit and evaluate your official test attempt.');
+      } else if (res.status === 409) {
+        setSubmitError('Attempt submission conflict detected. Refresh or check your submitted results.');
       } else {
         setSubmitError('Unable to evaluate test on the server. Please try submitting again.');
       }
@@ -185,6 +200,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
             <button
               type="button"
               onClick={() => {
+                submitIdempotencyKeyRef.current = null;
                 setServerResult(null);
                 setSubmitError(null);
                 resetExam();

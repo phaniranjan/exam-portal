@@ -78,7 +78,7 @@ export default function Home() {
               <div className="text-slate-500">Duration</div>
             </div>
             <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800">
-              <div className="font-bold text-slate-900 dark:text-slate-100">13 Marks</div>
+              <div className="font-bold text-slate-900 dark:text-slate-100">12 Marks</div>
               <div className="text-slate-500">Max Score</div>
             </div>
           </div>

@@ -229,6 +229,32 @@ describe('Module dependency graph and RSC boundary verification', () => {
     expect(testClientSrc).toContain('parseEvaluatedAttemptReview');
     expect(testClientSrc).not.toContain('localResultSummary');
     expect(testClientSrc).not.toContain('correct_option');
+    expect(testClientSrc).not.toContain('startedAt');
+    expect(testClientSrc).not.toContain('completedAt');
+
+    const serverFilesToGuard = [
+      'lib/authServer.ts',
+      'lib/submissionHttpError.ts',
+      'src/infrastructure/supabase/attemptSubmissionRepository.ts',
+    ];
+    for (const relPath of serverFilesToGuard) {
+      const src = fs.readFileSync(path.join(ROOT_DIR, relPath), 'utf8');
+      expect(src, `${relPath} must declare server-only`).toMatch(/import\s+['"]server-only['"]/);
+    }
+
+    const serverRouteAndRepoFiles = [
+      ...collectSourceFiles(path.join(ROOT_DIR, 'app/api')),
+      ...collectSourceFiles(path.join(ROOT_DIR, 'src/infrastructure')),
+    ];
+    for (const filePath of serverRouteAndRepoFiles) {
+      const src = fs.readFileSync(filePath, 'utf8');
+      expect(src, `${filePath} must not use legacy browser supabaseClient`).not.toContain(
+        'lib/supabaseClient'
+      );
+      expect(src, `${filePath} must not call .select('*')`).not.toMatch(
+        /\.select\(\s*['"]\*['"]\s*\)/
+      );
+    }
   });
 
   it('verifies transitive TypeScript dependency graph from client modules reaches zero server/secret modules', () => {

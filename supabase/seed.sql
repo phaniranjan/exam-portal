@@ -33,7 +33,7 @@ VALUES (
   2024,
   6,
   25,
-  13,
+  12,
   '{Mathematics, Intelligence, Language}',
   true
 )

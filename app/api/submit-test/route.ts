@@ -1,150 +1,165 @@
+import { randomUUID } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { supabase, isSupabaseConfigured } from '@/lib/supabaseClient';
+import {
+  assertBodyUserIdMatchesActor,
+  authenticateRequest,
+} from '@/lib/authServer';
+import { isDemoFallbackAllowed } from '@/lib/examService';
 import { mockQuestions, mockTestPaper } from '@/lib/mockData';
-import type { Question } from '@/types/database';
+import { isSupabaseServerConfigured } from '@/lib/supabaseServer';
+import { toSubmissionErrorResponse } from '@/lib/submissionHttpError';
 import type {
   EvaluatedAttemptReview,
   EvaluatedQuestionReview,
 } from '@/src/application/dto/exam';
+import {
+  scoreAssessment,
+  type AssessmentQuestion,
+  type QuestionAnswerKey as DomainAnswerKey,
+  type StudentResponse,
+} from '@/src/domain/assessment';
+import { createSubmissionServiceForUser } from '@/src/infrastructure/supabase/attemptSubmissionRepository';
 
 export interface SubmitTestRequestBody {
   paperId: string;
+  attemptId?: string;
+  sessionToken?: string;
+  idempotencyKey?: string;
   userId?: string | null;
   responses: Record<string, string>;
   paletteStatus?: Record<string, string>;
-  startedAt?: string;
-  completedAt?: string;
 }
 
 export type QuestionAnswerDetail = EvaluatedQuestionReview;
 export type SubmitTestResponse = EvaluatedAttemptReview;
 
+function scoreUnpersistedDevDemo(responses: Record<string, string>, paperId: string): SubmitTestResponse {
+  const domainQuestions: AssessmentQuestion[] = mockQuestions.map((q) => ({
+    id: q.id,
+    questionNumber: q.question_number,
+    section: q.section,
+    options: Object.entries(q.options).map(([id, content]) => ({ id, content })),
+    positiveMarks: Number(q.marks),
+    negativeMarks: Number(q.negative_marks),
+  }));
+
+  const domainKeys: DomainAnswerKey[] = mockQuestions.map((q) => ({
+    questionId: q.id,
+    correctOptionId: q.correct_option,
+    positiveMarks: Number(q.marks),
+    negativeMarks: Number(q.negative_marks),
+  }));
+
+  const domainResponses: StudentResponse[] = mockQuestions.map((q) => ({
+    questionId: q.id,
+    selectedOptionId: responses[q.id] ?? null,
+  }));
+
+  const result = scoreAssessment({
+    questions: domainQuestions,
+    answerKeys: domainKeys,
+    responses: domainResponses,
+    config: {
+      negativeMarkingEnabled: mockQuestions.some((q) => Number(q.negative_marks) > 0),
+      scoreFloor: 0,
+    },
+  });
+
+  const qById = new Map(mockQuestions.map((q) => [q.id, q]));
+  const answerKey: EvaluatedQuestionReview[] = result.questionEvaluations.map((ev) => {
+    const q = qById.get(ev.questionId)!;
+    return {
+      questionId: q.id,
+      questionNumber: q.question_number,
+      section: q.section,
+      questionText: q.question_text,
+      userOption: ev.selectedOptionId,
+      correctOption: q.correct_option,
+      isCorrect: ev.isCorrect,
+      marks: ev.marksAwarded,
+      explanation: q.explanation,
+    };
+  });
+
+  return {
+    attemptId: `mock-attempt-${randomUUID()}`,
+    paperId: paperId || mockTestPaper.id,
+    score: result.totalScore,
+    maxScore: result.maxScore,
+    percentage: result.percentage,
+    correctCount: result.correctCount,
+    incorrectCount: result.incorrectCount,
+    unansweredCount: result.unansweredCount,
+    timeTakenSeconds: 0,
+    answerKey,
+  };
+}
+
 export async function POST(req: NextRequest) {
   try {
-    const body: SubmitTestRequestBody = await req.json();
-    const { paperId, userId, responses = {}, paletteStatus = {}, startedAt, completedAt } = body;
-
-    if (!paperId) {
-      return NextResponse.json({ error: 'paperId is required' }, { status: 400 });
+    let body: Partial<SubmitTestRequestBody>;
+    try {
+      body = (await req.json()) as Partial<SubmitTestRequestBody>;
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
     }
 
-    // 1. Retrieve the authoritative questions for this paper
-    let questions: Question[] = [];
+    const paperId = typeof body.paperId === 'string' ? body.paperId.trim() : '';
+    const attemptId = typeof body.attemptId === 'string' ? body.attemptId.trim() : '';
+    const responses =
+      body.responses && typeof body.responses === 'object' && !Array.isArray(body.responses)
+        ? body.responses
+        : {};
 
-    if (isSupabaseConfigured()) {
-      const { data: dbQuestions, error } = await supabase
-        .from('questions')
-        .select('*')
-        .eq('paper_id', paperId)
-        .order('question_number', { ascending: true });
-
-      if (!error && dbQuestions && dbQuestions.length > 0) {
-        questions = dbQuestions as Question[];
+    if (!isSupabaseServerConfigured()) {
+      if (isDemoFallbackAllowed()) {
+        if (!paperId) {
+          return NextResponse.json({ error: 'paperId is required.' }, { status: 400 });
+        }
+        return NextResponse.json(scoreUnpersistedDevDemo(responses, paperId), { status: 200 });
       }
+      return NextResponse.json(
+        { error: 'Submission service is not configured.' },
+        { status: 503 }
+      );
     }
 
-    // Fall back to mock questions if Supabase questions not found
-    if (questions.length === 0) {
-      questions = mockQuestions;
+    // 1. Authenticate caller via verified Supabase JWT (never trust body.userId)
+    const actor = await authenticateRequest(req);
+    assertBodyUserIdMatchesActor(actor.userId, body.userId);
+
+    if (!attemptId && !paperId) {
+      return NextResponse.json(
+        { error: 'attemptId or paperId is required.' },
+        { status: 400 }
+      );
     }
 
-    // 2. Perform server-side scoring validation
-    let score = 0;
-    let maxScore = 0;
-    let correctCount = 0;
-    let incorrectCount = 0;
-    let unansweredCount = 0;
+    const idempotencyKey =
+      req.headers.get('idempotency-key')?.trim() ||
+      (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : '');
 
-    const answerKey: QuestionAnswerDetail[] = questions.map((q) => {
-      const userChoice = responses[q.id] || null;
-      const isAnswered = Boolean(userChoice);
-      const isCorrect = isAnswered && userChoice?.toUpperCase() === q.correct_option?.toUpperCase();
-      const qMarks = Number(q.marks) || 1;
-      const qNegative = Number(q.negative_marks) || 0;
+    if (!idempotencyKey) {
+      return NextResponse.json(
+        { error: 'Idempotency-Key header or idempotencyKey is required.' },
+        { status: 400 }
+      );
+    }
 
-      maxScore += qMarks;
-
-      if (!isAnswered) {
-        unansweredCount++;
-      } else if (isCorrect) {
-        correctCount++;
-        score += qMarks;
-      } else {
-        incorrectCount++;
-        score -= qNegative;
-      }
-
-      return {
-        questionId: q.id,
-        questionNumber: q.question_number,
-        section: q.section,
-        questionText: q.question_text,
-        userOption: userChoice,
-        correctOption: q.correct_option,
-        isCorrect,
-        marks: isCorrect ? qMarks : 0,
-        explanation: q.explanation,
-      };
+    // 2. Delegate to owner-verified, server-timed, idempotent submission & evaluation service
+    const service = createSubmissionServiceForUser(actor.userId);
+    const review = await service.submitAndEvaluateAttempt({
+      attemptId: attemptId || undefined,
+      paperIdentifier: paperId || undefined,
+      actorUserId: actor.userId,
+      idempotencyKey,
+      sessionToken: typeof body.sessionToken === 'string' ? body.sessionToken : undefined,
+      responses,
+      paletteStatus: body.paletteStatus,
     });
 
-    const finalScore = Math.max(0, score);
-    const percentage = maxScore > 0 ? Math.round((finalScore / maxScore) * 100) : 0;
-
-    // Calculate time taken
-    const startMs = startedAt ? new Date(startedAt).getTime() : Date.now() - 60000;
-    const endMs = completedAt ? new Date(completedAt).getTime() : Date.now();
-    const timeTakenSeconds = Math.max(0, Math.floor((endMs - startMs) / 1000));
-
-    // 3. Persist attempt record into Supabase (if configured)
-    let attemptId = `mock-attempt-${Date.now()}`;
-
-    if (isSupabaseConfigured()) {
-      try {
-        const { data: attemptRow, error: insertError } = await supabase
-          .from('user_attempts')
-          .insert({
-            paper_id: paperId === mockTestPaper.id ? 'b0000000-0000-0000-0000-000000000001' : paperId,
-            user_id: userId || null,
-            started_at: startedAt || new Date(startMs).toISOString(),
-            completed_at: completedAt || new Date(endMs).toISOString(),
-            score: finalScore,
-            max_score: maxScore,
-            responses,
-            palette_status: paletteStatus,
-            is_submitted: true,
-          })
-          .select('id')
-          .single();
-
-        if (!insertError && attemptRow) {
-          attemptId = attemptRow.id;
-        } else if (insertError) {
-          console.warn('[submit-test] Failed to insert attempt into database:', insertError.message);
-        }
-      } catch (dbErr) {
-        console.error('[submit-test] Database persistence exception:', dbErr);
-      }
-    }
-
-    const responsePayload: SubmitTestResponse = {
-      attemptId,
-      paperId,
-      score: finalScore,
-      maxScore,
-      percentage,
-      correctCount,
-      incorrectCount,
-      unansweredCount,
-      timeTakenSeconds,
-      answerKey,
-    };
-
-    return NextResponse.json(responsePayload, { status: 200 });
+    return NextResponse.json(review, { status: 200 });
   } catch (err) {
-    console.error('[submit-test] Route exception:', err);
-    return NextResponse.json(
-      { error: 'An unexpected error occurred while processing test submission.' },
-      { status: 500 }
-    );
+    return toSubmissionErrorResponse(err);
   }
 }
