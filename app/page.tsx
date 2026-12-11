@@ -21,13 +21,21 @@ export default function Home() {
             </div>
           </div>
 
-          <Link
-            href="/test/aissee-2024-class-6"
-            className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors shadow-xs"
-          >
-            <span>Start Practice Test</span>
-            <ArrowRight className="w-4 h-4" />
-          </Link>
+          <div className="flex items-center space-x-2.5">
+            <Link
+              href="/dashboard"
+              className="inline-flex items-center px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-sm font-semibold transition-colors"
+            >
+              Student Dashboard
+            </Link>
+            <Link
+              href="/test/aissee-2024-class-6"
+              className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors shadow-xs"
+            >
+              <span>Start Practice Test</span>
+              <ArrowRight className="w-4 h-4" />
+            </Link>
+          </div>
         </div>
       </header>
 

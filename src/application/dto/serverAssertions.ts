@@ -11,6 +11,11 @@ const FORBIDDEN_PUBLIC_KEYS = new Set([
   'prepared_by',
   'approved_by',
   'approved_at',
+  'pinHash',
+  'pin_hash',
+  'tokenHash',
+  'token_hash',
+  'rawSessionToken',
   'SUPABASE_SERVICE_ROLE_KEY',
   'NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY',
 ]);
