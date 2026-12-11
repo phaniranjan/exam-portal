@@ -9,6 +9,9 @@ import {
 import {
   createPublicServerSupabaseClient,
   createServerPkceAuthClient,
+  createUserScopedSupabaseClient,
+  extractBearerToken,
+  isSupabaseServerConfigured,
 } from '@/lib/supabaseServer';
 
 export const GUARDIAN_ACCESS_COOKIE = 'sb-access-token';
@@ -30,7 +33,17 @@ export interface GuardianSignUpResult {
   readonly accessToken: string | null;
   readonly refreshToken: string | null;
   readonly expiresIn: number | null;
+  readonly codeVerifier: string | null;
 }
+
+export class SessionRevocationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SessionRevocationError';
+  }
+}
+
+export type EmailOtpConfirmationType = 'email' | 'signup' | 'email_change';
 
 export interface GuardianLoginResult {
   readonly userId: string;
@@ -196,7 +209,8 @@ export async function signUpGuardianWithEmailPassword(input: {
   displayName: string;
   emailRedirectTo?: string;
 }): Promise<GuardianSignUpResult> {
-  const client = createPublicServerSupabaseClient();
+  const { storage, backing } = createMemoryStorage();
+  const client = createServerPkceAuthClient(storage, PKCE_STORAGE_KEY);
   if (!client) {
     throw new AuthenticationError('Supabase Auth is not configured.');
   }
@@ -217,6 +231,8 @@ export async function signUpGuardianWithEmailPassword(input: {
     throw new AuthenticationError(error?.message || 'Unable to register guardian account.');
   }
 
+  const codeVerifier = backing.get(`${PKCE_STORAGE_KEY}-code-verifier`) ?? null;
+
   return {
     userId: data.user.id,
     emailVerified: Boolean(data.user.email_confirmed_at),
@@ -224,6 +240,7 @@ export async function signUpGuardianWithEmailPassword(input: {
     accessToken: data.session?.access_token ?? null,
     refreshToken: data.session?.refresh_token ?? null,
     expiresIn: data.session?.expires_in ?? null,
+    codeVerifier,
   };
 }
 
@@ -304,5 +321,141 @@ export async function exchangeGuardianOAuthCode(input: {
     accessToken: data.session.access_token,
     refreshToken: data.session.refresh_token,
     expiresIn: data.session.expires_in ?? 3600,
+  };
+}
+
+export async function verifyGuardianEmailOtp(input: {
+  tokenHash: string;
+  type: EmailOtpConfirmationType;
+}): Promise<GuardianLoginResult> {
+  const tokenHash = input.tokenHash.trim();
+  if (!tokenHash) {
+    throw new AuthenticationError('Missing email confirmation token hash.');
+  }
+
+  const client = createPublicServerSupabaseClient();
+  if (!client) {
+    throw new AuthenticationError('Supabase Auth is not configured.');
+  }
+
+  const { data, error } = await client.auth.verifyOtp({
+    token_hash: tokenHash,
+    type: input.type,
+  });
+
+  if (error || !data.user || !data.session) {
+    throw new AuthenticationError(
+      error?.message || 'Invalid, expired, or already-used confirmation link.'
+    );
+  }
+
+  return {
+    userId: data.user.id,
+    emailVerified: Boolean(data.user.email_confirmed_at),
+    displayName: resolveDisplayNameFromUser(data.user),
+    accessToken: data.session.access_token,
+    refreshToken: data.session.refresh_token,
+    expiresIn: data.session.expires_in ?? 3600,
+  };
+}
+
+function isAlreadyExpiredOrRevokedAuthError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const record = err as { status?: unknown; code?: unknown; message?: unknown };
+  const status = typeof record.status === 'number' ? record.status : null;
+  if (status === 400 || status === 401 || status === 403 || status === 404) {
+    return true;
+  }
+  const msg = `${String(record.code ?? '')} ${String(record.message ?? '')}`.toLowerCase();
+  return (
+    msg.includes('invalid_grant') ||
+    msg.includes('expired') ||
+    msg.includes('revoked') ||
+    msg.includes('already used') ||
+    msg.includes('session not found') ||
+    msg.includes('session_not_found')
+  );
+}
+
+/**
+ * Revokes the caller's Supabase Auth refresh-token session before completing logout.
+ * Expired or already-revoked sessions are handled safely; if the access JWT has expired
+ * while a valid refresh token remains, refreshes once solely to revoke that session family.
+ */
+export async function revokeGuardianSessionOnLogout(req: Request): Promise<{
+  readonly sessionRevoked: boolean;
+  readonly alreadyExpiredOrRevoked: boolean;
+}> {
+  const accessToken =
+    extractBearerToken(req.headers.get('authorization')) ??
+    readCookieValue(req, GUARDIAN_ACCESS_COOKIE);
+  const refreshToken = readCookieValue(req, GUARDIAN_REFRESH_COOKIE);
+
+  if (!accessToken && !refreshToken) {
+    return { sessionRevoked: false, alreadyExpiredOrRevoked: false };
+  }
+
+  if (!isSupabaseServerConfigured()) {
+    throw new SessionRevocationError('Supabase Auth is not configured for session revocation.');
+  }
+
+  let jwtAlreadyInvalid = false;
+
+  if (accessToken) {
+    try {
+      const userClient = createUserScopedSupabaseClient(accessToken);
+      const { error } = await userClient.auth.admin.signOut(accessToken, 'local');
+      if (!error) {
+        return { sessionRevoked: true, alreadyExpiredOrRevoked: false };
+      }
+      if (!isAlreadyExpiredOrRevokedAuthError(error)) {
+        throw new SessionRevocationError('Unable to revoke guardian session with Supabase Auth.');
+      }
+      jwtAlreadyInvalid = true;
+    } catch (err) {
+      if (err instanceof SessionRevocationError) throw err;
+      if (!isAlreadyExpiredOrRevokedAuthError(err)) {
+        throw new SessionRevocationError('Unable to revoke guardian session with Supabase Auth.');
+      }
+      jwtAlreadyInvalid = true;
+    }
+  }
+
+  if (refreshToken) {
+    try {
+      const publicClient = createPublicServerSupabaseClient();
+      if (!publicClient) {
+        throw new SessionRevocationError('Supabase Auth is not configured.');
+      }
+      const { data: refreshed, error: refreshErr } = await publicClient.auth.refreshSession({
+        refresh_token: refreshToken,
+      });
+
+      if (refreshErr || !refreshed.session?.access_token) {
+        if (refreshErr && !isAlreadyExpiredOrRevokedAuthError(refreshErr)) {
+          throw new SessionRevocationError('Unable to revoke guardian refresh session.');
+        }
+        return { sessionRevoked: false, alreadyExpiredOrRevoked: true };
+      }
+
+      const freshJwt = refreshed.session.access_token;
+      const freshClient = createUserScopedSupabaseClient(freshJwt);
+      const { error: signOutErr } = await freshClient.auth.admin.signOut(freshJwt, 'local');
+      if (!signOutErr) {
+        return { sessionRevoked: true, alreadyExpiredOrRevoked: false };
+      }
+      if (isAlreadyExpiredOrRevokedAuthError(signOutErr)) {
+        return { sessionRevoked: false, alreadyExpiredOrRevoked: true };
+      }
+      throw new SessionRevocationError('Unable to revoke refreshed guardian session.');
+    } catch (err) {
+      if (err instanceof SessionRevocationError) throw err;
+      throw new SessionRevocationError('Unable to revoke guardian refresh session.');
+    }
+  }
+
+  return {
+    sessionRevoked: false,
+    alreadyExpiredOrRevoked: jwtAlreadyInvalid,
   };
 }

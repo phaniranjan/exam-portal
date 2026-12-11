@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  setGuardianPkceVerifierCookie,
   setGuardianSessionCookies,
   signUpGuardianWithEmailPassword,
 } from '@/lib/guardianAuthServer';
@@ -84,6 +85,9 @@ export async function POST(req: NextRequest) {
         refreshToken: result.refreshToken,
         expiresIn: result.expiresIn,
       });
+    } else if (result.codeVerifier) {
+      // Persist PKCE verifier for email/password confirmation callbacks alongside OTP fallback.
+      setGuardianPkceVerifierCookie(res, result.codeVerifier);
     }
 
     return res;

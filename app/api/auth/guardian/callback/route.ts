@@ -1,15 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   clearGuardianSessionCookies,
+  type EmailOtpConfirmationType,
   exchangeGuardianOAuthCode,
   GUARDIAN_PKCE_COOKIE,
   readGuardianPkceVerifierCookie,
   sanitizeRedirectPath,
   setGuardianSessionCookies,
+  verifyGuardianEmailOtp,
 } from '@/lib/guardianAuthServer';
 import { toGuardianErrorResponse } from '@/lib/guardianHttpError';
 import { isSupabaseServerConfigured } from '@/lib/supabaseServer';
 import { createGuardianOnboardingServiceForActor } from '@/src/infrastructure/supabase/guardianOnboardingRepository';
+
+const SUPPORTED_EMAIL_OTP_TYPES = new Set<EmailOtpConfirmationType>([
+  'email',
+  'signup',
+  'email_change',
+]);
 
 export async function GET(req: NextRequest) {
   try {
@@ -20,28 +28,63 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    const tokenHash = req.nextUrl.searchParams.get('token_hash')?.trim() ?? '';
+    const otpTypeParam = req.nextUrl.searchParams.get('type')?.trim() ?? '';
     const code = req.nextUrl.searchParams.get('code')?.trim() ?? '';
     const codeVerifier = readGuardianPkceVerifierCookie(req);
-    if (!code || !codeVerifier) {
+
+    let loginResult;
+
+    if (tokenHash) {
+      if (!SUPPORTED_EMAIL_OTP_TYPES.has(otpTypeParam as EmailOtpConfirmationType)) {
+        const res = NextResponse.json(
+          { error: 'Unsupported or missing email confirmation verification type.' },
+          { status: 400 }
+        );
+        clearGuardianSessionCookies(res);
+        return res;
+      }
+
+      loginResult = await verifyGuardianEmailOtp({
+        tokenHash,
+        type: otpTypeParam as EmailOtpConfirmationType,
+      });
+    } else if (code) {
+      if (!codeVerifier) {
+        const res = NextResponse.json(
+          { error: 'Missing PKCE verifier for confirmation callback.' },
+          { status: 400 }
+        );
+        clearGuardianSessionCookies(res);
+        return res;
+      }
+
+      loginResult = await exchangeGuardianOAuthCode({ code, codeVerifier });
+    } else {
       const res = NextResponse.json(
-        { error: 'Missing OAuth authorization code or PKCE verifier.' },
+        { error: 'Missing confirmation token_hash or authorization code.' },
         { status: 400 }
       );
       clearGuardianSessionCookies(res);
       return res;
     }
 
-    const loginResult = await exchangeGuardianOAuthCode({ code, codeVerifier });
-
-    if (loginResult.emailVerified) {
-      const service = createGuardianOnboardingServiceForActor(loginResult.userId);
-      await service.ensureVerifiedGuardianProfile({
-        authUserId: loginResult.userId,
-        emailVerified: true,
-        displayName: loginResult.displayName,
-        updateDisplayName: false,
-      });
+    if (!loginResult.emailVerified) {
+      const res = NextResponse.json(
+        { error: 'Verified email possession is required before guardian onboarding.' },
+        { status: 403 }
+      );
+      clearGuardianSessionCookies(res);
+      return res;
     }
+
+    const service = createGuardianOnboardingServiceForActor(loginResult.userId);
+    await service.ensureVerifiedGuardianProfile({
+      authUserId: loginResult.userId,
+      emailVerified: true,
+      displayName: loginResult.displayName,
+      updateDisplayName: false,
+    });
 
     const safeNext = sanitizeRedirectPath(req.nextUrl.searchParams.get('next'), '/guardian');
     const redirectUrl = new URL(safeNext, req.url);
@@ -62,6 +105,8 @@ export async function GET(req: NextRequest) {
 
     return res;
   } catch (err) {
-    return toGuardianErrorResponse(err);
+    const errRes = toGuardianErrorResponse(err);
+    clearGuardianSessionCookies(errRes);
+    return errRes;
   }
 }

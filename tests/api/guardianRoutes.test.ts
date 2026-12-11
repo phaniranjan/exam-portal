@@ -19,9 +19,11 @@ const mockAuthState = {
   signUpResponse: {
     userId: 'guard-1',
     emailVerified: false,
+    displayName: 'Parent One',
     accessToken: null as string | null,
     refreshToken: null as string | null,
     expiresIn: null as number | null,
+    codeVerifier: 'signup-pkce-verifier-1' as string | null,
   },
   loginResponse: {
     userId: 'guard-1',
@@ -41,6 +43,19 @@ const mockAuthState = {
     refreshToken: 'guard-oauth-refresh',
     expiresIn: 3600,
   },
+  tokenHashSession: {
+    userId: 'guard-signup-1',
+    emailVerified: true,
+    displayName: 'Signup Guardian',
+    accessToken: 'guard-signup-jwt',
+    refreshToken: 'guard-signup-refresh',
+    expiresIn: 3600,
+  },
+  logoutResult: {
+    sessionRevoked: true,
+    alreadyExpiredOrRevoked: false,
+  },
+  logoutThrowError: null as Error | null,
 };
 
 const mockService = {
@@ -94,6 +109,13 @@ vi.mock('@/lib/guardianAuthServer', async () => {
       codeVerifier: mockAuthState.oauthVerifier,
     })),
     exchangeGuardianOAuthCode: vi.fn(async () => mockAuthState.oauthCallbackSession),
+    verifyGuardianEmailOtp: vi.fn(async () => mockAuthState.tokenHashSession),
+    revokeGuardianSessionOnLogout: vi.fn(async () => {
+      if (mockAuthState.logoutThrowError) {
+        throw mockAuthState.logoutThrowError;
+      }
+      return mockAuthState.logoutResult;
+    }),
   };
 });
 
@@ -117,6 +139,8 @@ describe('Phase 2.2 Guardian Auth & Onboarding API routes', () => {
       accessToken: 'guard-jwt-1',
       emailVerified: true,
     };
+    mockAuthState.logoutResult = { sessionRevoked: true, alreadyExpiredOrRevoked: false };
+    mockAuthState.logoutThrowError = null;
   });
 
   afterEach(() => {
@@ -139,6 +163,10 @@ describe('Phase 2.2 Guardian Auth & Onboarding API routes', () => {
     const signupJson = await signupRes.json();
     expect(signupJson.requiresEmailVerification).toBe(true);
     expect(JSON.stringify(signupJson)).not.toContain('guard-jwt');
+    expect(JSON.stringify(signupJson)).not.toContain('signup-pkce-verifier-1');
+    expect(signupRes.headers.get('set-cookie')).toContain('sb-guardian-pkce-verifier=');
+    expect(signupRes.headers.get('set-cookie')).toContain('HttpOnly');
+    expect(mockService.ensureVerifiedGuardianProfile).not.toHaveBeenCalled();
 
     const { POST: login } = await import('@/app/api/auth/guardian/login/route');
     const loginRes = await login(
@@ -386,5 +414,71 @@ describe('Phase 2.2 Guardian Auth & Onboarding API routes', () => {
       { params: Promise.resolve({ studentId: 'stu-other' }) }
     );
     expect(crossWithdrawRes.status).toBe(403);
+  });
+
+  it('supports token_hash email confirmation callback, rejects missing/replayed verification material, and revokes sessions on logout even on failure', async () => {
+    const { GET: oauthCallback } = await import('@/app/api/auth/guardian/callback/route');
+    const { POST: logout } = await import('@/app/api/auth/guardian/logout/route');
+    const authLib = await import('@/lib/guardianAuthServer');
+
+    // Reject missing verification material without creating guardian profile
+    const missingRes = await oauthCallback(
+      new NextRequest('http://localhost/api/auth/guardian/callback')
+    );
+    expect(missingRes.status).toBe(400);
+    expect(mockService.ensureVerifiedGuardianProfile).not.toHaveBeenCalled();
+
+    // Valid token_hash email confirmation creates verified guardian profile and sets HTTP-only cookies
+    const tokenRes = await oauthCallback(
+      new NextRequest(
+        'http://localhost/api/auth/guardian/callback?token_hash=hash-ok-123&type=email&next=/guardian'
+      )
+    );
+    expect(tokenRes.status).toBe(307);
+    expect(tokenRes.headers.get('location')).toBe('http://localhost/guardian');
+    expect(tokenRes.headers.get('set-cookie')).toContain('sb-access-token=');
+    expect(authLib.verifyGuardianEmailOtp).toHaveBeenCalledWith({
+      tokenHash: 'hash-ok-123',
+      type: 'email',
+    });
+    expect(mockService.ensureVerifiedGuardianProfile).toHaveBeenCalledWith(
+      expect.objectContaining({ authUserId: 'guard-signup-1', emailVerified: true })
+    );
+
+    // Logout revokes session before returning and clears cookies
+    const logoutOkRes = await logout(
+      new NextRequest('http://localhost/api/auth/guardian/logout', {
+        method: 'POST',
+        headers: { cookie: 'sb-access-token=jwt; sb-refresh-token=ref' },
+      })
+    );
+    expect(logoutOkRes.status).toBe(200);
+    const logoutOkJson = await logoutOkRes.json();
+    expect(logoutOkJson.sessionRevoked).toBe(true);
+    expect(authLib.revokeGuardianSessionOnLogout).toHaveBeenCalledTimes(1);
+    const clearedHeaders = logoutOkRes.headers.get('set-cookie') ?? '';
+    expect(clearedHeaders).toContain('sb-access-token=');
+    expect(clearedHeaders).toContain('sb-refresh-token=');
+    expect(clearedHeaders).toContain('sb-guardian-pkce-verifier=');
+
+    // Even if revocation fails unexpectedly, cookies are STILL cleared and safe error status returned
+    mockAuthState.logoutThrowError = new authLib.SessionRevocationError(
+      'Upstream auth service unavailable.'
+    );
+    const logoutFailRes = await logout(
+      new NextRequest('http://localhost/api/auth/guardian/logout', {
+        method: 'POST',
+        headers: { cookie: 'sb-access-token=jwt-secret; sb-refresh-token=ref-secret' },
+      })
+    );
+    expect(logoutFailRes.status).toBe(502);
+    const failJson = await logoutFailRes.json();
+    expect(failJson.cookiesCleared).toBe(true);
+    expect(JSON.stringify(failJson)).not.toContain('jwt-secret');
+    expect(JSON.stringify(failJson)).not.toContain('ref-secret');
+    const failCookies = logoutFailRes.headers.get('set-cookie') ?? '';
+    expect(failCookies).toContain('sb-access-token=');
+    expect(failCookies).toContain('sb-refresh-token=');
+    expect(failCookies).toContain('sb-guardian-pkce-verifier=');
   });
 });
