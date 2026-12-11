@@ -33,6 +33,34 @@ describe('Phase 1 PR 6 migration 003 transactional RPC verification', () => {
     expect(sql).not.toMatch(/\bp_evaluated_at\b/i);
     expect(sql).toMatch(/clock_timestamp\(\)/i);
 
+    // Must NOT initialize v_db_now in DECLARE prior to acquiring advisory/row locks
+    expect(sql).not.toMatch(/v_db_now\s+TIMESTAMPTZ\s*:=\s*clock_timestamp\(\)/i);
+    const syncBody = sql.slice(
+      sql.indexOf('CREATE OR REPLACE FUNCTION public.sync_attempt_responses_tx'),
+      sql.indexOf('CREATE OR REPLACE FUNCTION public.finalize_attempt_submission_and_evaluation_tx')
+    );
+    expect(syncBody.indexOf('FOR UPDATE')).toBeGreaterThan(-1);
+    expect(syncBody.indexOf('v_db_now := clock_timestamp()')).toBeGreaterThan(
+      syncBody.indexOf('FOR UPDATE')
+    );
+
+    const finalizeBody = sql.slice(
+      sql.indexOf('CREATE OR REPLACE FUNCTION public.finalize_attempt_submission_and_evaluation_tx')
+    );
+    expect(finalizeBody.indexOf('FOR UPDATE')).toBeGreaterThan(-1);
+    expect(finalizeBody.indexOf('v_db_now := clock_timestamp()')).toBeGreaterThan(
+      finalizeBody.indexOf('FOR UPDATE')
+    );
+
+    const startBody = sql.slice(
+      sql.indexOf('CREATE OR REPLACE FUNCTION public.start_or_resume_attempt_tx'),
+      sql.indexOf('CREATE OR REPLACE FUNCTION public.sync_attempt_responses_tx')
+    );
+    expect(startBody.indexOf('pg_advisory_xact_lock')).toBeGreaterThan(-1);
+    expect(startBody.indexOf('v_db_now := clock_timestamp()')).toBeGreaterThan(
+      startBody.indexOf('pg_advisory_xact_lock')
+    );
+
     // Explicit session token, reason, and deadline validation
     expect(sql).toMatch(/p_submission_reason NOT IN \('USER_SUBMITTED', 'TIME_EXPIRED'\)/i);
     expect(sql).toMatch(/v_db_now < v_attempt\.expires_at/i);

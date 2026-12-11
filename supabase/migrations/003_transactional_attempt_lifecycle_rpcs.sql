@@ -37,7 +37,7 @@ SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
-  v_db_now TIMESTAMPTZ := clock_timestamp();
+  v_db_now TIMESTAMPTZ;
   v_paper RECORD;
   v_paper_found BOOLEAN := false;
   v_existing public.user_attempts%ROWTYPE;
@@ -94,6 +94,9 @@ BEGIN
   ORDER BY ua.created_at DESC
   LIMIT 1
   FOR UPDATE;
+
+  -- Sample authoritative DB clock ONLY AFTER advisory + row locks are held
+  v_db_now := clock_timestamp();
 
   IF FOUND THEN
     IF v_existing.status = 'CREATED' THEN
@@ -197,7 +200,7 @@ SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
-  v_db_now TIMESTAMPTZ := clock_timestamp();
+  v_db_now TIMESTAMPTZ;
   v_attempt public.user_attempts%ROWTYPE;
   v_caller_token TEXT := NULLIF(btrim(p_session_token), '');
 BEGIN
@@ -209,6 +212,9 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Attempt % not found', p_attempt_id USING ERRCODE = 'P0404';
   END IF;
+
+  -- Sample authoritative DB clock ONLY AFTER row lock is acquired
+  v_db_now := clock_timestamp();
 
   IF v_attempt.user_id IS NULL OR v_attempt.user_id IS DISTINCT FROM p_user_id THEN
     RAISE EXCEPTION 'Attempt ownership verification failed' USING ERRCODE = 'P0403';
@@ -297,7 +303,7 @@ SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
-  v_db_now TIMESTAMPTZ := clock_timestamp();
+  v_db_now TIMESTAMPTZ;
   v_attempt public.user_attempts%ROWTYPE;
   v_caller_token TEXT := NULLIF(btrim(p_session_token), '');
   v_eval_id UUID;
@@ -321,6 +327,9 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Attempt % not found', p_attempt_id USING ERRCODE = 'P0404';
   END IF;
+
+  -- Sample authoritative DB clock ONLY AFTER row lock is acquired
+  v_db_now := clock_timestamp();
 
   IF v_attempt.user_id IS NULL OR v_attempt.user_id IS DISTINCT FROM p_actor_user_id THEN
     RAISE EXCEPTION 'Attempt ownership verification failed' USING ERRCODE = 'P0403';
