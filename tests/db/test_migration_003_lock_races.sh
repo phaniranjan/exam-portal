@@ -62,7 +62,7 @@ if [ ! -f /tmp/lock_sync_ready ]; then
 fi
 
 pre_sync_check=$(psql_cmd -tAc "SELECT (clock_timestamp() < expires_at)::text FROM public.user_attempts WHERE id = '$ATT_SYNC';")
-if [ "$pre_sync_check" != "t" ]; then
+if [ "$pre_sync_check" != "true" ]; then
   wait "$LOCKER_PID" || true
   echo "Expected sync invocation to begin strictly before expires_at, got: $pre_sync_check"
   exit 1
@@ -143,7 +143,7 @@ if [ ! -f /tmp/lock_submit_ready ]; then
 fi
 
 pre_sub_check=$(psql_cmd -tAc "SELECT (clock_timestamp() < expires_at)::text FROM public.user_attempts WHERE id = '$ATT_SUB';")
-if [ "$pre_sub_check" != "t" ]; then
+if [ "$pre_sub_check" != "true" ]; then
   wait "$LOCKER_PID" || true
   echo "Expected manual submit invocation to begin strictly before expires_at, got: $pre_sub_check"
   exit 1
