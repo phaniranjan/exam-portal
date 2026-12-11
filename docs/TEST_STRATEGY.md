@@ -25,8 +25,8 @@ Rather than chasing an artificial universal `100%` line-coverage metric across U
   - Historical paper immutability, exam/class pool isolation, fail-closed mock blueprint generation, and question-version traceability.
 - **Targeted / Risk-Based Coverage:** UI component rendering, navigation ergonomics, and non-critical display helpers.
 
-### Current Repository Status (No CI or Test Runner Configured Yet)
-`package.json` currently defines only `dev`, `build`, `start`, and `lint` — **no test runner (`vitest`, `playwright`, `pytest`) or `.github/workflows/` CI pipeline exists today**. Introducing Vitest and an initial GitHub Actions workflow is a **Phase 1 deliverable**.
+### Current Repository Status (`Phase 1` CI Foundation Established)
+Vitest (`npm run test:run`), ESLint (`npm run lint`), TypeScript checks (`npm run typecheck`), production build (`npm run build`), bundle leak verification (`npm run verify:bundle`), and GitHub Actions (`.github/workflows/ci.yml` with PostgreSQL 16 migration/RLS/lock-race checks) are live on `main`. Playwright E2E and Python `pytest` suites remain planned for Phases 2–4.
 
 ---
 
@@ -38,7 +38,12 @@ Rather than chasing an artificial universal `100%` line-coverage metric across U
 - **Sync, Blueprint & Validation:** Debounced diff batching, version ordering, idempotency key handling, Zod/JSON schema validation, `MathText` KaTeX parsing safety (`trust: false`), blueprint subject/topic/subtopic/difficulty distribution validation (non-hardcoded), fail-closed shortfall errors, within-paper duplicate prevention, and deterministic seeded generation reproducibility.
 
 ### 2.2 API, Contract & Integration Tests (`Vitest` + Local/Staging Supabase — Planned Phase 1–2)
-- **OpenAPI & JSON Schema Contract Tests:** Validate HTTP endpoints, auth requirements, endpoint DTOs (independent of DB row models), and error responses against OpenAPI, and validate shared question, response, and extraction payload structures against JSON Schema so Web and future Android/iOS clients stay strictly compatible.
+- **Guardian Onboarding, Student Auth & Child Privacy APIs (`Phase 2`, `OD-SEC-01`):**
+  - Guardian registration/onboarding grants consent for `1..N` children; verifies consent withdrawal immediately blocks child login/exam start (`403`) and revokes active student sessions (`401`).
+  - Student `username + PIN` login verifies `Argon2id`/`scrypt` hash in constant time, rejects deactivated/unconsented accounts, enforces per-username + per-IP rate limiting (`429`) and lockout cooldown after repeated failures, and returns zero PINs/hashes/tokens in API responses or logs.
+  - Session isolation: a guardian auth session cannot call student exam start/sync/submit routes (`403`), and Guardian A cannot view, reset PIN for, deactivate, or recover Guardian B's linked child (`403`).
+  - Guardian PIN reset replaces hash, clears lockout counter, invalidates all existing student `auth_sessions`, and **preserves** any active attempt's server UTC `expires_at` and `TIME_EXPIRED` rules (`ADR-004`).
+  - **OpenAPI & JSON Schema Contract Tests:** Validate HTTP endpoints, auth requirements, endpoint DTOs (independent of DB row models), and error responses against OpenAPI, and validate shared question, response, and extraction payload structures against JSON Schema so Web and future Android/iOS clients stay strictly compatible.
 - `POST /api/attempts`: Creates attempt with server-computed `expires_at`; validates `selected_locale` against permitted paper languages (`ADR-009`); blocks unauthenticated callers; handles resume/device/tab takeover (`409`).
 - `PATCH /api/attempts/[id]/sync`: Persists changed responses with acknowledgement; enforces `(attempt_id, idempotency_key)` + `request_hash` checks; rejects already-submitted attempts, post-deadline edits (`now >= expires_at`), and stale `active_session_token` (`409`).
 - `POST /api/attempts/[id]/submit` & Expiry Worker: Transactionally scores against `question_answer_keys`, writes `attempt_evaluations` (`evaluation_revision = 1`) + per-question `attempt_evaluation_items` (`question_version_id` + `answer_key` revision), verifies retries with matching `(attempt_id, idempotencyKey)` + `request_hash` return the identical result without creating a second evaluation, and verifies reusing the same key with a different payload is rejected (`422` / `409`).
@@ -54,7 +59,9 @@ Rather than chasing an artificial universal `100%` line-coverage metric across U
 ### 2.3 Database & RLS Verification Tests (Planned Phase 1–3)
 - Execute queries directly with `anon` and `authenticated` (Student A vs. Student B) JWTs against PostgreSQL:
   - Student A cannot `SELECT`, `INSERT`, or `UPDATE` Student B's `user_attempts`, `attempt_responses`, `attempt_evaluations`, or `attempt_evaluation_items`.
-  - Neither `anon` nor `authenticated` student roles can `SELECT` from `question_answer_keys` or unpublished `test_paper_versions`.
+  - Neither `anon` nor `authenticated` student roles can `SELECT`, `INSERT`, or `UPDATE` `question_answer_keys`, `student_credentials`, `auth_sessions`, or unpublished `test_paper_versions`.
+  - Guardian A cannot read or mutate Guardian B's `guardian_student_links`, `consent_records`, or `account_recovery_events`.
+  - Explicitly test `INSERT`, `UPDATE`, **and `DELETE`** denials for `anon` and `authenticated` on `user_attempts` and catalog tables.
   - Verify `service_role` routes explicitly reject unauthorized/cross-tenant callers at the application layer before executing privileged queries.
   - **Four-Eyes & Question-Bank Constraints:** Four-eyes SQL `CHECK` constraint rejects `test_paper_versions` and `question_answer_keys` revisions where `prepared_by = approved_by`; `UNIQUE (paper_version_id, question_id)` blocks duplicate logical questions (even across different versions) in generated papers; scoped `source_documents` checksum index & constraint handle byte-identical uploads without assuming checksum = unique paper.
 
@@ -110,19 +117,21 @@ Rather than chasing an artificial universal `100%` line-coverage metric across U
 ### Test Data & Fixtures
 - Deterministic sanitized fixtures derived from the AISSEE Class 6 & Class 9 structure (including KaTeX math, multi-question reading passages, and sample diagrams). Never use production student PII in test environments.
 
-### Planned CI Quality Gates (`.github/workflows/ci.yml` — Does Not Exist Yet)
+### CI Quality Gates (`.github/workflows/ci.yml`)
 
-**Mandatory PR Gates (Target: Phase 1):**
-1. `npx tsc --noEmit` (strict TypeScript)
+**Active Mandatory PR Gates (`Phase 1`):**
+1. `npm run typecheck` (`next typegen && tsc --noEmit`)
 2. `npm run lint` (ESLint)
-3. `npm test` (Vitest unit/domain suite covering scoring, deadlines, sync, authorization, idempotency)
+3. `npm run test:run` (Vitest unit/domain/boundary suite covering scoring, deadlines, sync, authorization, idempotency)
 4. `npm run build` (Next.js production build)
+5. `npm run verify:bundle` (Static bundle security scan for `service_role` and answer-key leakage)
+6. PostgreSQL 16 migration, RLS, and lock-race integration tests (including apply/rollback/re-apply verification)
 
-**Future / Phased Gates (Phases 2–5):**
-- Database migration & RLS integration tests against ephemeral PostgreSQL/Supabase (`Phase 1–2`)
-- Playwright E2E critical student & admin flows (`Phase 2–4`)
+**Planned Additional Gates (Phases 2–5):**
+- Auth/guardian/student isolation, PIN lockout, and consent-gate integration tests (`Phase 2`)
+- Playwright E2E critical student, guardian, & admin flows (`Phase 2–4`)
 - Python worker `pytest` & schema validation checks when `/ingestion` changes (`Phase 4`)
-- Static bundle secret scan (`service_role` / answer-key leak check) & security/load gates (`Phase 5`)
+- Security & k6/Locust concurrency burst load gates (`Phase 5`)
 
 ### Definition of Done (Per Increment)
 - Acceptance criteria verified by automated tests written before/with implementation.

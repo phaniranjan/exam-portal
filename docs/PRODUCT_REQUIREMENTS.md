@@ -25,7 +25,7 @@
 | Persona | Age / Role | Primary Goals | Key Constraints |
 | :--- | :--- | :--- | :--- |
 | **Student Candidate** | Ages 10–14 (Class 6 & 9 aspirants) | Discover past/mock papers, practice by subject, complete timed CBT tests without losing progress, review explanations and weak areas. | Simple UI, large tap targets, reliable recovery on unstable home Wi-Fi/mobile data, zero ads, child privacy protections. |
-| **Parent / Guardian** *(Future)* | Guardian of minor student | Consent to child account creation, monitor study consistency and topic progress. | Minimal PII collection, explicit consent workflow, no public performance rankings. |
+| **Parent / Guardian** | Guardian of minor student | **Phase 2:** Register via verified email, grant/withdraw verifiable consent, provision `1..N` child accounts (`username + PIN`), reset PINs, recover/deactivate/erase accounts. **Phase 9:** Monitor child study consistency & analytics. | Minimal child PII (no required child email/phone), explicit consent workflow, separated guardian vs. student exam sessions, no public rankings. |
 | **Content Manager** | Subject Matter Expert / Preparer | Upload official PDFs, run/inspect AI extraction, fix math/diagrams/passages, tag subjects/topics, submit drafts for review. | Cannot self-approve content for live publication (four-eyes rule). |
 | **Reviewer** | Senior Academic Reviewer | Side-by-side verify extracted questions, options, diagrams, and answer keys independently against original PDFs; approve or reject drafts. | Must be a distinct user from the uploader/preparer. |
 | **Platform Administrator** | System / Operations Admin | Manage exam categories, user roles, publication approvals, answer-key revisions/re-evaluation policies, and audit logs. | Strict RBAC, MFA, immutable audit trails. |
@@ -34,13 +34,14 @@
 
 ## 3. Current Baseline vs. Target Scope
 
-- **`[Current]` Implemented in Repository:**
+- **`[Current]` Implemented in Repository (`Phase 1` Complete):**
   - Responsive landing page (`app/page.tsx`) linking to sample test route `/test/[paperId]`.
   - Interactive CBT UI (`components/exam/TestExamClient.tsx`, `QuestionCard.tsx`, `QuestionPalette.tsx`, `TimerHeader.tsx`, `SubmitModal.tsx`, `MathText.tsx`) with KaTeX math rendering, reading passage display, mark-for-review, clear response, and `localStorage` state persistence (`hooks/useCBT.ts`).
-  - Sample 5-question AISSEE Class 6 paper (`lib/mockData.ts` and `supabase/seed.sql`).
-  - Initial PostgreSQL schema (`supabase/migrations/001_initial_schema.sql`) and server scoring route (`POST /api/submit-test`).
-- **`[Proposed]` MVP 1.0 Student-Facing Capabilities (Phases 1–2, launched in Phase 6):**
-  - Authenticated student accounts (with child-privacy/parental-consent compliance), `/dashboard` catalog, `/results/[attemptId]` persistent analytics, single-choice MCQ timed exams and practice mode, server-authoritative attempt lifecycle & debounced response sync, diagram support, and isolated answer keys.
+  - Sample 5-question AISSEE Class 6 paper (`lib/mockData.ts` and `supabase/seed.sql`) with public-safe DTO projection (`PUBLIC_QUESTION_COLUMNS`).
+  - Pure TDD domain modules (`src/domain/assessment/`, `src/domain/attempts/`) and server-authoritative transactional attempt lifecycle RPCs + API endpoints (`POST /api/attempts`, `PATCH /api/attempts/[attemptId]/sync`, `POST /api/attempts/[attemptId]/submit`).
+  - PostgreSQL migrations `001`–`004` (`question_answer_keys` isolation, `attempt_evaluations` revision history, transactional lock-guarded RPCs, and Stage B column-level `questions` / `user_attempts` privilege lockdown) + GitHub Actions CI (`typecheck`, `lint`, `vitest run`, `next build`, bundle security scan, and PostgreSQL 16 integration suite).
+- **`[Proposed]` MVP 1.0 Student & Guardian Capabilities (Phase 2, launched in Phase 6):**
+  - Guardian email onboarding, verifiable parental consent (`OD-SEC-01` / `OD-PRD-01`), multi-child account management (`1 -> N`), student `username + PIN` login with short-lived server-managed sessions, PIN reset, account recovery, deactivation, and DPDP erasure workflows, `/dashboard` catalog, `/results/[attemptId]` persistent analytics, single-choice MCQ timed exams and practice mode, diagram support, and bookmarks.
 - **`[Proposed]` MVP 1.0 Operational / Admin & Ingestion Capabilities (Phases 3–4, required to operate MVP 1.0):**
   - RBAC-protected Admin & Review portal, immutable question/paper versioning, answer-key revisions with audited evaluation history, and asynchronous Python/Gemini PDF ingestion with mandatory human verification and four-eyes approval.
 - **`[Future]` Post-MVP Expansion (Phases 7–9):**
@@ -56,7 +57,7 @@
 | :--- | :--- | :--- | :--- |
 | **FR-001** | **Exam & Paper Catalogue:** Students shall browse published examinations (AISSEE initially; JNVST later) filtered by exam, class (6 or 9), year, and mode: **Previous-Year Examination**, **Full-Length Mock Examination**, **Subject-Wise Practice**, **Topic/Subtopic-Wise Practice**, and **Randomized Practice**. | `[Proposed]` | `/dashboard` lists only published `test_paper_versions` and eligible practice configurations with duration, marks, and question count; Dashboard API p95 `< 500 ms`. |
 | **FR-002** | **Practice Mode vs. Exam Mode:** The portal shall keep **Examination Mode** (Previous-Year Exams and Full-Length Mock Exams with strict server deadline, `TIME_EXPIRED` auto-submit, answers withheld until evaluation) separate from **Practice Mode** (Subject-Wise, Topic/Subtopic-Wise, and Randomized Practice). | `[Proposed]` | Mode is recorded on the attempt; Exam Mode never leaks `correct_option` or `explanation` prior to submission/evaluation. |
-| **FR-003** | **Student Authentication & Profile:** Students shall sign in to access persisted exams, retain attempt history, and resume attempts across devices. | `[Proposed]` | Unauthenticated users cannot start persisted production exams; authenticated student accesses only their own attempts. |
+| **FR-003** | **Guardian Onboarding, Student Auth (`Username + PIN`), Consent & Recovery (`OD-SEC-01`):** Verified guardians register via email, record verifiable consent, provision and manage `1..N` student profiles (`username + PIN`), reset PINs, recover accounts, and deactivate/erase accounts. Students sign in with `username + PIN` (no personal child email required) into an independent, short-lived server-managed session. | `[Proposed]` | Unauthenticated or non-consented accounts cannot start persisted exams; guardian sessions cannot take student exams; PINs are salted/hashed, never logged, and protected by rate limiting/lockout; PIN reset or deactivation immediately revokes active student sessions; identity model stays auth-provider independent for future school-managed accounts. |
 | **FR-004** | **Question Bookmarking:** Students shall bookmark questions during review or practice for later revision. | `[Proposed]` | Bookmarks persist per student and can be filtered from `/dashboard`. |
 
 ### 4.2 Examination & Assessment Engine
@@ -139,7 +140,7 @@
 
 | ID | Topic | Question to Resolve Before Implementation |
 | :--- | :--- | :--- |
-| **OD-PRD-01** | **Student Auth & Parental Consent Flow** | What exact age-gating and guardian verification mechanism (e.g., guardian email/OTP consent) satisfies Indian DPDP Act requirements for ages 10–14? *(Production launch blocker; requires legal review prior to Phase 6.)* |
+| **OD-PRD-01** | **Statutory DPDP Parental Consent Verification Method** | Technical guardian/student auth architecture is resolved under `OD-SEC-01` (verified guardian email + student `username + PIN`). What statutory verifiable-parental-consent artifact/method (e.g., verified email + declaration vs. DigiLocker/e-KYC or equivalent) satisfies final legal review under India's DPDP Act for ages 10–14 prior to Phase 6 public launch? *(Production launch blocker; requires legal review prior to Phase 6.)* |
 | **OD-PRD-02** | **Practice Mode Answer Reveal Policy** | Should Practice Mode reveal answers immediately after each question ("Tutor Mode") or only per-section / on finish? |
 | **OD-PRD-03** | **Re-evaluation Policy Scope** | Keep re-evaluation policy open: when an approved answer-key revision is published, under what explicit policy/authorization should new `attempt_evaluations` revisions be triggered (all historical attempts, active window attempts only, or manual batch), and how are notifications handled? *(No automatic re-evaluation without an approved policy.)* |
 | **OD-PRD-04** | **Multilingual MVP Timing** | Is Hindi/regional bilingual display (`ADR-009`) required for AISSEE Class 6/9 in MVP 1.0 (`ENGLISH_ONLY` vs. `BILINGUAL` per paper) or deferred to Phase 7? |

@@ -1,8 +1,8 @@
 # Security & Child Privacy Specification — Exam Portal
 
-**Version:** 1.2
+**Version:** 1.3
 **Status:** Draft for Review
-**Scope:** Threat Model, Authentication (Web & Future Mobile PKCE), RBAC, Supabase JWT vs. `service_role`, RLS, Anti-Tampering, Child Privacy
+**Scope:** Threat Model, Guardian/Student Auth (`OD-SEC-01`), RBAC, Supabase JWT vs. `service_role`, RLS, Anti-Tampering, Child Privacy & Recovery
 
 ---
 
@@ -45,7 +45,7 @@ flowchart LR
 | ID | Requirement | Controls & Implementation |
 | :--- | :--- | :--- |
 | **SEC-001** | **Zero Pre-Submission Answer-Key Leakage** | Isolate `correct_option`, marking rules, and `explanation` in `question_answer_keys` with zero public/student RLS policies. Public question endpoints return `PublicQuestion` DTOs only. Review mode and `/results/[attemptId]` read keys strictly after `status = 'EVALUATED'`. |
-| **SEC-002** | **Authenticated Student Sessions** | Production exams require verified student authentication (JWT HTTP-only cookies or verified session). Remove permissive `user_id IS NULL` RLS policies prior to Phase 2/5 launch. |
+| **SEC-002** | **Authenticated Guardian & Student Sessions (`OD-SEC-01`)** | Verified guardian accounts manage child onboarding via email auth (Supabase Auth), while students sign in with unique `username + PIN` into independent, short-lived, revocable server-side sessions (`HTTP-only` cookies on Web; never sharing a guardian session for student exam attempts). All permissive `user_id IS NULL` policies removed in Phase 1 (`004_stage_b_privilege_lockdown.sql`). |
 | **SEC-003** | **Role-Based Access Control (RBAC) + App Auth** | Enforce explicit authentication, role checks, and resource-ownership verification in every API handler and Server Action before invoking `service_role` or user-scoped clients; RLS serves as secondary defense. |
 | **SEC-004** | **Attempt & Deadline Integrity** | Server sets `started_at` and `expires_at` upon `StartAttempt` using the server's authoritative UTC clock with **zero grace period**. Any submission when `now >= expires_at` (including exact deadline) triggers automatic submission with `submission_reason = TIME_EXPIRED` using the last successfully synchronized responses. |
 | **SEC-005** | **Client-Side Scoring Prohibition** | Never accept `score`, `marks`, `isCorrect`, or `completedAt` from the client as authoritative. All scoring executes inside server transactions and writes immutable `attempt_evaluations` revisions. |
@@ -54,18 +54,21 @@ flowchart LR
 | **SEC-008** | **File Upload & Media Access Security** | Validate file extension, MIME type, magic bytes (`%PDF-`/image headers), max file size, and SHA-256 hash; store raw PDFs and uploaded sheets in private buckets and issue short-lived signed URLs for media access and uploads. |
 | **SEC-009** | **Immutable Admin & Log Hygiene** | Log every role change, paper publish, answer-key revision, evaluation revision (`re-evaluation`), device revocation, and deletion with `actor_id` and timestamp; never write auth tokens, PII secrets, or answer keys to application logs. |
 | **SEC-010** | **XSS & KaTeX Injection Safety** | Sanitize or strictly parse question text and AI-extracted LaTeX before rendering via `katex.renderToString` (`components/exam/MathText.tsx`), ensuring raw HTML injection is blocked (`trust: false` in KaTeX options). |
-| **SEC-011** | **Child Privacy & Consent (Ages 10–14, All Platforms)** | Zero ads, zero third-party ad pixels/behavioral tracking across Web and future Android/iOS apps, minimal PII, no public leaderboards, and legally reviewed parental consent + data deletion flows before production launch. |
-| **SEC-012** | **Auth/Device Session Security (`Phase 9` Mobile)** | OAuth 2.0 / OIDC Authorization Code Flow with PKCE (where supported), Android Keystore / iOS Keychain token storage, refresh rotation, logout, and remote device/session revocation sharing the same backend identity and RBAC model—kept strictly separate from attempt `active_session_token` lifecycles. |
+| **SEC-011** | **Child Privacy, Verifiable Consent & Recovery (Ages 10–14, All Platforms)** | Zero ads, zero third-party ad pixels/behavioral tracking across Web and future Android/iOS apps, minimal PII (no required student email/phone), no public leaderboards, explicit verifiable guardian consent & withdrawal, guardian-controlled PIN reset/recovery/deactivation, and verifiable right-to-erasure workflows prior to production launch. |
+| **SEC-012** | **Auth/Device Session Security (`Phase 9` Mobile)** | OAuth 2.0 / OIDC Authorization Code Flow with PKCE (for supported IdP flows) or short-lived device-bound tokens from the shared server auth service, Android Keystore / iOS Keychain token storage, refresh rotation, logout, and remote device/session revocation sharing the same provider-independent identity model—kept strictly separate from attempt `active_session_token` lifecycles. |
+| **SEC-013** | **Student PIN Credential Protection & Lockout** | Never store student PINs in plaintext or log raw/masked PINs or recovery tokens. Hash PINs with salted memory-hard KDF (`Argon2id` or `scrypt`), verify in constant time, and enforce per-username + per-IP rate limiting, exponential backoff, and temporary lockout (requiring cooldown or guardian PIN reset) against brute-force guessing. |
 
 ---
 
 ## 4. Role-Based Access Control (RBAC) Matrix
 
-| Capability | Student | Parent / Guardian *(Future)* | Content Manager | Reviewer | Admin |
+| Capability | Student | Parent / Guardian | Content Manager | Reviewer | Admin |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Browse published exams/papers | Yes | Linked child view | Yes | Yes | Yes |
-| Start/sync/submit own attempts | Yes | No | No | No | No |
-| View own results & answer keys (post-eval) | Yes | Linked child only | No | No | Audit only |
+| Register, verify email & grant/withdraw child consent (`Phase 2+`) | No | Yes | No | No | Audit only |
+| Provision/link children, reset child PIN, recover & deactivate (`1 -> N`, `Phase 2+`) | No | Linked children only | No | No | Support/Audit |
+| Browse published exams/papers | Yes | Linked child view *(Phase 9 portal)* | Yes | Yes | Yes |
+| Start/sync/submit own attempts | Yes | **No** *(never shared session)* | No | No | No |
+| View own results & answer keys (post-eval) | Yes | Linked child progress *(Phase 9)* | No | No | Audit only |
 | Upload source PDFs & trigger ingestion | No | No | Yes | No | Yes |
 | Edit draft questions / diagrams | No | No | Yes | Yes | Yes |
 | Approve & publish content (`reviewer !== preparer`) | No | No | No (if preparer) | Yes | Yes (if not preparer) |
@@ -76,23 +79,37 @@ flowchart LR
 
 ## 5. Authentication, Session & Secret Management
 
-- **Separated Session Lifecycles (Authentication Session vs. Examination Attempt Session):**
-  - **Authentication / Device Session (Identity Layer):** Identifies the authenticated user and device, manages short-lived access tokens and refresh tokens (`HTTP-only` secure cookies + CSRF protection on Web; OAuth 2.0 / OIDC + PKCE with **Android Keystore-backed encrypted storage** and **iOS Keychain** on future Mobile—never plain `SharedPreferences`/`AsyncStorage`/`UserDefaults`), and supports logout, refresh-token rotation/revocation, and remote device/session revocation so revoked devices cannot make further authenticated API calls.
+- **Provider-Independent Identity + Guardian/Student Onboarding Architecture (`OD-SEC-01`):**
+  - Keep core identity (`accounts` / `profiles`, `user_roles`, `guardian_student_links`, `consent_records`, `auth_sessions`) decoupled from external auth providers so **Supabase Auth** handles guardian email verification/login initially while a **server-side student credential/session service** handles student `username + PIN` login (and future **school-managed accounts / institutional SSO** can plug into the same identity model without touching exam/attempt logic).
+  - **Guardian Auth (`Verified Email`):** Guardians register and authenticate with verified email (`Supabase Auth`), prove consent, create/link `1..N` student accounts, reset student PINs, and manage recovery or deactivation.
+  - **Student Auth (`Unique Username + PIN`):** Students sign in through `POST /api/auth/student/login` without personal email ownership. Student credentials are verified exclusively on the server against salted memory-hard hashes (`Argon2id` or `scrypt`), gated behind active account + active consent status, per-username/per-IP rate limits, and progressive account lockout.
+  - **No Shared Guardian Session for Exams:** Guardian sessions are strictly forbidden from starting, syncing, or submitting student exam attempts (`403`). On shared family devices, a student explicitly signs into their own short-lived student session.
+- **Separated Session Lifecycles (Guardian Auth vs. Student Auth vs. Attempt Session):**
+  - **Guardian Authentication Session:** Identifies the guardian (`role = guardian`) for parent onboarding, consent management, multi-child provisioning, PIN resets, recovery, and deactivation.
+  - **Student Authentication / Device Session (Identity Layer):** Short-lived, revocable server-managed session (`HTTP-only`, `SameSite=Lax`, `Secure` cookies on Web; `Android Keystore` / `iOS Keychain` token storage on future Mobile) carrying `account_id`, `role = student`, and `session_id`. Resetting a student PIN, withdrawing consent, deactivating the student account, or revoking a device immediately invalidates active `auth_sessions` (`401` on subsequent API calls).
   - **Examination Attempt Session (`active_session_token`, Attempt Concurrency Layer per `ADR-004`):** Controls synchronization ownership for a specific attempt, prevents stale tabs or devices from overwriting newer responses (`409 Conflict` for stale tokens), and supports explicit attempt-session takeover with audit history (`TAB_TAKEOVER`).
-  - **Strict Isolation Rule:** Authentication/device sessions and examination attempt sessions must never share an ambiguous token lifecycle. Remote device revocation blocks further API calls from that revoked device, and must **never** silently rewrite, extend, or bypass an examination attempt's server-authoritative UTC deadline (`now >= expires_at`, zero grace period), idempotency rules, or automatic submission (`TIME_EXPIRED`) of the last successfully synchronized answers.
+  - **Strict Isolation Rule:** Authentication/device sessions and examination attempt sessions must never share an ambiguous token lifecycle. Remote device revocation, PIN resets, or guardian deactivation blocks further API calls from revoked sessions, and must **never** silently rewrite, extend, or bypass an examination attempt's server-authoritative UTC deadline (`now >= expires_at`, zero grace period), idempotency rules, or automatic submission (`TIME_EXPIRED`) of the last successfully synchronized answers.
+- **Credential & Log Hygiene:** Never store student PINs in plaintext or reversible form. Never emit PINs, credential hashes, session tokens, OTPs, recovery links, or PII secrets into application logs, analytics, or client props.
 - **Privileged Server Client:** Create `lib/supabaseServer.ts` guarded with runtime checks (`if (typeof window !== 'undefined') throw ...`) to isolate `SUPABASE_SERVICE_ROLE_KEY` exclusively to authorized server handlers and workers.
-- **Secrets Management:** Store secrets in environment/cloud secret manager (`SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, DB credentials); never commit `.env.local`; never embed secrets in web bundles or mobile binaries (`APK`/`IPA`); rotate keys periodically and immediately upon suspected exposure.
+- **Secrets Management:** Store secrets in environment/cloud secret manager (`SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, PIN pepper/session signing keys, DB credentials); never commit `.env.local`; never embed secrets in web bundles or mobile binaries (`APK`/`IPA`); rotate keys periodically and immediately upon suspected exposure.
 
 ---
 
-## 6. Child Privacy & Data Minimization (Production Launch Blocker)
+## 6. Child Privacy, Verifiable Consent & Account Recovery (Ages 10–14)
 
-Because core users are children aged **10–14**, the following are **mandatory production launch blockers**:
-1. **Minimal PII:** Avoid collecting sensitive fields beyond what is strictly needed.
-2. **Parental Consent:** Design and legally validate verifiable guardian consent under India's Digital Personal Data Protection (DPDP) Act before opening public registration (`OD-PRD-01`).
+Because core users are children aged **10–14**, the following controls are mandatory architecture requirements and **production launch blockers**:
+1. **Minimal PII:** Student profiles collect **zero required personal email or phone number**—storing only unique `username`, non-identifying `display_name`/nickname, target class (`6 | 9`), and optional age-bracket/birth-year flag (`NFR-008`). Guardian contact metadata lives solely on the guardian record.
+2. **Verifiable Guardian Onboarding & Consent (`consent_records`):**
+   - A minor student account cannot activate persisted exam/attempt features without an explicit granted `consent_records` entry linked to a verified guardian (`consent_status = 'granted'`, `consent_version`, `verification_method`, `granted_at`).
+   - Guardians may withdraw consent at any time (`consent_status = 'withdrawn'`), which immediately revokes active student sessions and blocks future logins/exam starts.
+   - Statutory legal validation of the exact Indian **Digital Personal Data Protection (DPDP) Act** verifiable parental consent mechanism remains a hard pre-launch gate (`OD-PRD-01` prior to Phase 6).
 3. **No Behavioral Profiling or Ads:** Zero third-party advertising SDKs, retargeting pixels, or cross-site trackers (`FR-013`).
-4. **No Public Rankings:** Student scores and attempt histories are strictly private to the student (and verified guardian in future scope).
-5. **Right to Erasure & Retention:** Automated deletion/anonymization capability for student profiles and attempt histories upon verified request.
+4. **No Public Rankings:** Student scores and attempt histories are strictly private to the student (and linked guardian where explicitly permitted).
+5. **Guardian-Controlled Account Recovery & PIN Reset:**
+   - Because children may forget PINs or trigger lockout after failed attempts, guardians recover access by authenticating with their verified email (plus fresh step-up email OTP/re-auth check) and issuing a **PIN reset** (`POST /api/guardian/students/[studentId]/reset-pin`) or unlocking a temporarily locked child profile.
+   - Every PIN reset replaces the stored `Argon2id`/`scrypt` hash, clears failure lockout counters, revokes all prior student sessions, and records an immutable audit event (`actor_id = guardian`, **no PIN value logged**).
+   - Guardians may deactivate a child account (reversible pause preserving history) or submit a verified **Right to Erasure** request.
+6. **Right to Erasure & Retention:** Automated verified deletion/anonymization capability (executed via restricted server/PostgreSQL erasure workflows—never via client-settable bypass GUCs) removes or irreversibly anonymizes student PII, credentials, consent proofs (subject to statutory audit-log retention limits), and linked attempt histories upon verified guardian request.
 
 ---
 
@@ -105,10 +122,12 @@ Because core users are children aged **10–14**, the following are **mandatory 
 
 ## 8. Production Launch Security Checklist
 
-- [ ] `question_answer_keys` separated and verified inaccessible via `anon` and student `authenticated` keys.
-- [ ] Permissive `user_id IS NULL` policies removed from `user_attempts`.
-- [ ] All `service_role` routes verified to enforce explicit auth, RBAC, and ownership checks prior to DB calls.
-- [ ] `SUPABASE_SERVICE_ROLE_KEY` absent from all client bundles (`next build` bundle check).
+- [x] `question_answer_keys` separated and verified inaccessible via `anon` and student `authenticated` keys (`002` + `004` Stage B).
+- [x] Permissive `user_id IS NULL` policies removed from `user_attempts` (`002` + `004` Stage B).
+- [ ] All `service_role` routes verified to enforce explicit auth, RBAC, and ownership checks prior to DB calls (submission/sync routes verified in Phase 1; guardian/student/admin routes planned Phases 2–3).
+- [x] `SUPABASE_SERVICE_ROLE_KEY` absent from all client bundles (`npm run verify:bundle`).
+- [ ] Student PIN hashing (`Argon2id`/`scrypt`), zero PIN log leakage, and progressive lockout/rate-limiting verified (`Phase 2`).
+- [ ] Separated guardian vs. student auth sessions verified (guardian session blocked from taking/mutating student exam attempts, `Phase 2`).
 - [ ] KaTeX configured with `trust: false` and HTML escaping verified against XSS payloads.
 - [ ] Rate limiting enabled on `/api/attempts/*`, `/api/submit-test`, auth, and upload endpoints.
 - [ ] Four-eyes publication check enforced at both application and DB constraint layers.
@@ -128,6 +147,6 @@ Because core users are children aged **10–14**, the following are **mandatory 
 
 | ID | Topic | Unresolved Decision |
 | :--- | :--- | :--- |
-| **OD-SEC-01** | **Student Auth Mechanism** | Email/magic-link vs. guardian-managed username + PIN/password vs. phone OTP for 10–14 age group without personal smartphones. |
+| **OD-SEC-01** | **Student Auth Mechanism** | **Resolved (`Option 3`, `ADR-003`):** Guardian registers via verified email (Supabase Auth initially) and provisions/manages `1..N` child accounts (`username + PIN`); students log in with `username + PIN` via a server-side credential/session service (salted memory-hard hash, lockout/rate limits, short-lived revocable sessions separate from guardian sessions and `active_session_token`, extensible to school-managed accounts). |
 | **OD-SEC-02** | **Anonymous Trial Mode** | Whether to keep a strictly non-persisted client-only 5-question demo on `/` or require lightweight sign-in for all exams. |
 | **OD-SEC-03** | **Rate Limiting Backend** | Edge WAF rate limiting vs. Redis sliding-window limiter inside Next.js API middleware. |
