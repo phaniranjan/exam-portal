@@ -9,6 +9,7 @@ const SERVER_LOGIN_APP_DIR = path.join(ROOT_DIR, '.next', 'server', 'app', 'logi
 const SERVER_RESULTS_APP_DIR = path.join(ROOT_DIR, '.next', 'server', 'app', 'results');
 const SERVER_BOOKMARKS_APP_DIR = path.join(ROOT_DIR, '.next', 'server', 'app', 'bookmarks');
 const SERVER_PRACTICE_APP_DIR = path.join(ROOT_DIR, '.next', 'server', 'app', 'practice');
+const SERVER_ADMIN_APP_DIR = path.join(ROOT_DIR, '.next', 'server', 'app', 'admin');
 
 const FORBIDDEN_PATTERNS = [
   'correct_option',
@@ -63,6 +64,7 @@ const serverTestFiles = [
   ...walkFiles(SERVER_RESULTS_APP_DIR),
   ...walkFiles(SERVER_BOOKMARKS_APP_DIR),
   ...walkFiles(SERVER_PRACTICE_APP_DIR),
+  ...walkFiles(SERVER_ADMIN_APP_DIR),
 ].filter((file) => /\.(html|rsc|meta)$/i.test(file));
 
 const scanTargets = [...staticFiles, ...serverTestFiles];
