@@ -14,6 +14,7 @@ import {
 } from '@/src/application/services/adminFoundationService';
 import {
   AdminConflictError,
+  AdminNotFoundError,
   FourEyesViolationError,
   InvalidAdminInputError,
   InvalidLifecycleTransitionError,
@@ -72,13 +73,22 @@ const AUDIT_LOG_COLUMNS = 'id, actor_user_id, actor_role, action, target_type, t
 function mapAdminDbError(err: { code?: string; message?: string }): Error {
   const code = err.code ?? '';
   const msg = err.message ?? 'Admin persistence operation failed.';
-  if (code === '23505') return new AdminConflictError(msg);
-  if (code === '23514' && msg.toLowerCase().includes('four_eyes')) {
+  if (code === '40001' || code === '23505') return new AdminConflictError(msg);
+  if (code === 'P0002') return new AdminNotFoundError(msg);
+  if (code === '23514' && /four[_-\s]?eyes/i.test(msg)) {
     return new FourEyesViolationError(msg);
   }
   if (code === '22023') return new InvalidLifecycleTransitionError(msg);
   if (code === '23503' || code === '23514') return new InvalidAdminInputError(msg);
   return new Error(msg);
+}
+
+function firstRpcRow(data: unknown): Record<string, unknown> | null {
+  if (Array.isArray(data)) {
+    const first = data[0];
+    return first && typeof first === 'object' ? (first as Record<string, unknown>) : null;
+  }
+  return data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
 }
 
 function mapExamRow(row: Record<string, unknown>): AdminExamSummary {
@@ -208,37 +218,52 @@ export class SupabaseAdminFoundationRepository implements AdminFoundationReposit
     return ((data ?? []) as unknown as Array<Record<string, unknown>>).map(mapExamRow);
   }
 
-  async createExam(input: CreateExamInput): Promise<AdminExamSummary> {
-    const client = this.getClient('Create exam entry in admin taxonomy');
+  async findExamById(examId: string): Promise<AdminExamSummary | null> {
+    const client = this.getClient('Load single exam for taxonomy validation');
     const { data, error } = await client
       .from('exams')
-      .insert({
-        slug: input.slug,
-        name: input.name,
-        target_classes: [...input.targetClasses],
-      })
       .select(EXAM_COLUMNS)
-      .maybeSingle();
-
-    if (error || !data) {
-      throw mapAdminDbError(error ?? { message: 'Failed to create exam' });
-    }
-    return mapExamRow(data as unknown as Record<string, unknown>);
-  }
-
-  async updateExamTargetClasses(
-    examId: string,
-    targetClasses: readonly number[]
-  ): Promise<AdminExamSummary | null> {
-    const client = this.getClient('Update exam target classes in admin taxonomy');
-    const { data, error } = await client
-      .from('exams')
-      .update({ target_classes: [...targetClasses] })
       .eq('id', examId)
-      .select(EXAM_COLUMNS)
       .maybeSingle();
     if (error) throw mapAdminDbError(error);
     return data ? mapExamRow(data as unknown as Record<string, unknown>) : null;
+  }
+
+  async createExamWithAudit(
+    input: CreateExamInput,
+    audit: AdminAuditLogInput
+  ): Promise<AdminExamSummary> {
+    const client = this.getClient('Atomically create exam and append audit log');
+    const { data, error } = await client.rpc('admin_create_exam_with_audit', {
+      p_actor_user_id: audit.actorUserId,
+      p_actor_role: audit.actorRole,
+      p_slug: input.slug,
+      p_name: input.name,
+      p_target_classes: [...input.targetClasses],
+    });
+
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(error ?? { message: 'Failed to create exam atomically' });
+    }
+    return mapExamRow(row);
+  }
+
+  async updateExamTargetClassesWithAudit(
+    examId: string,
+    targetClasses: readonly number[],
+    audit: AdminAuditLogInput
+  ): Promise<AdminExamSummary | null> {
+    const client = this.getClient('Atomically update exam target classes and append audit log');
+    const { data, error } = await client.rpc('admin_update_exam_classes_with_audit', {
+      p_actor_user_id: audit.actorUserId,
+      p_actor_role: audit.actorRole,
+      p_exam_id: examId,
+      p_target_classes: [...targetClasses],
+    });
+    if (error) throw mapAdminDbError(error);
+    const row = firstRpcRow(data);
+    return row ? mapExamRow(row) : null;
   }
 
   async listSubjects(): Promise<readonly AdminSubjectSummary[]> {
@@ -251,38 +276,53 @@ export class SupabaseAdminFoundationRepository implements AdminFoundationReposit
     return ((data ?? []) as unknown as Array<Record<string, unknown>>).map(mapSubjectRow);
   }
 
-  async createSubject(input: CreateSubjectInput): Promise<AdminSubjectSummary> {
-    const client = this.getClient('Create subject in admin taxonomy');
+  async findSubjectById(subjectId: string): Promise<AdminSubjectSummary | null> {
+    const client = this.getClient('Load single subject for section taxonomy validation');
     const { data, error } = await client
       .from('subjects')
-      .insert({
-        exam_id: input.examId,
-        target_class: input.targetClass,
-        slug: input.slug,
-        name: input.name,
-        display_order: input.displayOrder,
-      })
       .select(SUBJECT_COLUMNS)
-      .maybeSingle();
-    if (error || !data) {
-      throw mapAdminDbError(error ?? { message: 'Failed to create subject' });
-    }
-    return mapSubjectRow(data as unknown as Record<string, unknown>);
-  }
-
-  async setSubjectActive(
-    subjectId: string,
-    isActive: boolean
-  ): Promise<AdminSubjectSummary | null> {
-    const client = this.getClient('Toggle subject active state');
-    const { data, error } = await client
-      .from('subjects')
-      .update({ is_active: isActive, updated_at: new Date().toISOString() })
       .eq('id', subjectId)
-      .select(SUBJECT_COLUMNS)
       .maybeSingle();
     if (error) throw mapAdminDbError(error);
     return data ? mapSubjectRow(data as unknown as Record<string, unknown>) : null;
+  }
+
+  async createSubjectWithAudit(
+    input: CreateSubjectInput,
+    audit: AdminAuditLogInput
+  ): Promise<AdminSubjectSummary> {
+    const client = this.getClient('Atomically create subject and append audit log');
+    const { data, error } = await client.rpc('admin_create_subject_with_audit', {
+      p_actor_user_id: audit.actorUserId,
+      p_actor_role: audit.actorRole,
+      p_exam_id: input.examId,
+      p_target_class: input.targetClass,
+      p_slug: input.slug,
+      p_name: input.name,
+      p_display_order: input.displayOrder,
+    });
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(error ?? { message: 'Failed to create subject atomically' });
+    }
+    return mapSubjectRow(row);
+  }
+
+  async setSubjectActiveWithAudit(
+    subjectId: string,
+    isActive: boolean,
+    audit: AdminAuditLogInput
+  ): Promise<AdminSubjectSummary | null> {
+    const client = this.getClient('Atomically toggle subject active state and append audit log');
+    const { data, error } = await client.rpc('admin_set_subject_active_with_audit', {
+      p_actor_user_id: audit.actorUserId,
+      p_actor_role: audit.actorRole,
+      p_subject_id: subjectId,
+      p_is_active: isActive,
+    });
+    if (error) throw mapAdminDbError(error);
+    const row = firstRpcRow(data);
+    return row ? mapSubjectRow(row) : null;
   }
 
   async listExamSections(): Promise<readonly AdminExamSectionSummary[]> {
@@ -295,41 +335,47 @@ export class SupabaseAdminFoundationRepository implements AdminFoundationReposit
     return ((data ?? []) as unknown as Array<Record<string, unknown>>).map(mapSectionRow);
   }
 
-  async createExamSection(input: CreateExamSectionInput): Promise<AdminExamSectionSummary> {
-    const client = this.getClient('Create exam section in admin taxonomy');
-    const { data, error } = await client
-      .from('exam_sections')
-      .insert({
-        exam_id: input.examId,
-        target_class: input.targetClass,
-        subject_id: input.subjectId,
-        slug: input.slug,
-        name: input.name,
-        display_order: input.displayOrder,
-        default_question_count: input.defaultQuestionCount,
-        default_marks_per_question: input.defaultMarksPerQuestion,
-      })
-      .select(SECTION_COLUMNS)
-      .maybeSingle();
-    if (error || !data) {
-      throw mapAdminDbError(error ?? { message: 'Failed to create exam section' });
+  async createExamSectionWithAudit(
+    input: CreateExamSectionInput,
+    audit: AdminAuditLogInput
+  ): Promise<AdminExamSectionSummary> {
+    const client = this.getClient('Atomically create exam section and append audit log');
+    const { data, error } = await client.rpc('admin_create_exam_section_with_audit', {
+      p_actor_user_id: audit.actorUserId,
+      p_actor_role: audit.actorRole,
+      p_exam_id: input.examId,
+      p_target_class: input.targetClass,
+      p_subject_id: input.subjectId,
+      p_slug: input.slug,
+      p_name: input.name,
+      p_display_order: input.displayOrder,
+      p_default_question_count: input.defaultQuestionCount,
+      p_default_marks_per_question: input.defaultMarksPerQuestion,
+    });
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(error ?? { message: 'Failed to create exam section atomically' });
     }
-    return mapSectionRow(data as unknown as Record<string, unknown>);
+    return mapSectionRow(row);
   }
 
-  async setExamSectionActive(
+  async setExamSectionActiveWithAudit(
     sectionId: string,
-    isActive: boolean
+    isActive: boolean,
+    audit: AdminAuditLogInput
   ): Promise<AdminExamSectionSummary | null> {
-    const client = this.getClient('Toggle exam section active state');
-    const { data, error } = await client
-      .from('exam_sections')
-      .update({ is_active: isActive, updated_at: new Date().toISOString() })
-      .eq('id', sectionId)
-      .select(SECTION_COLUMNS)
-      .maybeSingle();
+    const client = this.getClient(
+      'Atomically toggle exam section active state and append audit log'
+    );
+    const { data, error } = await client.rpc('admin_set_exam_section_active_with_audit', {
+      p_actor_user_id: audit.actorUserId,
+      p_actor_role: audit.actorRole,
+      p_section_id: sectionId,
+      p_is_active: isActive,
+    });
     if (error) throw mapAdminDbError(error);
-    return data ? mapSectionRow(data as unknown as Record<string, unknown>) : null;
+    const row = firstRpcRow(data);
+    return row ? mapSectionRow(row) : null;
   }
 
   private async hydrateQuestionVersions(
@@ -429,34 +475,29 @@ export class SupabaseAdminFoundationRepository implements AdminFoundationReposit
     return hydrated[0] ?? null;
   }
 
-  async applyQuestionLifecycleTransition(
-    transition: TransitionLifecycleResult
+  async applyQuestionLifecycleTransitionWithAudit(
+    transition: TransitionLifecycleResult,
+    audit: AdminAuditLogInput
   ): Promise<QuestionVersionRecord> {
-    const client = this.getClient('Apply verified question version lifecycle transition');
-    const { data, error } = await client
-      .from('question_versions')
-      .update({
-        lifecycle_status: transition.nextStatus,
-        reviewed_by: transition.reviewedBy,
-        approved_by: transition.approvedBy,
-        published_by: transition.publishedBy,
-        review_notes: transition.reviewNotes,
-        submitted_for_review_at: transition.submittedForReviewAt,
-        approved_at: transition.approvedAt,
-        published_at: transition.publishedAt,
-        retired_at: transition.retiredAt,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', transition.versionId)
-      .select(QUESTION_VERSION_COLUMNS)
-      .maybeSingle();
+    const client = this.getClient(
+      'Atomically lock, validate concurrency, transition lifecycle, and append audit log'
+    );
+    const { data, error } = await client.rpc('admin_transition_question_version_lifecycle_tx', {
+      p_version_id: transition.versionId,
+      p_expected_status: transition.previousStatus,
+      p_action: transition.action,
+      p_actor_user_id: audit.actorUserId,
+      p_actor_role: audit.actorRole,
+      p_review_notes: transition.reviewNotes,
+    });
 
-    if (error || !data) {
-      throw mapAdminDbError(error ?? { message: 'Failed to update question lifecycle status' });
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(
+        error ?? { message: 'Failed to transition question lifecycle status atomically' }
+      );
     }
-    const hydrated = await this.hydrateQuestionVersions([
-      data as unknown as Record<string, unknown>,
-    ]);
+    const hydrated = await this.hydrateQuestionVersions([row]);
     return hydrated[0]!;
   }
 
@@ -477,21 +518,6 @@ export class SupabaseAdminFoundationRepository implements AdminFoundationReposit
       targetId: String(row.target_id),
       createdAt: String(row.created_at),
     }));
-  }
-
-  async appendAuditLog(entry: AdminAuditLogInput): Promise<void> {
-    const client = this.getClient('Append admin audit log entry');
-    const { error } = await client.from('admin_audit_logs').insert({
-      actor_user_id: entry.actorUserId,
-      actor_role: entry.actorRole,
-      action: entry.action,
-      target_type: entry.targetType,
-      target_id: entry.targetId,
-      metadata_json: entry.metadata,
-    });
-    if (error) {
-      throw mapAdminDbError(error);
-    }
   }
 }
 

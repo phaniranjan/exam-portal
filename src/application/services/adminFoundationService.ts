@@ -51,31 +51,48 @@ export interface CreateExamSectionInput {
 
 export interface AdminFoundationRepository {
   listExams(): Promise<readonly AdminExamSummary[]>;
-  createExam(input: CreateExamInput): Promise<AdminExamSummary>;
-  updateExamTargetClasses(
+  findExamById(examId: string): Promise<AdminExamSummary | null>;
+  createExamWithAudit(
+    input: CreateExamInput,
+    audit: AdminAuditLogInput
+  ): Promise<AdminExamSummary>;
+  updateExamTargetClassesWithAudit(
     examId: string,
-    targetClasses: readonly number[]
+    targetClasses: readonly number[],
+    audit: AdminAuditLogInput
   ): Promise<AdminExamSummary | null>;
 
   listSubjects(): Promise<readonly AdminSubjectSummary[]>;
-  createSubject(input: CreateSubjectInput): Promise<AdminSubjectSummary>;
-  setSubjectActive(subjectId: string, isActive: boolean): Promise<AdminSubjectSummary | null>;
+  findSubjectById(subjectId: string): Promise<AdminSubjectSummary | null>;
+  createSubjectWithAudit(
+    input: CreateSubjectInput,
+    audit: AdminAuditLogInput
+  ): Promise<AdminSubjectSummary>;
+  setSubjectActiveWithAudit(
+    subjectId: string,
+    isActive: boolean,
+    audit: AdminAuditLogInput
+  ): Promise<AdminSubjectSummary | null>;
 
   listExamSections(): Promise<readonly AdminExamSectionSummary[]>;
-  createExamSection(input: CreateExamSectionInput): Promise<AdminExamSectionSummary>;
-  setExamSectionActive(
+  createExamSectionWithAudit(
+    input: CreateExamSectionInput,
+    audit: AdminAuditLogInput
+  ): Promise<AdminExamSectionSummary>;
+  setExamSectionActiveWithAudit(
     sectionId: string,
-    isActive: boolean
+    isActive: boolean,
+    audit: AdminAuditLogInput
   ): Promise<AdminExamSectionSummary | null>;
 
   listQuestionVersions(): Promise<readonly QuestionVersionRecord[]>;
   findQuestionVersionById(versionId: string): Promise<QuestionVersionRecord | null>;
-  applyQuestionLifecycleTransition(
-    transition: TransitionLifecycleResult
+  applyQuestionLifecycleTransitionWithAudit(
+    transition: TransitionLifecycleResult,
+    audit: AdminAuditLogInput
   ): Promise<QuestionVersionRecord>;
 
   listRecentAuditLogs(limit: number): Promise<readonly AdminAuditLogEntry[]>;
-  appendAuditLog(entry: AdminAuditLogInput): Promise<void>;
 }
 
 const SLUG_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -122,6 +139,18 @@ export class AdminFoundationService {
     private readonly repo: AdminFoundationRepository,
     private readonly nowProvider: () => string = () => new Date().toISOString()
   ) {}
+
+  private async assertExamSupportsClass(examId: string, targetClass: 6 | 9): Promise<void> {
+    const exam = await this.repo.findExamById(examId);
+    if (!exam) {
+      throw new AdminNotFoundError('Referenced exam was not found.');
+    }
+    if (!exam.targetClasses.includes(targetClass)) {
+      throw new InvalidAdminInputError(
+        `Exam "${exam.name}" does not support Class ${targetClass}.`
+      );
+    }
+  }
 
   async getDashboardSummary(principal: AdminPrincipal): Promise<AdminDashboardSummaryDto> {
     assertStaffCapability(principal, 'view_admin_portal');
@@ -181,16 +210,17 @@ export class AdminFoundationService {
     const name = normalizeName(input.name, 'Exam');
     const targetClasses = normalizeTargetClasses(input.targetClasses);
 
-    const created = await this.repo.createExam({ slug, name, targetClasses });
-    await this.repo.appendAuditLog({
-      actorUserId: principal.id,
-      actorRole: pickPrimaryStaffRole(principal, 'manage_exams'),
-      action: 'EXAM_CREATED',
-      targetType: 'exam',
-      targetId: created.id,
-      metadata: { slug: created.slug, targetClasses },
-    });
-    return created;
+    return this.repo.createExamWithAudit(
+      { slug, name, targetClasses },
+      {
+        actorUserId: principal.id,
+        actorRole: pickPrimaryStaffRole(principal, 'manage_exams'),
+        action: 'EXAM_CREATED',
+        targetType: 'exam',
+        targetId: slug,
+        metadata: { slug, targetClasses },
+      }
+    );
   }
 
   async updateExamTargetClasses(
@@ -204,18 +234,21 @@ export class AdminFoundationService {
       throw new InvalidAdminInputError('examId is required.');
     }
     const validClasses = normalizeTargetClasses(targetClasses);
-    const updated = await this.repo.updateExamTargetClasses(normalizedId, validClasses);
+    const updated = await this.repo.updateExamTargetClassesWithAudit(
+      normalizedId,
+      validClasses,
+      {
+        actorUserId: principal.id,
+        actorRole: pickPrimaryStaffRole(principal, 'manage_exams'),
+        action: 'EXAM_CLASSES_UPDATED',
+        targetType: 'exam',
+        targetId: normalizedId,
+        metadata: { targetClasses: validClasses },
+      }
+    );
     if (!updated) {
       throw new AdminNotFoundError('Exam was not found.');
     }
-    await this.repo.appendAuditLog({
-      actorUserId: principal.id,
-      actorRole: pickPrimaryStaffRole(principal, 'manage_exams'),
-      action: 'EXAM_CLASSES_UPDATED',
-      targetType: 'exam',
-      targetId: updated.id,
-      metadata: { targetClasses: validClasses },
-    });
     return updated;
   }
 
@@ -231,24 +264,28 @@ export class AdminFoundationService {
     }
     const slug = normalizeSlug(input.slug, 'Subject');
     const name = normalizeName(input.name, 'Subject');
-    const displayOrder = Number.isInteger(input.displayOrder) && input.displayOrder >= 1 ? input.displayOrder : 1;
+    const displayOrder =
+      Number.isInteger(input.displayOrder) && input.displayOrder >= 1 ? input.displayOrder : 1;
 
-    const created = await this.repo.createSubject({
-      examId,
-      targetClass: input.targetClass,
-      slug,
-      name,
-      displayOrder,
-    });
-    await this.repo.appendAuditLog({
-      actorUserId: principal.id,
-      actorRole: pickPrimaryStaffRole(principal, 'manage_taxonomy'),
-      action: 'SUBJECT_CREATED',
-      targetType: 'subject',
-      targetId: created.id,
-      metadata: { examId, targetClass: input.targetClass, slug },
-    });
-    return created;
+    await this.assertExamSupportsClass(examId, input.targetClass);
+
+    return this.repo.createSubjectWithAudit(
+      {
+        examId,
+        targetClass: input.targetClass,
+        slug,
+        name,
+        displayOrder,
+      },
+      {
+        actorUserId: principal.id,
+        actorRole: pickPrimaryStaffRole(principal, 'manage_taxonomy'),
+        action: 'SUBJECT_CREATED',
+        targetType: 'subject',
+        targetId: slug,
+        metadata: { examId, targetClass: input.targetClass, slug },
+      }
+    );
   }
 
   async setSubjectActive(
@@ -257,18 +294,21 @@ export class AdminFoundationService {
     isActive: boolean
   ): Promise<AdminSubjectSummary> {
     assertStaffCapability(principal, 'manage_taxonomy');
-    const updated = await this.repo.setSubjectActive(subjectId.trim(), isActive);
-    if (!updated) {
-      throw new AdminNotFoundError('Subject was not found.');
+    const normalizedId = subjectId.trim();
+    if (!normalizedId) {
+      throw new InvalidAdminInputError('subjectId is required.');
     }
-    await this.repo.appendAuditLog({
+    const updated = await this.repo.setSubjectActiveWithAudit(normalizedId, isActive, {
       actorUserId: principal.id,
       actorRole: pickPrimaryStaffRole(principal, 'manage_taxonomy'),
       action: isActive ? 'SUBJECT_ACTIVATED' : 'SUBJECT_DEACTIVATED',
       targetType: 'subject',
-      targetId: updated.id,
+      targetId: normalizedId,
       metadata: { isActive },
     });
+    if (!updated) {
+      throw new AdminNotFoundError('Subject was not found.');
+    }
     return updated;
   }
 
@@ -284,7 +324,8 @@ export class AdminFoundationService {
     }
     const slug = normalizeSlug(input.slug, 'Section');
     const name = normalizeName(input.name, 'Section');
-    const displayOrder = Number.isInteger(input.displayOrder) && input.displayOrder >= 1 ? input.displayOrder : 1;
+    const displayOrder =
+      Number.isInteger(input.displayOrder) && input.displayOrder >= 1 ? input.displayOrder : 1;
     const defaultQuestionCount =
       Number.isInteger(input.defaultQuestionCount) && input.defaultQuestionCount >= 0
         ? input.defaultQuestionCount
@@ -294,25 +335,41 @@ export class AdminFoundationService {
         ? input.defaultMarksPerQuestion
         : 2;
 
-    const created = await this.repo.createExamSection({
-      examId,
-      targetClass: input.targetClass,
-      subjectId: input.subjectId?.trim() || null,
-      slug,
-      name,
-      displayOrder,
-      defaultQuestionCount,
-      defaultMarksPerQuestion,
-    });
-    await this.repo.appendAuditLog({
-      actorUserId: principal.id,
-      actorRole: pickPrimaryStaffRole(principal, 'manage_taxonomy'),
-      action: 'SECTION_CREATED',
-      targetType: 'exam_section',
-      targetId: created.id,
-      metadata: { examId, targetClass: input.targetClass, slug },
-    });
-    return created;
+    await this.assertExamSupportsClass(examId, input.targetClass);
+
+    const subjectId = input.subjectId?.trim() || null;
+    if (subjectId) {
+      const subject = await this.repo.findSubjectById(subjectId);
+      if (!subject) {
+        throw new InvalidAdminInputError('Referenced subject was not found.');
+      }
+      if (subject.examId !== examId || subject.targetClass !== input.targetClass) {
+        throw new InvalidAdminInputError(
+          'Linked subject must belong to the same examId and targetClass as the section.'
+        );
+      }
+    }
+
+    return this.repo.createExamSectionWithAudit(
+      {
+        examId,
+        targetClass: input.targetClass,
+        subjectId,
+        slug,
+        name,
+        displayOrder,
+        defaultQuestionCount,
+        defaultMarksPerQuestion,
+      },
+      {
+        actorUserId: principal.id,
+        actorRole: pickPrimaryStaffRole(principal, 'manage_taxonomy'),
+        action: 'SECTION_CREATED',
+        targetType: 'exam_section',
+        targetId: slug,
+        metadata: { examId, targetClass: input.targetClass, slug },
+      }
+    );
   }
 
   async setExamSectionActive(
@@ -321,18 +378,21 @@ export class AdminFoundationService {
     isActive: boolean
   ): Promise<AdminExamSectionSummary> {
     assertStaffCapability(principal, 'manage_taxonomy');
-    const updated = await this.repo.setExamSectionActive(sectionId.trim(), isActive);
-    if (!updated) {
-      throw new AdminNotFoundError('Exam section was not found.');
+    const normalizedId = sectionId.trim();
+    if (!normalizedId) {
+      throw new InvalidAdminInputError('sectionId is required.');
     }
-    await this.repo.appendAuditLog({
+    const updated = await this.repo.setExamSectionActiveWithAudit(normalizedId, isActive, {
       actorUserId: principal.id,
       actorRole: pickPrimaryStaffRole(principal, 'manage_taxonomy'),
       action: isActive ? 'SECTION_ACTIVATED' : 'SECTION_DEACTIVATED',
       targetType: 'exam_section',
-      targetId: updated.id,
+      targetId: normalizedId,
       metadata: { isActive },
     });
+    if (!updated) {
+      throw new AdminNotFoundError('Exam section was not found.');
+    }
     return updated;
   }
 
@@ -376,19 +436,17 @@ export class AdminFoundationService {
       nowIso: this.nowProvider(),
     });
 
-    const updated = await this.repo.applyQuestionLifecycleTransition(transition);
-    await this.repo.appendAuditLog({
+    return this.repo.applyQuestionLifecycleTransitionWithAudit(transition, {
       actorUserId: principal.id,
       actorRole: transition.actorRole,
       action: `QUESTION_LIFECYCLE_${input.action.toUpperCase()}`,
       targetType: 'question_version',
-      targetId: updated.id,
+      targetId: existing.id,
       metadata: {
         previousStatus: transition.previousStatus,
         nextStatus: transition.nextStatus,
-        versionNumber: updated.versionNumber,
+        versionNumber: existing.versionNumber,
       },
     });
-    return updated;
   }
 }

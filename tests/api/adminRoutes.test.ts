@@ -15,6 +15,7 @@ import type {
   AdminSubjectSummary,
   QuestionVersionRecord,
 } from '@/src/domain/admin';
+import { AdminConflictError } from '@/src/domain/admin';
 
 const ADMIN_ID = '88888888-8888-8888-8888-888888888881';
 const CM_ID = '88888888-8888-8888-8888-888888888882';
@@ -118,7 +119,8 @@ function createAdminWorld() {
 
   const foundationRepo: AdminFoundationRepository = {
     listExams: async () => exams,
-    createExam: async (input) => {
+    findExamById: async (id) => exams.find((e) => e.id === id) ?? null,
+    createExamWithAudit: async (input, audit) => {
       const created: AdminExamSummary = {
         id: `exam-${exams.length + 1}`,
         slug: input.slug,
@@ -127,16 +129,19 @@ function createAdminWorld() {
         createdAt: '2026-12-12T08:00:00.000Z',
       };
       exams.push(created);
+      audits.push(audit);
       return created;
     },
-    updateExamTargetClasses: async (examId, targetClasses) => {
+    updateExamTargetClassesWithAudit: async (examId, targetClasses, audit) => {
       const idx = exams.findIndex((e) => e.id === examId);
       if (idx < 0) return null;
       exams[idx] = { ...exams[idx]!, targetClasses };
+      audits.push(audit);
       return exams[idx]!;
     },
     listSubjects: async () => subjects,
-    createSubject: async (input) => {
+    findSubjectById: async (id) => subjects.find((s) => s.id === id) ?? null,
+    createSubjectWithAudit: async (input, audit) => {
       const created: AdminSubjectSummary = {
         id: `subj-${subjects.length + 1}`,
         examId: input.examId,
@@ -148,16 +153,18 @@ function createAdminWorld() {
         createdAt: '2026-12-12T08:00:00.000Z',
       };
       subjects.push(created);
+      audits.push(audit);
       return created;
     },
-    setSubjectActive: async (id, isActive) => {
+    setSubjectActiveWithAudit: async (id, isActive, audit) => {
       const idx = subjects.findIndex((s) => s.id === id);
       if (idx < 0) return null;
       subjects[idx] = { ...subjects[idx]!, isActive };
+      audits.push(audit);
       return subjects[idx]!;
     },
     listExamSections: async () => sections,
-    createExamSection: async (input) => {
+    createExamSectionWithAudit: async (input, audit) => {
       const created: AdminExamSectionSummary = {
         id: `sec-${sections.length + 1}`,
         examId: input.examId,
@@ -172,18 +179,25 @@ function createAdminWorld() {
         createdAt: '2026-12-12T08:00:00.000Z',
       };
       sections.push(created);
+      audits.push(audit);
       return created;
     },
-    setExamSectionActive: async (id, isActive) => {
+    setExamSectionActiveWithAudit: async (id, isActive, audit) => {
       const idx = sections.findIndex((s) => s.id === id);
       if (idx < 0) return null;
       sections[idx] = { ...sections[idx]!, isActive };
+      audits.push(audit);
       return sections[idx]!;
     },
     listQuestionVersions: async () => Array.from(versions.values()),
     findQuestionVersionById: async (id) => versions.get(id) ?? null,
-    applyQuestionLifecycleTransition: async (input) => {
+    applyQuestionLifecycleTransitionWithAudit: async (input, audit) => {
       const curr = versions.get(input.versionId)!;
+      if (curr.lifecycleStatus !== input.previousStatus) {
+        throw new AdminConflictError(
+          `Concurrent lifecycle conflict: expected "${input.previousStatus}", found "${curr.lifecycleStatus}".`
+        );
+      }
       const updated: QuestionVersionRecord = {
         ...curr,
         lifecycleStatus: input.nextStatus,
@@ -197,12 +211,10 @@ function createAdminWorld() {
         retiredAt: input.retiredAt,
       };
       versions.set(input.versionId, updated);
+      audits.push(audit);
       return updated;
     },
     listRecentAuditLogs: async () => [],
-    appendAuditLog: async (entry) => {
-      audits.push(entry);
-    },
   };
 
   return {
@@ -349,5 +361,51 @@ describe('Phase 2.7 Admin API routes RBAC, CSRF, taxonomy & lifecycle (TDD)', ()
     );
     expect(approveRes.status).toBe(200);
     expect((await approveRes.json()).version.lifecycleStatus).toBe('approved');
+    expect(world.audits.some((a) => a.action === 'QUESTION_LIFECYCLE_APPROVE')).toBe(true);
+
+    // 5. Cross-exam/class section link rejected with 400
+    const { POST: createSubject } = await import('@/app/api/admin/subjects/route');
+    const { POST: createSection } = await import('@/app/api/admin/sections/route');
+    const jnvstExamRes = await adminExamRes.json();
+    const jnvstId = jnvstExamRes.exam.id as string;
+    const subjRes = await createSubject(
+      new NextRequest('http://localhost:3000/api/admin/subjects', {
+        method: 'POST',
+        headers: {
+          origin: 'http://localhost:3000',
+          cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-cm`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          examId: jnvstId,
+          targetClass: 9,
+          slug: 'general-science',
+          name: 'General Science',
+          displayOrder: 1,
+        }),
+      })
+    );
+    expect(subjRes.status).toBe(201);
+    const subjId = (await subjRes.json()).subject.id as string;
+
+    const badSectionRes = await createSection(
+      new NextRequest('http://localhost:3000/api/admin/sections', {
+        method: 'POST',
+        headers: {
+          origin: 'http://localhost:3000',
+          cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-cm`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          examId: 'a0000000-0000-0000-0000-000000000001',
+          targetClass: 6,
+          subjectId: subjId,
+          slug: 'mismatched-section',
+          name: 'Mismatched Section',
+          displayOrder: 1,
+        }),
+      })
+    );
+    expect(badSectionRes.status).toBe(400);
   });
 });

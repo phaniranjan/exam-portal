@@ -243,6 +243,7 @@ export interface TransitionLifecycleInput {
 
 export interface TransitionLifecycleResult {
   readonly versionId: string;
+  readonly action: QuestionLifecycleAction;
   readonly previousStatus: QuestionLifecycleStatus;
   readonly nextStatus: QuestionLifecycleStatus;
   readonly actorRole: StaffRole;
@@ -291,6 +292,7 @@ export function transitionQuestionLifecycle(
       }
       return {
         versionId: version.id,
+        action,
         previousStatus: prev,
         nextStatus: 'in_review',
         actorRole,
@@ -318,6 +320,7 @@ export function transitionQuestionLifecycle(
       }
       return {
         versionId: version.id,
+        action,
         previousStatus: prev,
         nextStatus: 'approved',
         actorRole,
@@ -345,6 +348,7 @@ export function transitionQuestionLifecycle(
       }
       return {
         versionId: version.id,
+        action,
         previousStatus: prev,
         nextStatus: 'rejected',
         actorRole,
@@ -367,6 +371,7 @@ export function transitionQuestionLifecycle(
       }
       return {
         versionId: version.id,
+        action,
         previousStatus: prev,
         nextStatus: 'draft',
         actorRole,
@@ -402,6 +407,7 @@ export function transitionQuestionLifecycle(
       }
       return {
         versionId: version.id,
+        action,
         previousStatus: prev,
         nextStatus: 'published',
         actorRole,
@@ -424,6 +430,7 @@ export function transitionQuestionLifecycle(
       }
       return {
         versionId: version.id,
+        action,
         previousStatus: prev,
         nextStatus: 'retired',
         actorRole,
