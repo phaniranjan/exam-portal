@@ -1,10 +1,12 @@
 'use client';
 
+import Link from 'next/link';
 import { useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   Filter,
+  Plus,
   Search,
   ShieldCheck,
 } from 'lucide-react';
@@ -267,9 +269,22 @@ export default function AdminQuestionBankClient({
               published transitions.
             </p>
           </div>
-          <div className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-600">
-            <ShieldCheck className="h-4 w-4 text-emerald-600" />
-            <span>Answer keys and explanations remain hidden in Question Bank listings</span>
+          <div className="flex flex-wrap items-center gap-3">
+            {principal &&
+            (principal.roles.includes('admin') ||
+              principal.roles.includes('content_manager')) ? (
+              <Link
+                href="/admin/questions/new"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-slate-800"
+              >
+                <Plus className="h-4 w-4" />
+                <span>New Question</span>
+              </Link>
+            ) : null}
+            <div className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-600">
+              <ShieldCheck className="h-4 w-4 text-emerald-600" />
+              <span>Answer keys and explanations remain hidden in Question Bank listings</span>
+            </div>
           </div>
         </div>
 
@@ -494,6 +509,12 @@ export default function AdminQuestionBankClient({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      <Link
+                        href={`/admin/questions/${encodeURIComponent(item.questionId)}`}
+                        className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        Version History / Key
+                      </Link>
                       {fourEyesLocked ? (
                         <span className="rounded bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800">
                           Four-eyes lock: preparer cannot self-approve or self-publish

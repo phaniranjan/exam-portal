@@ -39,3 +39,25 @@ export interface AdminQuestionBankListDto {
   readonly pagination: QuestionBankPagination;
   readonly items: readonly QuestionVersionRecord[];
 }
+
+export interface AdminQuestionAnswerKeyDto {
+  readonly id: string;
+  readonly questionVersionId: string;
+  readonly revisionNumber: number;
+  readonly isCurrent: boolean;
+  readonly correctOption: string;
+  readonly marks: number;
+  readonly negativeMarks: number;
+  readonly explanation: string | null;
+}
+
+export interface AdminQuestionVersionDetailDto {
+  readonly version: QuestionVersionRecord;
+  readonly answerKey: AdminQuestionAnswerKeyDto;
+}
+
+export interface AdminQuestionDetailDto {
+  readonly principal: AdminPrincipalDto;
+  readonly questionId: string;
+  readonly versions: readonly AdminQuestionVersionDetailDto[];
+}
