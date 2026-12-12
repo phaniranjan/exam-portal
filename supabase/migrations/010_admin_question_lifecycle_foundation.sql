@@ -243,7 +243,6 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_allowed_classes INT[];
-  v_section_subject_id UUID;
 BEGIN
   SELECT target_classes INTO v_allowed_classes
   FROM public.exams
@@ -259,9 +258,21 @@ BEGIN
       USING ERRCODE = '23514';
   END IF;
 
-  IF TG_TABLE_NAME = 'question_versions'
-     AND NEW.section_id IS NOT NULL
-     AND NEW.subject_id IS NOT NULL THEN
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.guard_taxonomy_exam_class_membership() FROM PUBLIC, anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.guard_question_versions_section_subject_match()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_section_subject_id UUID;
+BEGIN
+  IF NEW.section_id IS NOT NULL AND NEW.subject_id IS NOT NULL THEN
     SELECT subject_id INTO v_section_subject_id
     FROM public.exam_sections
     WHERE id = NEW.section_id;
@@ -276,7 +287,7 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.guard_taxonomy_exam_class_membership() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.guard_question_versions_section_subject_match() FROM PUBLIC, anon, authenticated;
 
 DROP TRIGGER IF EXISTS trg_subjects_exam_class_guard ON public.subjects;
 CREATE TRIGGER trg_subjects_exam_class_guard
@@ -292,9 +303,15 @@ CREATE TRIGGER trg_exam_sections_exam_class_guard
 
 DROP TRIGGER IF EXISTS trg_question_versions_exam_class_guard ON public.question_versions;
 CREATE TRIGGER trg_question_versions_exam_class_guard
-  BEFORE INSERT OR UPDATE OF exam_id, target_class, subject_id, section_id ON public.question_versions
+  BEFORE INSERT OR UPDATE OF exam_id, target_class ON public.question_versions
   FOR EACH ROW
   EXECUTE FUNCTION public.guard_taxonomy_exam_class_membership();
+
+DROP TRIGGER IF EXISTS trg_question_versions_section_subject_guard ON public.question_versions;
+CREATE TRIGGER trg_question_versions_section_subject_guard
+  BEFORE INSERT OR UPDATE OF subject_id, section_id ON public.question_versions
+  FOR EACH ROW
+  EXECUTE FUNCTION public.guard_question_versions_section_subject_match();
 
 CREATE OR REPLACE FUNCTION public.admin_create_exam_with_audit(
   p_actor_user_id UUID,
