@@ -7,6 +7,7 @@ import {
   Bookmark,
   BookOpen,
   GraduationCap,
+  RefreshCw,
   Search,
   Trash2,
 } from 'lucide-react';
@@ -36,6 +37,7 @@ export default function BookmarksClient({
   initialData,
   errorMessage = null,
 }: BookmarksClientProps) {
+  const [data, setData] = useState<StudentBookmarksListDto | null>(initialData);
   const [bookmarks, setBookmarks] = useState<readonly StudentBookmarkItemDto[]>(
     initialData?.bookmarks ?? []
   );
@@ -44,11 +46,38 @@ export default function BookmarksClient({
   const [selectedSection, setSelectedSection] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [removingQuestionId, setRemovingQuestionId] = useState<string | null>(null);
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string | null>(errorMessage);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  async function handleRefreshBookmarks() {
+    setIsRefreshing(true);
+    setLoadError(null);
+    try {
+      const res = await fetch('/api/student/bookmarks?page=1&pageSize=50', {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      const body = (await res.json().catch(() => ({}))) as StudentBookmarksListDto & {
+        error?: string;
+      };
+      if (!res.ok) {
+        setLoadError(body.error ?? 'We could not load your saved bookmarks right now.');
+        return;
+      }
+      setData(body);
+      setBookmarks(body.bookmarks ?? []);
+    } catch {
+      setLoadError('Network error while loading bookmarks. Please try again.');
+    } finally {
+      setIsRefreshing(false);
+    }
+  }
 
   const examOptions = useMemo(() => {
     const map = new Map<string, string>();
-    for (const opt of initialData?.availableExams ?? []) {
+    for (const opt of data?.availableExams ?? []) {
       map.set(opt.slug, opt.name);
     }
     for (const item of bookmarks) {
@@ -59,7 +88,7 @@ export default function BookmarksClient({
     return Array.from(map.entries())
       .map(([slug, name]) => ({ slug, name }))
       .sort((a, b) => a.name.localeCompare(b.name));
-  }, [initialData?.availableExams, bookmarks]);
+  }, [data?.availableExams, bookmarks]);
 
   const paperOptions = useMemo(() => {
     const map = new Map<string, string>();
@@ -139,6 +168,16 @@ export default function BookmarksClient({
           </Link>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleRefreshBookmarks()}
+              disabled={isRefreshing}
+              aria-label="Refresh bookmarks"
+              className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-60"
+            >
+              <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
+            </button>
             <Link
               href="/results"
               className="inline-flex items-center px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
@@ -156,12 +195,20 @@ export default function BookmarksClient({
       </header>
 
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-10 space-y-6">
-        {errorMessage && (
+        {loadError && (
           <div
             role="alert"
-            className="rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 px-5 py-4 text-sm text-amber-900 dark:text-amber-200"
+            className="rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 px-5 py-4 text-sm text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-3"
           >
-            {errorMessage}
+            <span>{loadError}</span>
+            <button
+              type="button"
+              onClick={() => void handleRefreshBookmarks()}
+              disabled={isRefreshing}
+              className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition-colors disabled:opacity-60"
+            >
+              {isRefreshing ? 'Loading...' : 'Retry'}
+            </button>
           </div>
         )}
 
@@ -174,7 +221,7 @@ export default function BookmarksClient({
           </div>
         )}
 
-        {initialData && (
+        {data && (
           <>
             {/* Header Summary */}
             <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
@@ -185,11 +232,11 @@ export default function BookmarksClient({
                     <span>Saved Practice Bookmarks</span>
                   </span>
                   <span className="text-xs font-semibold px-2.5 py-1 rounded-md bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-200">
-                    {formatTargetClassLabel(initialData.profile.targetClass)}
+                    {formatTargetClassLabel(data.profile.targetClass)}
                   </span>
                 </div>
                 <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-slate-100">
-                  {initialData.profile.displayName}&apos;s Revision List
+                  {data.profile.displayName}&apos;s Revision List
                 </h1>
                 <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
                   Bookmarks belong to your practice revision list and never modify historical papers or submitted exam scores.

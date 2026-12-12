@@ -24,6 +24,11 @@ export interface PracticeQuestionTarget {
   readonly isPaperPublished: boolean;
 }
 
+export interface StudentBookmarksFilter extends BookmarkFilter {
+  readonly page?: number;
+  readonly pageSize?: number;
+}
+
 export interface StudentBookmarksRepository {
   listBookmarksForStudent(studentUserId: string): Promise<readonly BookmarkEntry[]>;
 
@@ -31,6 +36,11 @@ export interface StudentBookmarksRepository {
     studentUserId: string,
     paperId: string
   ): Promise<readonly string[]>;
+
+  findBookmarkForStudentQuestion(
+    studentUserId: string,
+    questionId: string
+  ): Promise<StudentBookmarkToggleResultDto>;
 
   findPublishedQuestionTarget(questionId: string): Promise<PracticeQuestionTarget | null>;
 
@@ -86,14 +96,32 @@ function buildFilterMetadata(entries: readonly BookmarkEntry[]): {
   };
 }
 
+const DEFAULT_BOOKMARK_PAGE_SIZE = 20;
+const MAX_BOOKMARK_PAGE_SIZE = 50;
+
 export class StudentBookmarksService {
   constructor(private readonly repo: StudentBookmarksRepository) {}
 
   async listBookmarks(
     student: StudentPrincipalDto,
-    filter: BookmarkFilter = {}
+    filter: StudentBookmarksFilter = {}
   ): Promise<StudentBookmarksListDto> {
     assertActiveStudentPrincipal(student);
+
+    const requestedPage = filter.page ?? 1;
+    const requestedPageSize = filter.pageSize ?? DEFAULT_BOOKMARK_PAGE_SIZE;
+    if (!Number.isInteger(requestedPage) || requestedPage < 1) {
+      throw new InvalidBookmarkInputError('page must be a positive integer.');
+    }
+    if (
+      !Number.isInteger(requestedPageSize) ||
+      requestedPageSize < 1 ||
+      requestedPageSize > MAX_BOOKMARK_PAGE_SIZE
+    ) {
+      throw new InvalidBookmarkInputError(
+        `pageSize must be an integer between 1 and ${MAX_BOOKMARK_PAGE_SIZE}.`
+      );
+    }
 
     const ownedEntries = (await this.repo.listBookmarksForStudent(student.id)).filter(
       (entry) => entry.userId === student.id
@@ -103,7 +131,12 @@ export class StudentBookmarksService {
     const { availableExams, availablePapers, availableSections } =
       buildFilterMetadata(sortedAll);
 
-    const bookmarks: StudentBookmarkItemDto[] = filtered.map((entry) => ({
+    const totalFilteredItems = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(totalFilteredItems / requestedPageSize));
+    const offset = (requestedPage - 1) * requestedPageSize;
+    const paginatedEntries = filtered.slice(offset, offset + requestedPageSize);
+
+    const bookmarks: StudentBookmarkItemDto[] = paginatedEntries.map((entry) => ({
       bookmarkId: entry.bookmarkId,
       questionId: entry.questionId,
       paperId: entry.paperId,
@@ -127,12 +160,40 @@ export class StudentBookmarksService {
         targetClass: student.targetClass,
       },
       totalBookmarks: sortedAll.length,
+      pagination: {
+        page: requestedPage,
+        pageSize: requestedPageSize,
+        totalFilteredItems,
+        totalPages,
+        hasNextPage: requestedPage < totalPages,
+        hasPreviousPage: requestedPage > 1,
+      },
       availableExams,
       availablePapers,
       availableSections,
       bookmarkedQuestionIds: sortedAll.map((entry) => entry.questionId),
       bookmarks,
     };
+  }
+
+  async getBookmarkStatus(
+    student: StudentPrincipalDto,
+    questionId: string
+  ): Promise<StudentBookmarkToggleResultDto> {
+    assertActiveStudentPrincipal(student);
+    const normalizedQuestionId = questionId?.trim() ?? '';
+    if (!normalizedQuestionId) {
+      throw new InvalidBookmarkInputError('questionId is required.');
+    }
+
+    const target = await this.repo.findPublishedQuestionTarget(normalizedQuestionId);
+    if (!target || !target.isPaperPublished) {
+      throw new BookmarkTargetNotFoundError(
+        'Question was not found on any published paper.'
+      );
+    }
+
+    return this.repo.findBookmarkForStudentQuestion(student.id, target.questionId);
   }
 
   async listBookmarkedQuestionIdsForPaper(

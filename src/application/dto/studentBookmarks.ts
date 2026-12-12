@@ -25,6 +25,15 @@ export interface StudentBookmarkPaperOptionDto {
   readonly title: string;
 }
 
+export interface StudentBookmarksPaginationDto {
+  readonly page: number;
+  readonly pageSize: number;
+  readonly totalFilteredItems: number;
+  readonly totalPages: number;
+  readonly hasNextPage: boolean;
+  readonly hasPreviousPage: boolean;
+}
+
 export interface StudentBookmarksListDto {
   readonly profile: {
     readonly id: string;
@@ -32,6 +41,7 @@ export interface StudentBookmarksListDto {
     readonly targetClass: number | null;
   };
   readonly totalBookmarks: number;
+  readonly pagination: StudentBookmarksPaginationDto;
   readonly availableExams: readonly StudentBookmarkExamOptionDto[];
   readonly availablePapers: readonly StudentBookmarkPaperOptionDto[];
   readonly availableSections: readonly string[];

@@ -169,6 +169,9 @@ describe('SupabaseStudentBookmarksRepository ownership & boundary enforcement (T
     await expect(repoA.deleteBookmark(STUDENT_B_ID, QUESTION_1_ID)).rejects.toThrow(
       AttemptOwnershipError
     );
+    await expect(
+      repoA.findBookmarkForStudentQuestion(STUDENT_B_ID, QUESTION_1_ID)
+    ).rejects.toThrow(AttemptOwnershipError);
   });
 
   it('rejects foreign or unowned returned bookmark rows before hydrating public questions and never writes to exam/attempt tables', async () => {

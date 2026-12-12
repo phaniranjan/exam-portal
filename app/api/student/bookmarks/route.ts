@@ -10,8 +10,20 @@ import {
 import { toSubmissionErrorResponse } from '@/lib/submissionHttpError';
 import { isServiceRoleConfigured, isSupabaseServerConfigured } from '@/lib/supabaseServer';
 import { assertSafeStudentPayload } from '@/src/application/dto/serverAssertions';
-import type { BookmarkContextMode } from '@/src/domain/bookmarks';
+import {
+  InvalidBookmarkInputError,
+  type BookmarkContextMode,
+} from '@/src/domain/bookmarks';
 import { createStudentBookmarksServiceForUser } from '@/src/infrastructure/supabase/studentBookmarksRepository';
+
+function parsePositiveIntParam(raw: string | null, name: string): number | undefined {
+  if (raw === null || raw.trim() === '') return undefined;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    throw new InvalidBookmarkInputError(`${name} must be a positive integer.`);
+  }
+  return parsed;
+}
 
 interface BookmarkMutationBody {
   questionId?: unknown;
@@ -39,6 +51,8 @@ export async function GET(req: NextRequest) {
     const paperId = req.nextUrl.searchParams.get('paperId')?.trim() || undefined;
     const section = req.nextUrl.searchParams.get('section')?.trim() || undefined;
     const searchQuery = req.nextUrl.searchParams.get('q')?.trim() || undefined;
+    const page = parsePositiveIntParam(req.nextUrl.searchParams.get('page'), 'page');
+    const pageSize = parsePositiveIntParam(req.nextUrl.searchParams.get('pageSize'), 'pageSize');
 
     const service = createStudentBookmarksServiceForUser(actor.student.id);
     const list = await service.listBookmarks(actor.student, {
@@ -46,6 +60,8 @@ export async function GET(req: NextRequest) {
       paperId,
       section,
       searchQuery,
+      page,
+      pageSize,
     });
 
     assertSafeStudentPayload(list);

@@ -71,15 +71,34 @@ describe('Phase 2.6 StudentBookmarksService (TDD)', () => {
     const repo: StudentBookmarksRepository = {
       listBookmarksForStudent: vi.fn(async () => rows),
       listBookmarkedQuestionIdsForPaper: vi.fn(async () => []),
+      findBookmarkForStudentQuestion: vi.fn(async () => ({
+        bookmarkId: null,
+        questionId: 'd0000000-0000-0000-0000-000000000001',
+        paperId: 'b0000000-0000-0000-0000-000000000001',
+        bookmarked: false,
+        bookmarkedAt: null,
+      })),
       findPublishedQuestionTarget: vi.fn(async () => makeTarget()),
       upsertBookmark: vi.fn(),
       deleteBookmark: vi.fn(),
     };
 
     const service = new StudentBookmarksService(repo);
-    const result = await service.listBookmarks(makeStudent(), { section: 'Language' });
+    const result = await service.listBookmarks(makeStudent(), {
+      section: 'Language',
+      page: 1,
+      pageSize: 10,
+    });
 
     expect(result.totalBookmarks).toBe(2);
+    expect(result.pagination).toEqual({
+      page: 1,
+      pageSize: 10,
+      totalFilteredItems: 1,
+      totalPages: 1,
+      hasNextPage: false,
+      hasPreviousPage: false,
+    });
     expect(result.bookmarks).toHaveLength(1);
     expect(result.bookmarks[0]?.bookmarkId).toBe('bm-eng');
     expect(result.bookmarks[0]?.sourcePath).toBe(
@@ -101,6 +120,13 @@ describe('Phase 2.6 StudentBookmarksService (TDD)', () => {
     const repo: StudentBookmarksRepository = {
       listBookmarksForStudent: vi.fn(async () => []),
       listBookmarkedQuestionIdsForPaper: vi.fn(async () => []),
+      findBookmarkForStudentQuestion: vi.fn(async () => ({
+        bookmarkId: null,
+        questionId: 'd0000000-0000-0000-0000-000000000001',
+        paperId: 'b0000000-0000-0000-0000-000000000001',
+        bookmarked: false,
+        bookmarkedAt: null,
+      })),
       findPublishedQuestionTarget: vi.fn(async (qid) =>
         qid === 'd0000000-0000-0000-0000-000000000099'
           ? makeTarget({ questionId: qid, isPaperPublished: false })
@@ -148,5 +174,44 @@ describe('Phase 2.6 StudentBookmarksService (TDD)', () => {
         questionId: 'd0000000-0000-0000-0000-000000000001',
       })
     ).rejects.toThrow(StudentAuthForbiddenError);
+  });
+
+  it('checks individual question bookmark status scoped to student and fails closed for unpublished or missing questions', async () => {
+    const repo: StudentBookmarksRepository = {
+      listBookmarksForStudent: vi.fn(async () => []),
+      listBookmarkedQuestionIdsForPaper: vi.fn(async () => []),
+      findBookmarkForStudentQuestion: vi.fn(async (userId, qid) => ({
+        bookmarkId: userId === '77777777-7777-7777-7777-777777777771' ? 'bm-1' : null,
+        questionId: qid,
+        paperId: 'b0000000-0000-0000-0000-000000000001',
+        bookmarked: userId === '77777777-7777-7777-7777-777777777771',
+        bookmarkedAt:
+          userId === '77777777-7777-7777-7777-777777777771' ? '2026-12-11T12:00:00.000Z' : null,
+      })),
+      findPublishedQuestionTarget: vi.fn(async (qid) => {
+        if (qid === 'd0000000-0000-0000-0000-000000000404') return null;
+        if (qid === 'd0000000-0000-0000-0000-000000000099') {
+          return makeTarget({ questionId: qid, isPaperPublished: false });
+        }
+        return makeTarget({ questionId: qid });
+      }),
+      upsertBookmark: vi.fn(),
+      deleteBookmark: vi.fn(),
+    };
+
+    const service = new StudentBookmarksService(repo);
+    const owned = await service.getBookmarkStatus(
+      makeStudent(),
+      'd0000000-0000-0000-0000-000000000001'
+    );
+    expect(owned.bookmarked).toBe(true);
+    expect(() => assertSafeStudentPayload(owned)).not.toThrow();
+
+    await expect(
+      service.getBookmarkStatus(makeStudent(), 'd0000000-0000-0000-0000-000000000404')
+    ).rejects.toThrow(BookmarkTargetNotFoundError);
+    await expect(
+      service.getBookmarkStatus(makeStudent(), 'd0000000-0000-0000-0000-000000000099')
+    ).rejects.toThrow(BookmarkTargetNotFoundError);
   });
 });

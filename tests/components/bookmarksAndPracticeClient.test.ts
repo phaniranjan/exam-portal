@@ -35,6 +35,14 @@ describe('Phase 2.6 Bookmarks & Practice UI components (TDD)', () => {
         targetClass: 6,
       },
       totalBookmarks: 1,
+      pagination: {
+        page: 1,
+        pageSize: 20,
+        totalFilteredItems: 1,
+        totalPages: 1,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      },
       availableExams: [
         { slug: 'aissee', name: 'All India Sainik Schools Entrance Examination' },
       ],
@@ -81,6 +89,39 @@ describe('Phase 2.6 Bookmarks & Practice UI components (TDD)', () => {
     );
     expect(html).not.toContain('correct_option');
     expect(html).not.toContain('question_answer_keys');
+    expect(html).toContain('Refresh');
+
+    const errorHtml = renderToStaticMarkup(
+      React.createElement(BookmarksClient, {
+        initialData: null,
+        errorMessage: 'We could not load your saved bookmarks right now.',
+      })
+    );
+    expect(errorHtml).toContain('We could not load your saved bookmarks right now.');
+    expect(errorHtml).toContain('Retry');
+
+    const emptyHtml = renderToStaticMarkup(
+      React.createElement(BookmarksClient, {
+        initialData: {
+          profile: { id: 'stu-1', displayName: 'Aarav', targetClass: 6 },
+          totalBookmarks: 0,
+          pagination: {
+            page: 1,
+            pageSize: 20,
+            totalFilteredItems: 0,
+            totalPages: 1,
+            hasNextPage: false,
+            hasPreviousPage: false,
+          },
+          availableExams: [],
+          availablePapers: [],
+          availableSections: [],
+          bookmarkedQuestionIds: [],
+          bookmarks: [],
+        },
+      })
+    );
+    expect(emptyHtml).toContain('No bookmarked questions yet');
   });
 
   it('renders PracticePaperClient at target question cleanly and isolates active exam client from persistent bookmarks', async () => {

@@ -200,6 +200,56 @@ export class SupabaseStudentBookmarksRepository implements StudentBookmarksRepos
     );
   }
 
+  async findBookmarkForStudentQuestion(
+    studentUserId: string,
+    questionId: string
+  ): Promise<StudentBookmarkToggleResultDto> {
+    if (studentUserId.trim() !== this.normalizedActorUserId) {
+      throw new AttemptOwnershipError(
+        'Authenticated repository actor cannot query bookmark status for another student.'
+      );
+    }
+    if (!UUID_REGEX.test(questionId)) {
+      throw new InvalidBookmarkInputError('questionId must be a valid UUID.');
+    }
+
+    const target = await this.findPublishedQuestionTarget(questionId);
+    const supabase = this.getServiceClient(
+      'Check question bookmark state for authenticated student'
+    );
+    const { data, error } = await supabase
+      .from('bookmarked_questions')
+      .select(BOOKMARK_COLUMNS)
+      .eq('user_id', this.normalizedActorUserId)
+      .eq('question_id', questionId)
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(`Failed to check bookmark status: ${error.message}`);
+    }
+
+    if (!data) {
+      return {
+        bookmarkId: null,
+        questionId,
+        paperId: target?.paperId ?? null,
+        bookmarked: false,
+        bookmarkedAt: null,
+      };
+    }
+
+    const row = data as unknown as Record<string, unknown>;
+    this.assertOwnedBookmarkRows([row]);
+
+    return {
+      bookmarkId: String(row.id),
+      questionId: String(row.question_id),
+      paperId: target?.paperId ?? null,
+      bookmarked: true,
+      bookmarkedAt: String(row.created_at),
+    };
+  }
+
   async findPublishedQuestionTarget(questionId: string): Promise<PracticeQuestionTarget | null> {
     if (!UUID_REGEX.test(questionId)) {
       throw new InvalidBookmarkInputError('questionId must be a valid UUID.');
