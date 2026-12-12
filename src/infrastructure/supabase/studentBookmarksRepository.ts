@@ -307,32 +307,49 @@ export class SupabaseStudentBookmarksRepository implements StudentBookmarksRepos
     const supabase = this.getServiceClient(
       'Create or preserve student bookmark for practice question'
     );
-    const { data: bmData, error: bmErr } = await supabase
+    const { data: insertedData, error: insertErr } = await supabase
       .from('bookmarked_questions')
       .upsert(
         {
           user_id: this.normalizedActorUserId,
           question_id: questionId,
         },
-        { onConflict: 'user_id,question_id' }
+        { onConflict: 'user_id,question_id', ignoreDuplicates: true }
       )
       .select(BOOKMARK_COLUMNS)
       .maybeSingle();
 
-    if (bmErr || !bmData) {
-      throw new Error(`Failed to save bookmark: ${bmErr?.message ?? 'no row returned'}`);
+    if (insertErr) {
+      throw new Error(`Failed to save bookmark: ${insertErr.message}`);
     }
 
-    const row = bmData as unknown as Record<string, unknown>;
-    this.assertOwnedBookmarkRows([row]);
+    let resolvedRow = insertedData as unknown as Record<string, unknown> | null;
+    if (!resolvedRow) {
+      // ON CONFLICT DO NOTHING skipped a duplicate without triggering BEFORE UPDATE; load the existing bookmark.
+      const { data: existingData, error: existingErr } = await supabase
+        .from('bookmarked_questions')
+        .select(BOOKMARK_COLUMNS)
+        .eq('user_id', this.normalizedActorUserId)
+        .eq('question_id', questionId)
+        .maybeSingle();
+
+      if (existingErr || !existingData) {
+        throw new Error(
+          `Failed to load existing bookmark after duplicate detection: ${existingErr?.message ?? 'no row found'}`
+        );
+      }
+      resolvedRow = existingData as unknown as Record<string, unknown>;
+    }
+
+    this.assertOwnedBookmarkRows([resolvedRow]);
 
     const target = await this.findPublishedQuestionTarget(questionId);
     return {
-      bookmarkId: String(row.id),
-      questionId: String(row.question_id),
+      bookmarkId: String(resolvedRow.id),
+      questionId: String(resolvedRow.question_id),
       paperId: target?.paperId ?? null,
       bookmarked: true,
-      bookmarkedAt: String(row.created_at),
+      bookmarkedAt: String(resolvedRow.created_at),
     };
   }
 

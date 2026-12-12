@@ -8,10 +8,21 @@ const PAPER_1_ID = 'b0000000-0000-0000-0000-000000000001';
 
 const queriedTables: string[] = [];
 const mutatedTables: Array<{ table: string; op: string }> = [];
+const upsertCalls: Array<{
+  table: string;
+  values: Record<string, unknown>;
+  options?: { onConflict?: string; ignoreDuplicates?: boolean };
+}> = [];
 let mockBookmarkRows: Array<Record<string, unknown>> = [];
+let dbBookmarkStore: Array<Record<string, unknown>> = [];
 
 function makeTableBuilder(table: string) {
   queriedTables.push(table);
+  let pendingUpsert: {
+    values: Record<string, unknown>;
+    options?: { onConflict?: string; ignoreDuplicates?: boolean };
+  } | null = null;
+  const eqFilters: Record<string, unknown> = {};
   const builder: Record<string, unknown> = {
     select() {
       return builder;
@@ -20,15 +31,21 @@ function makeTableBuilder(table: string) {
       mutatedTables.push({ table, op: 'insert' });
       return builder;
     },
-    upsert() {
+    upsert(
+      values: Record<string, unknown>,
+      options?: { onConflict?: string; ignoreDuplicates?: boolean }
+    ) {
       mutatedTables.push({ table, op: 'upsert' });
+      upsertCalls.push({ table, values, options });
+      pendingUpsert = { values, options };
       return builder;
     },
     delete() {
       mutatedTables.push({ table, op: 'delete' });
       return builder;
     },
-    eq() {
+    eq(col: string, val: unknown) {
+      eqFilters[col] = val;
       return builder;
     },
     in() {
@@ -51,15 +68,44 @@ function makeTableBuilder(table: string) {
         };
       }
       if (table === 'bookmarked_questions') {
-        return {
-          data: {
-            id: 'bm-1',
-            user_id: STUDENT_A_ID,
-            question_id: QUESTION_1_ID,
-            created_at: '2026-12-11T12:00:00.000Z',
-          },
-          error: null,
-        };
+        if (pendingUpsert) {
+          const userId = String(pendingUpsert.values.user_id);
+          const questionId = String(pendingUpsert.values.question_id);
+          const existing = dbBookmarkStore.find(
+            (r) => String(r.user_id) === userId && String(r.question_id) === questionId
+          );
+          if (existing) {
+            if (!pendingUpsert.options?.ignoreDuplicates) {
+              // Mirrors PostgreSQL ON CONFLICT DO UPDATE hitting BEFORE UPDATE immutability trigger.
+              return {
+                data: null,
+                error: {
+                  code: '22023',
+                  message:
+                    'bookmarked_questions rows are immutable; delete and insert instead of updating',
+                },
+              };
+            }
+            // Mirrors PostgreSQL ON CONFLICT DO NOTHING returning zero inserted rows.
+            return { data: null, error: null };
+          }
+          const created = {
+            id: `bm-${dbBookmarkStore.length + 1}`,
+            user_id: userId,
+            question_id: questionId,
+            created_at: '2026-12-11T10:00:00.000Z',
+          };
+          dbBookmarkStore.push(created);
+          return { data: created, error: null };
+        }
+
+        const matched =
+          dbBookmarkStore.find(
+            (r) =>
+              (!eqFilters.user_id || String(r.user_id) === String(eqFilters.user_id)) &&
+              (!eqFilters.question_id || String(r.question_id) === String(eqFilters.question_id))
+          ) ?? null;
+        return { data: matched, error: null };
       }
       return { data: null, error: null };
     },
@@ -138,6 +184,8 @@ describe('SupabaseStudentBookmarksRepository ownership & boundary enforcement (T
   beforeEach(() => {
     queriedTables.length = 0;
     mutatedTables.length = 0;
+    upsertCalls.length = 0;
+    dbBookmarkStore = [];
     mockBookmarkRows = [
       {
         id: 'bm-1',
@@ -212,5 +260,30 @@ describe('SupabaseStudentBookmarksRepository ownership & boundary enforcement (T
     expect(queriedTables).not.toContain('question_answer_keys');
     expect(queriedTables).not.toContain('user_attempts');
     expect(queriedTables).not.toContain('attempt_evaluations');
+  });
+
+  it('uses ON CONFLICT DO NOTHING (ignoreDuplicates: true) and returns the original existing bookmark on duplicate saves without triggering UPDATE', async () => {
+    const { SupabaseStudentBookmarksRepository } = await import(
+      '@/src/infrastructure/supabase/studentBookmarksRepository'
+    );
+
+    const repoA = new SupabaseStudentBookmarksRepository(STUDENT_A_ID);
+
+    const first = await repoA.upsertBookmark(STUDENT_A_ID, QUESTION_1_ID);
+    const second = await repoA.upsertBookmark(STUDENT_A_ID, QUESTION_1_ID);
+
+    expect(first.bookmarked).toBe(true);
+    expect(first.bookmarkId).toBe('bm-1');
+    expect(first.bookmarkedAt).toBe('2026-12-11T10:00:00.000Z');
+
+    expect(second).toEqual(first);
+    expect(dbBookmarkStore).toHaveLength(1);
+    expect(upsertCalls).toHaveLength(2);
+    for (const call of upsertCalls) {
+      expect(call.options).toEqual({
+        onConflict: 'user_id,question_id',
+        ignoreDuplicates: true,
+      });
+    }
   });
 });

@@ -20,6 +20,11 @@ DECLARE
   v_eval_count_after INT;
   v_attempt_count_before INT;
   v_attempt_count_after INT;
+  v_bookmark_id UUID;
+  v_bookmark_created_at TIMESTAMPTZ;
+  v_bookmark_id_after UUID;
+  v_bookmark_created_at_after TIMESTAMPTZ;
+  v_dup_count INT;
 BEGIN
   -- 1. Provision isolated profiles & test student bookmark rules under service_role
   BEGIN
@@ -36,9 +41,29 @@ BEGIN
     SELECT COUNT(*)::INT INTO v_attempt_count_before FROM public.user_attempts;
 
     INSERT INTO public.bookmarked_questions (user_id, question_id)
-    VALUES (v_student_1, v_question_1);
+    VALUES (v_student_1, v_question_1)
+    RETURNING id, created_at INTO v_bookmark_id, v_bookmark_created_at;
 
-    -- Duplicate (user_id, question_id) rejected with 23505
+    -- Idempotent repeat insertion via ON CONFLICT DO NOTHING succeeds, preserves id & original created_at, and bypasses UPDATE trigger
+    PERFORM pg_sleep(0.02);
+    INSERT INTO public.bookmarked_questions (user_id, question_id)
+    VALUES (v_student_1, v_question_1)
+    ON CONFLICT (user_id, question_id) DO NOTHING;
+
+    SELECT id, created_at INTO v_bookmark_id_after, v_bookmark_created_at_after
+    FROM public.bookmarked_questions
+    WHERE user_id = v_student_1 AND question_id = v_question_1;
+
+    SELECT COUNT(*)::INT INTO v_dup_count
+    FROM public.bookmarked_questions
+    WHERE user_id = v_student_1 AND question_id = v_question_1;
+
+    IF v_dup_count <> 1 OR v_bookmark_id_after <> v_bookmark_id OR v_bookmark_created_at_after <> v_bookmark_created_at THEN
+      RAISE EXCEPTION 'Expected idempotent ON CONFLICT DO NOTHING bookmark to preserve original id (%) and created_at (%), got id=%, created_at=%, count=%',
+        v_bookmark_id, v_bookmark_created_at, v_bookmark_id_after, v_bookmark_created_at_after, v_dup_count;
+    END IF;
+
+    -- Raw duplicate INSERT (without ON CONFLICT DO NOTHING) still rejected with 23505
     v_threw := false;
     BEGIN
       INSERT INTO public.bookmarked_questions (user_id, question_id)
