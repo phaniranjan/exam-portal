@@ -1,5 +1,13 @@
 import 'server-only';
 import { createPrivilegedServiceRoleClient } from '@/lib/supabaseServer';
+import type { AdminQuestionAnswerKeyDto } from '@/src/application/dto/admin';
+import {
+  AdminAuthoringService,
+  type AdminAuthoringRepository,
+  type CreateQuestionPersistenceInput,
+  type CreateQuestionVersionPersistenceInput,
+  type StoredQuestionVersionWithKey,
+} from '@/src/application/services/adminAuthoringService';
 import {
   AdminAuthService,
   type AdminAuthRepository,
@@ -69,6 +77,8 @@ const QUESTION_VERSION_COLUMNS = [
   'updated_at',
 ].join(', ');
 const AUDIT_LOG_COLUMNS = 'id, actor_user_id, actor_role, action, target_type, target_id, created_at';
+const QUESTION_ANSWER_KEY_COLUMNS =
+  'id, question_id, question_version_id, revision_number, is_current, correct_option, marks, negative_marks, explanation';
 
 function mapAdminDbError(err: { code?: string; message?: string }): Error {
   const code = err.code ?? '';
@@ -81,6 +91,94 @@ function mapAdminDbError(err: { code?: string; message?: string }): Error {
   if (code === '22023') return new InvalidLifecycleTransitionError(msg);
   if (code === '23503' || code === '23514') return new InvalidAdminInputError(msg);
   return new Error(msg);
+}
+
+function mapAnswerKeyRow(
+  row: Record<string, unknown>,
+  fallbackVersionId: string
+): AdminQuestionAnswerKeyDto {
+  return {
+    id: String(row.id),
+    questionVersionId: row.question_version_id
+      ? String(row.question_version_id)
+      : fallbackVersionId,
+    revisionNumber: Number(row.revision_number ?? 1),
+    isCurrent: Boolean(row.is_current),
+    correctOption: String(row.correct_option),
+    marks: Number(row.marks ?? 1),
+    negativeMarks: Number(row.negative_marks ?? 0),
+    explanation: row.explanation ? String(row.explanation) : null,
+  };
+}
+
+async function hydrateQuestionVersionRows(
+  client: ReturnType<typeof createPrivilegedServiceRoleClient>,
+  rows: readonly Record<string, unknown>[]
+): Promise<QuestionVersionRecord[]> {
+  if (rows.length === 0) return [];
+  const [{ data: examsData }, { data: subjectsData }] = await Promise.all([
+    client.from('exams').select('id, slug, name'),
+    client.from('subjects').select('id, name'),
+  ]);
+
+  const examById = new Map<string, { slug: string; name: string }>();
+  for (const e of (examsData ?? []) as unknown as Array<Record<string, unknown>>) {
+    examById.set(String(e.id), { slug: String(e.slug), name: String(e.name) });
+  }
+  const subjectNameById = new Map<string, string>();
+  for (const s of (subjectsData ?? []) as unknown as Array<Record<string, unknown>>) {
+    subjectNameById.set(String(s.id), String(s.name));
+  }
+
+  return rows.map((row) => {
+    const exam = examById.get(String(row.exam_id));
+    const subjectId = row.subject_id ? String(row.subject_id) : null;
+    return {
+      id: String(row.id),
+      questionId: String(row.question_id),
+      versionNumber: Number(row.version_number),
+      examId: String(row.exam_id),
+      examSlug: exam?.slug ?? null,
+      examName: exam?.name ?? null,
+      targetClass: Number(row.target_class) === 9 ? 9 : 6,
+      subjectId,
+      subjectName: subjectId ? (subjectNameById.get(subjectId) ?? null) : null,
+      sectionId: row.section_id ? String(row.section_id) : null,
+      sectionName: String(row.section_name),
+      topicLabel: row.topic_label ? String(row.topic_label) : null,
+      difficulty: String(row.difficulty) as QuestionDifficulty,
+      questionType: 'single_choice',
+      originSource: String(row.origin_source) as QuestionOriginSource,
+      aiConfidenceScore:
+        row.ai_confidence_score !== null && row.ai_confidence_score !== undefined
+          ? Number(row.ai_confidence_score)
+          : null,
+      lifecycleStatus: String(row.lifecycle_status) as QuestionLifecycleStatus,
+      questionText: String(row.question_text),
+      options:
+        row.options && typeof row.options === 'object' && !Array.isArray(row.options)
+          ? (row.options as Record<string, string>)
+          : {},
+      diagramUrl: row.diagram_url ? String(row.diagram_url) : null,
+      originYear:
+        row.origin_year !== null && row.origin_year !== undefined
+          ? Number(row.origin_year)
+          : null,
+      preparedBy: row.prepared_by ? String(row.prepared_by) : null,
+      reviewedBy: row.reviewed_by ? String(row.reviewed_by) : null,
+      approvedBy: row.approved_by ? String(row.approved_by) : null,
+      publishedBy: row.published_by ? String(row.published_by) : null,
+      reviewNotes: row.review_notes ? String(row.review_notes) : null,
+      submittedForReviewAt: row.submitted_for_review_at
+        ? String(row.submitted_for_review_at)
+        : null,
+      approvedAt: row.approved_at ? String(row.approved_at) : null,
+      publishedAt: row.published_at ? String(row.published_at) : null,
+      retiredAt: row.retired_at ? String(row.retired_at) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  });
 }
 
 function firstRpcRow(data: unknown): Record<string, unknown> | null {
@@ -383,69 +481,7 @@ export class SupabaseAdminFoundationRepository implements AdminFoundationReposit
   ): Promise<QuestionVersionRecord[]> {
     if (rows.length === 0) return [];
     const client = this.getClient('Hydrate question bank exam/subject labels');
-    const [{ data: examsData }, { data: subjectsData }] = await Promise.all([
-      client.from('exams').select('id, slug, name'),
-      client.from('subjects').select('id, name'),
-    ]);
-
-    const examById = new Map<string, { slug: string; name: string }>();
-    for (const e of (examsData ?? []) as unknown as Array<Record<string, unknown>>) {
-      examById.set(String(e.id), { slug: String(e.slug), name: String(e.name) });
-    }
-    const subjectNameById = new Map<string, string>();
-    for (const s of (subjectsData ?? []) as unknown as Array<Record<string, unknown>>) {
-      subjectNameById.set(String(s.id), String(s.name));
-    }
-
-    return rows.map((row) => {
-      const exam = examById.get(String(row.exam_id));
-      const subjectId = row.subject_id ? String(row.subject_id) : null;
-      return {
-        id: String(row.id),
-        questionId: String(row.question_id),
-        versionNumber: Number(row.version_number),
-        examId: String(row.exam_id),
-        examSlug: exam?.slug ?? null,
-        examName: exam?.name ?? null,
-        targetClass: Number(row.target_class) === 9 ? 9 : 6,
-        subjectId,
-        subjectName: subjectId ? (subjectNameById.get(subjectId) ?? null) : null,
-        sectionId: row.section_id ? String(row.section_id) : null,
-        sectionName: String(row.section_name),
-        topicLabel: row.topic_label ? String(row.topic_label) : null,
-        difficulty: String(row.difficulty) as QuestionDifficulty,
-        questionType: 'single_choice',
-        originSource: String(row.origin_source) as QuestionOriginSource,
-        aiConfidenceScore:
-          row.ai_confidence_score !== null && row.ai_confidence_score !== undefined
-            ? Number(row.ai_confidence_score)
-            : null,
-        lifecycleStatus: String(row.lifecycle_status) as QuestionLifecycleStatus,
-        questionText: String(row.question_text),
-        options:
-          row.options && typeof row.options === 'object' && !Array.isArray(row.options)
-            ? (row.options as Record<string, string>)
-            : {},
-        diagramUrl: row.diagram_url ? String(row.diagram_url) : null,
-        originYear:
-          row.origin_year !== null && row.origin_year !== undefined
-            ? Number(row.origin_year)
-            : null,
-        preparedBy: row.prepared_by ? String(row.prepared_by) : null,
-        reviewedBy: row.reviewed_by ? String(row.reviewed_by) : null,
-        approvedBy: row.approved_by ? String(row.approved_by) : null,
-        publishedBy: row.published_by ? String(row.published_by) : null,
-        reviewNotes: row.review_notes ? String(row.review_notes) : null,
-        submittedForReviewAt: row.submitted_for_review_at
-          ? String(row.submitted_for_review_at)
-          : null,
-        approvedAt: row.approved_at ? String(row.approved_at) : null,
-        publishedAt: row.published_at ? String(row.published_at) : null,
-        retiredAt: row.retired_at ? String(row.retired_at) : null,
-        createdAt: String(row.created_at),
-        updatedAt: String(row.updated_at),
-      };
-    });
+    return hydrateQuestionVersionRows(client, rows);
   }
 
   async listQuestionVersions(): Promise<readonly QuestionVersionRecord[]> {
@@ -521,10 +557,195 @@ export class SupabaseAdminFoundationRepository implements AdminFoundationReposit
   }
 }
 
+export class SupabaseAdminAuthoringRepository implements AdminAuthoringRepository {
+  private readonly normalizedActorUserId: string;
+  private readonly foundationRepo: SupabaseAdminFoundationRepository;
+
+  constructor(actorUserId: string) {
+    const trimmed = actorUserId?.trim() ?? '';
+    if (!trimmed) {
+      throw new Error('Authenticated actorUserId is required for admin authoring repository.');
+    }
+    this.normalizedActorUserId = trimmed;
+    this.foundationRepo = new SupabaseAdminFoundationRepository(trimmed);
+  }
+
+  private getClient(reason: string) {
+    return createPrivilegedServiceRoleClient({
+      authorizedBy: 'rbac_admin',
+      reason,
+      actorId: this.normalizedActorUserId,
+    });
+  }
+
+  findExamById(examId: string): Promise<AdminExamSummary | null> {
+    return this.foundationRepo.findExamById(examId);
+  }
+
+  findSubjectById(subjectId: string): Promise<AdminSubjectSummary | null> {
+    return this.foundationRepo.findSubjectById(subjectId);
+  }
+
+  async findExamSectionById(sectionId: string): Promise<AdminExamSectionSummary | null> {
+    const client = this.getClient('Load single exam section for question authoring validation');
+    const { data, error } = await client
+      .from('exam_sections')
+      .select(SECTION_COLUMNS)
+      .eq('id', sectionId)
+      .maybeSingle();
+    if (error) throw mapAdminDbError(error);
+    return data ? mapSectionRow(data as unknown as Record<string, unknown>) : null;
+  }
+
+  private async fetchVersionWithAnswerKey(
+    client: ReturnType<typeof createPrivilegedServiceRoleClient>,
+    versionRow: Record<string, unknown>
+  ): Promise<StoredQuestionVersionWithKey> {
+    const hydrated = await hydrateQuestionVersionRows(client, [versionRow]);
+    const version = hydrated[0]!;
+    const { data: keyData, error: keyErr } = await client
+      .from('question_answer_keys')
+      .select(QUESTION_ANSWER_KEY_COLUMNS)
+      .eq('question_version_id', version.id)
+      .maybeSingle();
+    if (keyErr || !keyData) {
+      throw mapAdminDbError(keyErr ?? { message: 'Failed to load question version answer key' });
+    }
+    return {
+      version,
+      answerKey: mapAnswerKeyRow(keyData as unknown as Record<string, unknown>, version.id),
+    };
+  }
+
+  async createQuestionWithAnswerKeyAndAudit(
+    input: CreateQuestionPersistenceInput
+  ): Promise<StoredQuestionVersionWithKey> {
+    const client = this.getClient(
+      'Atomically create standalone bank question, v1 draft, protected answer key, and audit log'
+    );
+    const { data, error } = await client.rpc('admin_author_create_question_tx', {
+      p_actor_user_id: input.actorUserId,
+      p_actor_role: input.actorRole,
+      p_exam_id: input.examId,
+      p_target_class: input.targetClass,
+      p_subject_id: input.subjectId,
+      p_section_id: input.sectionId,
+      p_topic_label: input.topicLabel,
+      p_difficulty: input.difficulty,
+      p_question_text: input.questionText,
+      p_options: input.options,
+      p_correct_option: input.correctOption,
+      p_marks: input.marks,
+      p_negative_marks: input.negativeMarks,
+      p_explanation: input.explanation,
+      p_diagram_url: input.diagramUrl,
+      p_origin_year: input.originYear,
+    });
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(error ?? { message: 'Failed to create authored question atomically' });
+    }
+    return this.fetchVersionWithAnswerKey(client, row);
+  }
+
+  async getQuestionAuthoringHistory(
+    questionId: string
+  ): Promise<readonly StoredQuestionVersionWithKey[]> {
+    const client = this.getClient(
+      'Fetch immutable version history and protected answer keys for verified admin staff'
+    );
+    const [{ data: versionRows, error: verErr }, { data: keyRows, error: keyErr }] =
+      await Promise.all([
+        client
+          .from('question_versions')
+          .select(QUESTION_VERSION_COLUMNS)
+          .eq('question_id', questionId)
+          .order('version_number', { ascending: false }),
+        client
+          .from('question_answer_keys')
+          .select(QUESTION_ANSWER_KEY_COLUMNS)
+          .eq('question_id', questionId)
+          .order('revision_number', { ascending: false }),
+      ]);
+
+    if (verErr) throw mapAdminDbError(verErr);
+    if (keyErr) throw mapAdminDbError(keyErr);
+
+    const rawVersions = (versionRows ?? []) as unknown as Array<Record<string, unknown>>;
+    if (rawVersions.length === 0) return [];
+
+    const hydratedVersions = await hydrateQuestionVersionRows(client, rawVersions);
+    const rawKeys = (keyRows ?? []) as unknown as Array<Record<string, unknown>>;
+    const keyByVersionId = new Map<string, AdminQuestionAnswerKeyDto>();
+    let fallbackCurrentKey: AdminQuestionAnswerKeyDto | null = null;
+
+    for (const kr of rawKeys) {
+      const mapped = mapAnswerKeyRow(kr, String(kr.question_version_id ?? ''));
+      if (kr.question_version_id) {
+        keyByVersionId.set(String(kr.question_version_id), mapped);
+      }
+      if (mapped.isCurrent && !fallbackCurrentKey) {
+        fallbackCurrentKey = mapped;
+      }
+    }
+
+    return hydratedVersions.map((version) => {
+      const matched = keyByVersionId.get(version.id) ?? fallbackCurrentKey;
+      if (!matched) {
+        throw new Error(`Missing answer key for question version ${version.id}`);
+      }
+      return {
+        version,
+        answerKey: matched,
+      };
+    });
+  }
+
+  async createQuestionVersionWithAnswerKeyAndAudit(
+    input: CreateQuestionVersionPersistenceInput
+  ): Promise<StoredQuestionVersionWithKey> {
+    const client = this.getClient(
+      'Atomically create new immutable question version, answer key revision, and audit log'
+    );
+    const { data, error } = await client.rpc('admin_author_create_question_version_tx', {
+      p_actor_user_id: input.actorUserId,
+      p_actor_role: input.actorRole,
+      p_question_id: input.questionId,
+      p_base_version_id: input.baseVersionId,
+      p_expected_latest_version_number: input.expectedLatestVersionNumber ?? null,
+      p_exam_id: input.examId,
+      p_target_class: input.targetClass,
+      p_subject_id: input.subjectId,
+      p_section_id: input.sectionId,
+      p_topic_label: input.topicLabel,
+      p_difficulty: input.difficulty,
+      p_question_text: input.questionText,
+      p_options: input.options,
+      p_correct_option: input.correctOption,
+      p_marks: input.marks,
+      p_negative_marks: input.negativeMarks,
+      p_explanation: input.explanation,
+      p_diagram_url: input.diagramUrl,
+      p_origin_year: input.originYear,
+    });
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(
+        error ?? { message: 'Failed to create new question version atomically' }
+      );
+    }
+    return this.fetchVersionWithAnswerKey(client, row);
+  }
+}
+
 export function createAdminAuthService(): AdminAuthService {
   return new AdminAuthService(new SupabaseAdminAuthRepository());
 }
 
 export function createAdminFoundationService(actorUserId: string): AdminFoundationService {
   return new AdminFoundationService(new SupabaseAdminFoundationRepository(actorUserId));
+}
+
+export function createAdminAuthoringService(actorUserId: string): AdminAuthoringService {
+  return new AdminAuthoringService(new SupabaseAdminAuthoringRepository(actorUserId));
 }

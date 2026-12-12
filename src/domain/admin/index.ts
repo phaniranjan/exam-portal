@@ -24,6 +24,7 @@ export type AdminCapability =
   | 'view_admin_portal'
   | 'manage_exams'
   | 'manage_taxonomy'
+  | 'author_questions'
   | 'submit_question_for_review'
   | 'return_question_to_draft'
   | 'review_question_decision'
@@ -183,6 +184,7 @@ const CAPABILITY_ROLE_MATRIX: Record<AdminCapability, readonly StaffRole[]> = {
   view_admin_portal: ['admin', 'content_manager', 'reviewer'],
   manage_exams: ['admin'],
   manage_taxonomy: ['admin', 'content_manager'],
+  author_questions: ['admin', 'content_manager'],
   submit_question_for_review: ['admin', 'content_manager'],
   return_question_to_draft: ['admin', 'content_manager'],
   review_question_decision: ['admin', 'reviewer'],
@@ -529,5 +531,212 @@ export function filterAndPaginateQuestionVersions(
       hasNextPage: page < totalPages,
       hasPreviousPage: page > 1,
     },
+  };
+}
+
+export type SingleChoiceOptionKey = 'A' | 'B' | 'C' | 'D';
+
+const SINGLE_CHOICE_OPTION_KEYS: readonly SingleChoiceOptionKey[] = ['A', 'B', 'C', 'D'];
+const VALID_DIFFICULTIES: readonly QuestionDifficulty[] = ['easy', 'medium', 'difficult'];
+
+export interface AuthorQuestionInput {
+  readonly examId: string;
+  readonly targetClass: number;
+  readonly subjectId: string;
+  readonly sectionId: string;
+  readonly topicLabel?: string | null;
+  readonly difficulty: string;
+  readonly questionText: string;
+  readonly options: Readonly<Record<string, unknown>>;
+  readonly correctOption: string;
+  readonly marks: number;
+  readonly negativeMarks?: number;
+  readonly explanation?: string | null;
+  readonly diagramUrl?: string | null;
+  readonly originYear?: number | null;
+}
+
+export interface NormalizedAuthorQuestionContent {
+  readonly examId: string;
+  readonly targetClass: 6 | 9;
+  readonly subjectId: string;
+  readonly sectionId: string;
+  readonly topicLabel: string | null;
+  readonly difficulty: QuestionDifficulty;
+  readonly questionText: string;
+  readonly options: Readonly<Record<SingleChoiceOptionKey, string>>;
+  readonly correctOption: SingleChoiceOptionKey;
+  readonly marks: number;
+  readonly negativeMarks: number;
+  readonly explanation: string | null;
+  readonly diagramUrl: string | null;
+  readonly originYear: number | null;
+}
+
+function validateSafeDiagramUrl(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) return null;
+  if (trimmed.length > 500 || /\s/.test(trimmed)) {
+    throw new InvalidAdminInputError('diagramUrl must be a compact URL or storage path without whitespace.');
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('https://') || lower.startsWith('http://') || trimmed.startsWith('/')) {
+    return trimmed;
+  }
+  throw new InvalidAdminInputError(
+    'diagramUrl must begin with https://, http://, or / (relative asset path).'
+  );
+}
+
+export function validateAndNormalizeQuestionContent(
+  input: AuthorQuestionInput
+): NormalizedAuthorQuestionContent {
+  const examId = input.examId?.trim() ?? '';
+  const subjectId = input.subjectId?.trim() ?? '';
+  const sectionId = input.sectionId?.trim() ?? '';
+  if (!examId) throw new InvalidAdminInputError('examId is required.');
+  if (!subjectId) throw new InvalidAdminInputError('subjectId is required.');
+  if (!sectionId) throw new InvalidAdminInputError('sectionId is required.');
+
+  if (input.targetClass !== 6 && input.targetClass !== 9) {
+    throw new InvalidAdminInputError('targetClass must be 6 or 9.');
+  }
+
+  const difficulty = input.difficulty?.trim() as QuestionDifficulty;
+  if (!VALID_DIFFICULTIES.includes(difficulty)) {
+    throw new InvalidAdminInputError('difficulty must be easy, medium, or difficult.');
+  }
+
+  const questionText = input.questionText?.trim() ?? '';
+  if (questionText.length < 3 || questionText.length > 5000) {
+    throw new InvalidAdminInputError('questionText must be between 3 and 5000 characters.');
+  }
+
+  if (!input.options || typeof input.options !== 'object' || Array.isArray(input.options)) {
+    throw new InvalidAdminInputError('options must be an object containing keys A, B, C, and D.');
+  }
+
+  const extraKeys = Object.keys(input.options).filter(
+    (k) => !SINGLE_CHOICE_OPTION_KEYS.includes(k as SingleChoiceOptionKey)
+  );
+  if (extraKeys.length > 0) {
+    throw new InvalidAdminInputError(
+      `Unsupported option key(s): ${extraKeys.join(', ')}. Only A, B, C, and D are permitted.`
+    );
+  }
+
+  const normalizedOptions = {} as Record<SingleChoiceOptionKey, string>;
+  for (const key of SINGLE_CHOICE_OPTION_KEYS) {
+    const rawVal = input.options[key];
+    const trimmedVal = typeof rawVal === 'string' ? rawVal.trim() : '';
+    if (!trimmedVal || trimmedVal.length > 1000) {
+      throw new InvalidAdminInputError(
+        `Option ${key} must be a non-empty string up to 1000 characters.`
+      );
+    }
+    normalizedOptions[key] = trimmedVal;
+  }
+
+  const correctOption = input.correctOption?.trim().toUpperCase() as SingleChoiceOptionKey;
+  if (!SINGLE_CHOICE_OPTION_KEYS.includes(correctOption)) {
+    throw new InvalidAdminInputError('correctOption must be one of A, B, C, or D.');
+  }
+
+  const marks = input.marks;
+  if (typeof marks !== 'number' || !Number.isFinite(marks) || marks <= 0 || marks > 20) {
+    throw new InvalidAdminInputError('marks must be a finite positive number up to 20.');
+  }
+
+  const negativeMarks = input.negativeMarks ?? 0;
+  if (
+    typeof negativeMarks !== 'number' ||
+    !Number.isFinite(negativeMarks) ||
+    negativeMarks < 0 ||
+    negativeMarks >= marks
+  ) {
+    throw new InvalidAdminInputError(
+      'negativeMarks must be a non-negative number strictly less than marks.'
+    );
+  }
+
+  const topicLabel = input.topicLabel?.trim() || null;
+  if (topicLabel && topicLabel.length > 120) {
+    throw new InvalidAdminInputError('topicLabel must not exceed 120 characters.');
+  }
+
+  const explanation = input.explanation?.trim() || null;
+  if (explanation && explanation.length > 5000) {
+    throw new InvalidAdminInputError('explanation must not exceed 5000 characters.');
+  }
+
+  const diagramUrl = validateSafeDiagramUrl(input.diagramUrl);
+
+  let originYear: number | null = null;
+  if (input.originYear !== null && input.originYear !== undefined) {
+    if (
+      !Number.isInteger(input.originYear) ||
+      input.originYear < 1990 ||
+      input.originYear > 2100
+    ) {
+      throw new InvalidAdminInputError('originYear must be an integer between 1990 and 2100.');
+    }
+    originYear = input.originYear;
+  }
+
+  return {
+    examId,
+    targetClass: input.targetClass,
+    subjectId,
+    sectionId,
+    topicLabel,
+    difficulty,
+    questionText,
+    options: normalizedOptions,
+    correctOption,
+    marks,
+    negativeMarks,
+    explanation,
+    diagramUrl,
+    originYear,
+  };
+}
+
+export function assertQuestionVersionEditableForNewRevision(
+  baseVersion: Pick<QuestionVersionRecord, 'lifecycleStatus'>
+): void {
+  if (baseVersion.lifecycleStatus === 'retired') {
+    throw new InvalidLifecycleTransitionError(
+      'Retired question versions are terminal and cannot spawn new versions.'
+    );
+  }
+  if (baseVersion.lifecycleStatus === 'in_review') {
+    throw new InvalidLifecycleTransitionError(
+      'Question versions currently in review cannot be edited until the review decision completes.'
+    );
+  }
+}
+
+export function computeNextQuestionVersionNumber(
+  existingVersions: readonly Pick<QuestionVersionRecord, 'versionNumber'>[],
+  expectedLatestVersionNumber?: number
+): {
+  readonly latestVersionNumber: number;
+  readonly nextVersionNumber: number;
+} {
+  const latestVersionNumber = existingVersions.reduce(
+    (max, item) => (item.versionNumber > max ? item.versionNumber : max),
+    0
+  );
+  if (
+    expectedLatestVersionNumber !== undefined &&
+    latestVersionNumber !== expectedLatestVersionNumber
+  ) {
+    throw new AdminConflictError(
+      `Concurrent version conflict: expected latest version ${expectedLatestVersionNumber}, found ${latestVersionNumber}.`
+    );
+  }
+  return {
+    latestVersionNumber,
+    nextVersionNumber: latestVersionNumber + 1,
   };
 }
