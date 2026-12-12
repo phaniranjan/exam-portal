@@ -268,6 +268,7 @@ describe('Module dependency graph and RSC boundary verification', () => {
       'src/infrastructure/supabase/studentAuthRepository.ts',
       'src/infrastructure/supabase/studentDashboardRepository.ts',
       'src/infrastructure/supabase/studentResultsRepository.ts',
+      'src/infrastructure/supabase/studentBookmarksRepository.ts',
       'src/infrastructure/auth/pinHasher.ts',
       'src/infrastructure/auth/sessionTokens.ts',
     ];
@@ -316,6 +317,7 @@ describe('Module dependency graph and RSC boundary verification', () => {
       path.normalize(path.join(ROOT_DIR, 'src/infrastructure/supabase/studentAuthRepository.ts')),
       path.normalize(path.join(ROOT_DIR, 'src/infrastructure/supabase/studentDashboardRepository.ts')),
       path.normalize(path.join(ROOT_DIR, 'src/infrastructure/supabase/studentResultsRepository.ts')),
+      path.normalize(path.join(ROOT_DIR, 'src/infrastructure/supabase/studentBookmarksRepository.ts')),
     ];
 
     for (const filePath of reachableFiles) {
