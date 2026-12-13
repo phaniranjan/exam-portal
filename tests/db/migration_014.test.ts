@@ -37,6 +37,10 @@ describe('Phase 3.1 migration 014 mock test generation & option ordering', () =>
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_upsert_mock_blueprint_tx/i);
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_create_generated_mock_tx/i);
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_transition_generated_mock_lifecycle_tx/i);
+    expect(sql).toMatch(/FOR SHARE OF tpq/i);
+    expect(sql).toMatch(/FOR SHARE OF q/i);
+    expect(sql).toMatch(/is_mock_eligible IS NOT TRUE/i);
+    expect(sql).toMatch(/lacks an active approved current answer key/i);
 
     expect(sql).toMatch(/ENABLE ROW LEVEL SECURITY/i);
     expect(rollbackSql).toMatch(/Refusing destructive rollback/i);

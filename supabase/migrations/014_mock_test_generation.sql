@@ -1684,7 +1684,9 @@ DECLARE
   v_curr public.test_papers%ROWTYPE;
   v_next_status TEXT;
   v_q_count INT;
-  v_invalid_q_count INT;
+  v_pinned RECORD;
+  v_pinned_qv public.question_versions%ROWTYPE;
+  v_valid_key_count INT;
   v_next public.test_papers%ROWTYPE;
 BEGIN
   IF p_actor_user_id IS NULL THEN
@@ -1751,7 +1753,7 @@ BEGIN
   END IF;
 
   IF v_next_status IN ('approved', 'published') THEN
-    SELECT COUNT(*) INTO v_q_count
+    SELECT COUNT(*)::INT INTO v_q_count
     FROM public.test_paper_questions tpq
     WHERE tpq.paper_id = p_paper_id;
 
@@ -1760,23 +1762,68 @@ BEGIN
         USING ERRCODE = '22023';
     END IF;
 
-    -- Lock pinned versions + keys in consistent order before publication
-    SELECT COUNT(*) INTO v_invalid_q_count
-    FROM public.test_paper_questions tpq
-    LEFT JOIN public.question_versions qv
-      ON qv.id = tpq.question_version_id
-     AND qv.question_id = tpq.question_id
-    LEFT JOIN public.question_answer_keys qak
-      ON qak.question_version_id = qv.id
-     AND qak.question_id = qv.question_id
-     AND qak.is_current = true
-    WHERE tpq.paper_id = p_paper_id
-      AND (qv.id IS NULL OR qv.lifecycle_status <> 'published' OR qak.id IS NULL);
+    -- Canonical lock-order invariant matching Migration 012:
+    --   public.test_papers (FOR UPDATE)
+    --   -> public.test_paper_questions (ORDER BY question_id ASC)
+    --   -> public.questions (ORDER BY id ASC)
+    --   -> public.question_versions (ORDER BY id ASC)
+    --   -> public.question_answer_keys (ORDER BY id ASC)
+    -- Acquire FOR SHARE on the pinned questions, versions, and answer keys before validating
+    -- so concurrent question retirement or answer-key supersession serializes cleanly.
+    FOR v_pinned IN
+      SELECT tpq.id, tpq.question_id, tpq.question_version_id
+      FROM public.test_paper_questions tpq
+      WHERE tpq.paper_id = p_paper_id
+      ORDER BY tpq.question_id ASC, tpq.question_version_id ASC
+      FOR SHARE OF tpq
+    LOOP
+      PERFORM 1
+      FROM public.questions q
+      WHERE q.id = v_pinned.question_id
+      ORDER BY q.id ASC
+      FOR SHARE OF q;
 
-    IF v_invalid_q_count > 0 THEN
-      RAISE EXCEPTION 'Generated mock % contains % unverified or retired question version(s)',
-        p_paper_id, v_invalid_q_count USING ERRCODE = '22023';
-    END IF;
+      PERFORM 1
+      FROM public.question_versions qv
+      WHERE qv.question_id = v_pinned.question_id
+      ORDER BY qv.id ASC
+      FOR SHARE;
+
+      PERFORM 1
+      FROM public.question_answer_keys k
+      WHERE k.question_id = v_pinned.question_id
+      ORDER BY k.id ASC
+      FOR SHARE;
+
+      SELECT * INTO v_pinned_qv
+      FROM public.question_versions qv
+      WHERE qv.id = v_pinned.question_version_id
+        AND qv.question_id = v_pinned.question_id;
+
+      IF NOT FOUND
+         OR v_pinned_qv.lifecycle_status IS DISTINCT FROM 'published'
+         OR v_pinned_qv.is_mock_eligible IS NOT TRUE THEN
+        RAISE EXCEPTION 'Generated mock % cannot be %: pinned question % version % is not published and mock-eligible',
+          p_paper_id, v_next_status, v_pinned.question_id, v_pinned.question_version_id
+          USING ERRCODE = '22023';
+      END IF;
+
+      SELECT COUNT(*)::INT INTO v_valid_key_count
+      FROM public.question_answer_keys k
+      WHERE k.question_id = v_pinned.question_id
+        AND k.question_version_id = v_pinned.question_version_id
+        AND k.is_current = true
+        AND (
+          v_pinned_qv.origin_source = 'SEED_IMPORT'
+          OR (k.approved_by IS NOT NULL AND k.approved_at IS NOT NULL)
+        );
+
+      IF v_valid_key_count <> 1 THEN
+        RAISE EXCEPTION 'Generated mock % cannot be %: pinned question % version % lacks an active approved current answer key (found %)',
+          p_paper_id, v_next_status, v_pinned.question_id, v_pinned.question_version_id, v_valid_key_count
+          USING ERRCODE = '22023';
+      END IF;
+    END LOOP;
   END IF;
 
   UPDATE public.test_papers
