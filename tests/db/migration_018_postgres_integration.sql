@@ -196,7 +196,7 @@ BEGIN
     VALUES
       (v_att_mock, v_stu_a, v_mock_id, 'EVALUATED', 'USER_SUBMITTED', '2026-12-10T10:00:00Z', '2026-12-10T10:30:00Z', '2026-12-10T10:15:00Z', '2026-12-10T10:15:01Z', true, 2, 5),
       (v_att_hist, v_stu_a, v_hist_id, 'EVALUATED', 'USER_SUBMITTED', '2026-12-12T10:00:00Z', '2026-12-12T12:30:00Z', '2026-12-12T10:20:00Z', '2026-12-12T10:20:01Z', true, 3, 3),
-      (v_att_missing, v_stu_a, v_hist_id, 'EVALUATED', 'USER_SUBMITTED', '2026-12-13T09:00:00Z', '2026-12-13T11:30:00Z', '2026-12-13T09:10:00Z', NULL, true, 0, 0),
+      (v_att_missing, v_stu_a, v_hist_id, 'EVALUATED', 'USER_SUBMITTED', '2026-12-13T09:00:00Z', '2026-12-13T11:30:00Z', '2026-12-13T09:10:00Z', '2026-12-13T09:10:01Z', true, 0, 0),
       (v_att_stu_b, v_stu_b, v_mock_id, 'EVALUATED', 'USER_SUBMITTED', '2026-12-12T11:00:00Z', '2026-12-12T11:30:00Z', '2026-12-12T11:10:00Z', '2026-12-12T11:10:01Z', true, 5, 5);
 
     INSERT INTO public.attempt_evaluations (
