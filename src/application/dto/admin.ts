@@ -10,6 +10,13 @@ import type {
   QuestionVersionRecord,
   StaffRole,
 } from '@/src/domain/admin';
+import type {
+  ExtractedQuestionDraftRecord,
+  ExtractionQualitySummary,
+  IngestionBatchRecord,
+  IngestionJobRecord,
+  SourceDocumentRecord,
+} from '@/src/domain/admin/ingestion';
 
 export interface AdminPrincipalDto {
   readonly id: string;
@@ -74,4 +81,30 @@ export interface AdminHistoricalPaperDetailDto {
   readonly principal: AdminPrincipalDto;
   readonly paper: HistoricalPaperRecord;
   readonly questions: readonly HistoricalPaperQuestionProvenance[];
+}
+
+export interface AdminIngestionOverviewDto {
+  readonly principal: AdminPrincipalDto;
+  readonly batches: readonly IngestionBatchRecord[];
+  readonly qualitySummary: ExtractionQualitySummary;
+}
+
+export interface AdminIngestionBatchDetailDto {
+  readonly principal: AdminPrincipalDto;
+  readonly batch: IngestionBatchRecord;
+  readonly documents: readonly SourceDocumentRecord[];
+  readonly jobs: readonly IngestionJobRecord[];
+}
+
+export interface AdminExtractionDraftQueueItemDto {
+  readonly draft: ExtractedQuestionDraftRecord;
+  readonly lowConfidence: boolean;
+  readonly signedPageImageUrl: string | null;
+  readonly signedDiagramUrl: string | null;
+}
+
+export interface AdminExtractionDraftQueueDto {
+  readonly principal: AdminPrincipalDto;
+  readonly qualitySummary: ExtractionQualitySummary;
+  readonly items: readonly AdminExtractionDraftQueueItemDto[];
 }

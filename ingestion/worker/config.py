@@ -1,0 +1,65 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+DEPRECATED_MODEL_PREFIXES = ("gemini-2.5", "gemini-2.0", "gemini-1.5")
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+
+
+@dataclass(frozen=True)
+class WorkerSettings:
+    database_url: str
+    supabase_url: str
+    supabase_service_role_key: str
+    gemini_api_key: str
+    gemini_model: str = DEFAULT_GEMINI_MODEL
+    source_pdf_bucket: str = "exam-source-pdfs"
+    artifacts_bucket: str = "exam-ingestion-artifacts"
+    worker_id: str = "py-ingestion-worker-1"
+    lease_seconds: int = 300
+    poll_interval_seconds: float = 5.0
+    backoff_base_seconds: int = 60
+    max_pdf_bytes: int = 50 * 1024 * 1024
+    pdf_dpi: int = 200
+
+    @classmethod
+    def from_env(cls) -> "WorkerSettings":
+        database_url = (
+            os.environ.get("INGESTION_DATABASE_URL")
+            or os.environ.get("SUPABASE_DB_URL")
+            or os.environ.get("DATABASE_URL")
+            or ""
+        ).strip()
+        supabase_url = (
+            os.environ.get("SUPABASE_URL")
+            or os.environ.get("NEXT_PUBLIC_SUPABASE_URL")
+            or ""
+        ).strip()
+        service_role_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+        gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        gemini_model = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+
+        if any(gemini_model.startswith(prefix) for prefix in DEPRECATED_MODEL_PREFIXES):
+            raise ValueError(
+                f"Deprecated Gemini model '{gemini_model}' is disallowed; use '{DEFAULT_GEMINI_MODEL}'."
+            )
+
+        if not database_url or not supabase_url or not service_role_key or not gemini_api_key:
+            raise RuntimeError(
+                "Missing required ingestion worker environment variables "
+                "(DATABASE_URL/SUPABASE_DB_URL, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, GEMINI_API_KEY)."
+            )
+
+        return cls(
+            database_url=database_url,
+            supabase_url=supabase_url.rstrip("/"),
+            supabase_service_role_key=service_role_key,
+            gemini_api_key=gemini_api_key,
+            gemini_model=gemini_model,
+            worker_id=os.environ.get("INGESTION_WORKER_ID", "py-ingestion-worker-1").strip(),
+            lease_seconds=int(os.environ.get("INGESTION_LEASE_SECONDS", "300")),
+            poll_interval_seconds=float(os.environ.get("INGESTION_POLL_INTERVAL_SECONDS", "5.0")),
+            backoff_base_seconds=int(os.environ.get("INGESTION_BACKOFF_BASE_SECONDS", "60")),
+            pdf_dpi=int(os.environ.get("INGESTION_PDF_DPI", "200")),
+        )
