@@ -101,12 +101,26 @@ BEGIN
     ON CONFLICT (id) DO NOTHING;
 
     INSERT INTO public.test_papers (
-      id, exam_id, title, year, target_class, duration_minutes, total_marks, sections, is_published, is_student_visible, paper_origin
+      id, exam_id, title, year, paper_set_code, target_class, duration_minutes, total_marks, sections,
+      is_published, is_student_visible, paper_origin, lifecycle_status,
+      official_source, origin_provenance_type, prepared_by, approved_by, approved_at, published_at
     )
     VALUES
-      (v_paper_aissee_6, v_aissee_exam_id, 'AISSEE 017 Class 6 Paper', 2026, 6, 150, 12, ARRAY['Mathematics'], true, true, 'HISTORICAL_OFFICIAL'),
-      (v_paper_jnvst_9, v_jnvst_exam_id, 'JNVST 017 Class 9 Paper', 2026, 9, 150, 12, ARRAY['Science'], true, true, 'HISTORICAL_OFFICIAL'),
-      (v_paper_zero_q, v_aissee_exam_id, 'AISSEE 017 Zero Q Edge Paper', 2026, 6, 30, 0, ARRAY['Mathematics'], true, true, 'HISTORICAL_OFFICIAL');
+      (
+        v_paper_aissee_6, v_aissee_exam_id, 'AISSEE 017 Class 6 Paper', 2026, 'SET-A', 6, 150, 12, ARRAY['Mathematics'],
+        true, true, 'HISTORICAL_OFFICIAL', 'published',
+        'Official 017 Test Archive', 'ADMIN_CURATED', v_cm_id, v_rev_id, now(), now()
+      ),
+      (
+        v_paper_jnvst_9, v_jnvst_exam_id, 'JNVST 017 Class 9 Paper', 2026, 'SET-B', 9, 150, 12, ARRAY['Science'],
+        true, true, 'HISTORICAL_OFFICIAL', 'published',
+        'Official 017 Test Archive', 'ADMIN_CURATED', v_cm_id, v_rev_id, now(), now()
+      ),
+      (
+        v_paper_zero_q, v_aissee_exam_id, 'AISSEE 017 Zero Q Edge Paper', 2025, 'SET-EMPTY', 6, 30, 0, ARRAY['Mathematics'],
+        true, true, 'HISTORICAL_OFFICIAL', 'published',
+        'Official 017 Test Archive', 'ADMIN_CURATED', v_cm_id, v_rev_id, now(), now()
+      );
 
     SELECT s.id, es.id INTO v_subj6_id, v_sec6_id
     FROM public.subjects s
