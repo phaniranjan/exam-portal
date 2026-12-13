@@ -157,7 +157,7 @@ BEGIN
 
   -- Create a historical official paper (for legacy aggregate-only test) + Class 9 paper
   INSERT INTO public.test_papers (
-    id, exam_id, title, year, set_name, target_class, duration_minutes, total_marks,
+    id, exam_id, title, year, paper_set_code, target_class, duration_minutes, total_marks,
     sections, is_published, is_student_visible, paper_origin, lifecycle_status,
     official_source, origin_provenance_type, prepared_by, approved_by, approved_at, published_at
   )
