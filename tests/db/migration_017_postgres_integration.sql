@@ -117,7 +117,7 @@ BEGIN
         'Official 017 Test Archive', 'ADMIN_CURATED', v_cm_id, v_rev_id, now(), now()
       ),
       (
-        v_paper_zero_q, v_aissee_exam_id, 'AISSEE 017 Zero Q Edge Paper', 2025, 'SET-EMPTY', 6, 30, 0, ARRAY['Mathematics'],
+        v_paper_zero_q, v_aissee_exam_id, 'AISSEE 017 Zero Q Edge Paper', 2025, 'SET-EMPTY', 6, 30, 10, ARRAY['Mathematics'],
         true, true, 'HISTORICAL_OFFICIAL', 'published',
         'Official 017 Test Archive', 'ADMIN_CURATED', v_cm_id, v_rev_id, now(), now()
       );
