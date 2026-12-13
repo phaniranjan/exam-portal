@@ -186,18 +186,30 @@ test.describe('Phase 3.2.2 Student Mock Dashboard UI E2E & Accessibility', () =>
     await expect(page.getByText('228/300 (76%)')).toBeVisible();
 
     // Filters delegate to GET /api/student/mocks
-    await page.getByLabel('Exam').selectOption('jnvst');
+    await Promise.all([
+      page.waitForResponse((res) => res.url().includes('examSlug=jnvst')),
+      page.getByLabel('Exam').selectOption('jnvst'),
+    ]);
     await expect(page.getByText('JNVST Class 6 Mock Hindi')).toBeVisible();
     await expect(page.getByText('AISSEE Class 6 Full Mock 1')).toBeHidden();
     expect(requestedUrls.some((u) => u.includes('examSlug=jnvst'))).toBe(true);
 
-    await page.getByLabel('Language').selectOption('hi');
+    await Promise.all([
+      page.waitForResponse((res) => res.url().includes('languageCode=hi')),
+      page.getByLabel('Language').selectOption('hi'),
+    ]);
     expect(requestedUrls.some((u) => u.includes('languageCode=hi'))).toBe(true);
 
-    await page.getByRole('button', { name: /In Progress/i }).click();
+    await Promise.all([
+      page.waitForResponse((res) => res.url().includes('attemptState=in_progress')),
+      page.getByRole('button', { name: /In Progress/i }).click(),
+    ]);
     expect(requestedUrls.some((u) => u.includes('attemptState=in_progress'))).toBe(true);
 
-    await page.getByRole('button', { name: /Reset filters/i }).click();
+    await Promise.all([
+      page.waitForResponse((res) => res.url().endsWith('/api/student/mocks')),
+      page.getByRole('button', { name: /Reset filters/i }).click(),
+    ]);
     await expect(page.getByText('AISSEE Class 6 Full Mock 1')).toBeVisible();
 
     // Desktop accessibility scan
