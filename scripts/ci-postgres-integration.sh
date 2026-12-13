@@ -45,7 +45,9 @@ psql -h "$PG_HOST" -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
   -f supabase/migrations/016_mock_start_resume_hardening.sql \
   -f tests/db/migration_016_postgres_integration.sql \
   -f supabase/migrations/017_student_performance_summary.sql \
-  -f tests/db/migration_017_postgres_integration.sql
+  -f tests/db/migration_017_postgres_integration.sql \
+  -f supabase/migrations/018_student_subject_analytics.sql \
+  -f tests/db/migration_018_postgres_integration.sql
 
 bash tests/db/test_migration_007_session_rotation_race.sh
 bash tests/db/test_migration_012_publish_locks.sh
@@ -210,4 +212,7 @@ psql -h "$PG_HOST" -U postgres -d exam_portal_rollback_test -v ON_ERROR_STOP=1 \
   -f supabase/migrations/016_mock_start_resume_hardening.sql \
   -f supabase/migrations/017_student_performance_summary.sql \
   -f supabase/rollbacks/017_student_performance_summary_rollback.sql \
-  -f supabase/migrations/017_student_performance_summary.sql
+  -f supabase/migrations/017_student_performance_summary.sql \
+  -f supabase/migrations/018_student_subject_analytics.sql \
+  -f supabase/rollbacks/018_student_subject_analytics_rollback.sql \
+  -f supabase/migrations/018_student_subject_analytics.sql

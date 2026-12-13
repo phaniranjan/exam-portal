@@ -134,12 +134,20 @@ export default function ResultsHistoryClient({
             </div>
           </Link>
 
-          <Link
-            href="/dashboard"
-            className="inline-flex items-center px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs sm:text-sm font-semibold transition-colors"
-          >
-            Back to Dashboard
-          </Link>
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              href="/dashboard#subject-analytics"
+              className="inline-flex items-center px-3.5 py-2 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-200 hover:bg-blue-100 dark:hover:bg-blue-900/70 text-xs sm:text-sm font-semibold transition-colors"
+            >
+              Subject Analytics
+            </Link>
+            <Link
+              href="/dashboard"
+              className="inline-flex items-center px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs sm:text-sm font-semibold transition-colors"
+            >
+              Back to Dashboard
+            </Link>
+          </div>
         </div>
       </header>
 

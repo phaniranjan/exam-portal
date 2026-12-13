@@ -18,8 +18,10 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
+import StudentSubjectAnalyticsSection from '@/components/analytics/StudentSubjectAnalyticsSection';
 import { formatDurationTimer, formatTargetClassLabel } from '@/lib/utils';
 import type { StudentDashboardDto } from '@/src/application/dto/studentDashboard';
+import type { StudentSubjectAnalyticsDto } from '@/src/application/dto/studentSubjectAnalytics';
 
 export interface DashboardErrorState {
   readonly kind: 'session_expired' | 'forbidden' | 'unavailable' | 'network';
@@ -29,11 +31,15 @@ export interface DashboardErrorState {
 interface StudentDashboardClientProps {
   readonly initialDashboard: StudentDashboardDto | null;
   readonly initialError?: DashboardErrorState | null;
+  readonly initialSubjectAnalytics?: StudentSubjectAnalyticsDto | null;
+  readonly initialSubjectAnalyticsError?: string | null;
 }
 
 export default function StudentDashboardClient({
   initialDashboard,
   initialError = null,
+  initialSubjectAnalytics,
+  initialSubjectAnalyticsError = null,
 }: StudentDashboardClientProps) {
   const router = useRouter();
   const [dashboard, setDashboard] = useState<StudentDashboardDto | null>(initialDashboard);
@@ -412,7 +418,13 @@ export default function StudentDashboardClient({
           )}
         </section>
 
-        {/* Section B: Available Examinations */}
+        {/* Section B: Subject-wise Analytics */}
+        <StudentSubjectAnalyticsSection
+          initialAnalytics={initialSubjectAnalytics}
+          initialError={initialSubjectAnalyticsError}
+        />
+
+        {/* Section D: Available Examinations */}
         <section aria-labelledby="available-exams-heading" className="space-y-4">
           <div className="flex items-center justify-between">
             <h2
