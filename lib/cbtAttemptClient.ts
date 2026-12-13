@@ -15,6 +15,8 @@ export interface ClientAttemptSession {
   paletteStatus: Record<string, string>;
   lastSyncVersion: number;
   resumed: boolean;
+  questionOrder?: string[] | null;
+  questionOptionOrders?: Record<string, string[]> | null;
 }
 
 export type StartAttemptOutcome =
@@ -154,6 +156,12 @@ export async function startAttemptSession(
       paletteStatus: toStringRecord(raw.paletteStatus),
       lastSyncVersion: raw.lastSyncVersion,
       resumed: Boolean(raw.resumed),
+      questionOrder: Array.isArray(raw.questionOrder)
+        ? raw.questionOrder.filter((id): id is string => typeof id === 'string')
+        : null,
+      questionOptionOrders: isRecord(raw.questionOptionOrders)
+        ? parseOptionOrdersRecord(raw.questionOptionOrders)
+        : null,
     },
   };
 }
@@ -412,6 +420,19 @@ export async function executeManualSubmitFlow(
     },
     fetchFn
   );
+}
+
+function parseOptionOrdersRecord(raw: Record<string, unknown>): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const [questionId, value] of Object.entries(raw)) {
+    if (Array.isArray(value)) {
+      const cleaned = value.filter((item): item is string => typeof item === 'string');
+      if (cleaned.length > 0) {
+        out[questionId] = cleaned;
+      }
+    }
+  }
+  return out;
 }
 
 /**

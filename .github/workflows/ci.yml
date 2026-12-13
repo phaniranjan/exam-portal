@@ -128,7 +128,9 @@ jobs:
             -f supabase/migrations/012_historical_paper_management.sql \
             -f tests/db/migration_012_postgres_integration.sql \
             -f supabase/migrations/013_pdf_ingestion_pipeline.sql \
-            -f tests/db/migration_013_postgres_integration.sql
+            -f tests/db/migration_013_postgres_integration.sql \
+            -f supabase/migrations/014_mock_test_generation.sql \
+            -f tests/db/migration_014_postgres_integration.sql
           bash tests/db/test_migration_007_session_rotation_race.sh
           bash tests/db/test_migration_012_publish_locks.sh
           bash tests/db/test_migration_013_queue_locks.sh
@@ -216,6 +218,14 @@ jobs:
             exit 1
           fi
 
+          psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+            -c "INSERT INTO public.profiles (id, account_type, auth_provider, external_subject_id, display_name, account_status) VALUES ('44444444-4444-4444-4444-444444440010', 'staff', 'supabase_auth', 'sub-guard-010', 'Guard Staff', 'active') ON CONFLICT (id) DO NOTHING; INSERT INTO public.admin_audit_logs (actor_user_id, actor_role, action, target_type, target_id, metadata_json) VALUES ('44444444-4444-4444-4444-444444440010', 'admin', 'GENERATED_MOCK_CREATED', 'test_paper', 'guard-014', '{}'::jsonb);"
+          if psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+            -f supabase/rollbacks/014_mock_test_generation_rollback.sql; then
+            echo "Rollback 014 should have refused because mock generation audit data exists"
+            exit 1
+          fi
+
           psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 \
             -c "CREATE DATABASE exam_portal_lifecycle_guard_test;"
           psql -h 127.0.0.1 -U postgres -d exam_portal_lifecycle_guard_test -v ON_ERROR_STOP=1 \
@@ -271,4 +281,7 @@ jobs:
             -f supabase/migrations/012_historical_paper_management.sql \
             -f supabase/migrations/013_pdf_ingestion_pipeline.sql \
             -f supabase/rollbacks/013_pdf_ingestion_pipeline_rollback.sql \
-            -f supabase/migrations/013_pdf_ingestion_pipeline.sql
+            -f supabase/migrations/013_pdf_ingestion_pipeline.sql \
+            -f supabase/migrations/014_mock_test_generation.sql \
+            -f supabase/rollbacks/014_mock_test_generation_rollback.sql \
+            -f supabase/migrations/014_mock_test_generation.sql

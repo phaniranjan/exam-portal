@@ -108,6 +108,7 @@ export async function getTestPaperBySlug(slug: string): Promise<PublicExamPaperB
         .select(PUBLIC_TEST_PAPER_COLUMNS)
         .eq('exam_id', exam.id)
         .eq('is_published', true)
+        .eq('is_student_visible', true)
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle();
@@ -129,6 +130,7 @@ export async function getTestPaperBySlug(slug: string): Promise<PublicExamPaperB
         .select(PUBLIC_TEST_PAPER_COLUMNS)
         .eq('id', slug)
         .eq('is_published', true)
+        .eq('is_student_visible', true)
         .maybeSingle();
 
       if (paperByIdError) {
@@ -178,7 +180,7 @@ export async function getTestPaperBySlug(slug: string): Promise<PublicExamPaperB
     }
 
     // 4. Fetch questions with explicit safe column list (NEVER correct_option or explanation)
-    const { data: questionsData, error: questionsError } = await supabase
+    const { data: directQuestionsData, error: questionsError } = await supabase
       .from('questions')
       .select(PUBLIC_QUESTION_COLUMNS)
       .eq('paper_id', paper.id)
@@ -191,6 +193,21 @@ export async function getTestPaperBySlug(slug: string): Promise<PublicExamPaperB
       );
     }
 
+    let questionsData = directQuestionsData ?? [];
+    if (questionsData.length === 0) {
+      const { data: mockQuestionsData, error: mockQErr } = await supabase.rpc(
+        'get_published_paper_questions',
+        { p_paper_id: paper.id }
+      );
+      if (mockQErr) {
+        throw new ExamCatalogError(
+          'UNAVAILABLE',
+          `Failed to query generated paper questions: ${mockQErr.message}`
+        );
+      }
+      questionsData = (mockQuestionsData ?? []) as typeof questionsData;
+    }
+
     if (!questionsData || questionsData.length === 0) {
       if (isDemoFallbackAllowed()) {
         return getMockPublicPaperBundle();
@@ -198,10 +215,33 @@ export async function getTestPaperBySlug(slug: string): Promise<PublicExamPaperB
       return null;
     }
 
+    const extraPassageIds = Array.from(
+      new Set(
+        (questionsData as unknown as Array<{ passage_id?: string | null }>)
+          .map((q) => q.passage_id)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0)
+      )
+    );
+    let combinedPassages = (passagesData as unknown as PublicPassageInput[] | null) ?? [];
+    const seenPassageIds = new Set(combinedPassages.map((p) => String(p.id)));
+    const missingPassageIds = extraPassageIds.filter((id) => !seenPassageIds.has(id));
+    if (missingPassageIds.length > 0) {
+      const { data: extraPassages } = await supabase
+        .from('passages')
+        .select(PUBLIC_PASSAGE_COLUMNS)
+        .in('id', missingPassageIds);
+      if (extraPassages) {
+        combinedPassages = [
+          ...combinedPassages,
+          ...(extraPassages as unknown as PublicPassageInput[]),
+        ];
+      }
+    }
+
     const bundle = toPublicExamPaperBundle({
       paper,
       questions: questionsData as unknown as PublicQuestionInput[],
-      passages: (passagesData as unknown as PublicPassageInput[] | null) ?? [],
+      passages: combinedPassages,
       exam,
     });
     assertNoAnswerKeyLeak(bundle);

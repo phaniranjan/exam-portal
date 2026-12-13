@@ -2,6 +2,7 @@
 
 import React from 'react';
 import type { PublicQuestion, PublicPassage } from '@/src/application/dto/exam';
+import { getDisplayOptionOrder } from '@/lib/optionOrder';
 import type { OptionChoice, PaletteStatus } from '@/hooks/useCBT';
 import MathText from './MathText';
 import {
@@ -16,6 +17,7 @@ import {
 interface QuestionCardProps {
   question: PublicQuestion;
   passage?: PublicPassage | null;
+  optionOrder?: readonly string[] | null;
   currentIndex: number;
   totalQuestions: number;
   currentResponse?: OptionChoice;
@@ -35,6 +37,7 @@ const OPTION_KEYS: OptionChoice[] = ['A', 'B', 'C', 'D'];
 export const QuestionCard: React.FC<QuestionCardProps> = ({
   question,
   passage,
+  optionOrder,
   currentIndex,
   totalQuestions,
   currentResponse,
@@ -91,10 +94,12 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
 
         {/* Options Grid */}
         <div className="space-y-3 pt-2">
-          {OPTION_KEYS.map((key) => {
+          {getDisplayOptionOrder(optionOrder).map((rawKey, displayIdx) => {
+            const key = rawKey as OptionChoice;
             const optionText = question.options[key];
             if (!optionText) return null;
 
+            const displayLabel = OPTION_KEYS[displayIdx] ?? key;
             const isSelected = currentResponse === key;
 
             return (
@@ -116,7 +121,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
                       : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-600'
                   }`}
                 >
-                  {key}
+                  {displayLabel}
                 </div>
 
                 {/* Option Text with KaTeX */}

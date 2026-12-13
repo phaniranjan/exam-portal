@@ -2,6 +2,7 @@
 
 import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { useCBT } from '@/hooks/useCBT';
+import { resolveDisplayedOptionLabel } from '@/lib/optionOrder';
 import {
   executeExpirySubmitFlow,
   executeManualSubmitFlow,
@@ -48,9 +49,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
   initialPassages,
 }) => {
   const paper = initialPaper;
-  const questions = initialQuestions;
   const passages = initialPassages;
-  const questionIds = useMemo(() => questions.map((q) => q.id), [questions]);
 
   const [isSubmitModalOpen, setIsSubmitModalOpen] = useState(false);
   const [reviewMode, setReviewMode] = useState(false);
@@ -58,6 +57,30 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [serverResult, setServerResult] = useState<EvaluatedAttemptReview | null>(null);
   const [attemptSession, setAttemptSession] = useState<ClientAttemptSession | null>(null);
+
+  const questions = useMemo(() => {
+    const order = attemptSession?.questionOrder;
+    if (!order || order.length === 0) {
+      return initialQuestions;
+    }
+    const byId = new Map(initialQuestions.map((q) => [q.id, q]));
+    const ordered: PublicQuestion[] = [];
+    const seen = new Set<string>();
+    for (const qId of order) {
+      const matched = byId.get(qId);
+      if (matched && !seen.has(qId)) {
+        seen.add(qId);
+        ordered.push(matched);
+      }
+    }
+    for (const q of initialQuestions) {
+      if (!seen.has(q.id)) {
+        ordered.push(q);
+      }
+    }
+    return ordered;
+  }, [initialQuestions, attemptSession?.questionOrder]);
+  const questionIds = useMemo(() => questions.map((q) => q.id), [questions]);
   const [authRequired, setAuthRequired] = useState(false);
   const [demoUnavailableDb, setDemoUnavailableDb] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
@@ -582,6 +605,11 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
           <QuestionCard
             question={currentQuestion}
             passage={currentPassage}
+            optionOrder={
+              attemptSession?.questionOptionOrders?.[currentQuestion.id] ??
+              currentReview?.displayedOptionOrder ??
+              null
+            }
             currentIndex={currentQuestionIndex}
             totalQuestions={questions.length}
             currentResponse={responses[currentQuestion.id]}
@@ -602,12 +630,23 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
               <div className="flex items-center space-x-2 font-bold text-sm text-emerald-800 dark:text-emerald-400 mb-2">
                 <CheckCircle2 className="w-4 h-4" />
                 <span>
-                  Correct Answer: Option {currentReview.correctOption}
+                  Correct Answer: Option{' '}
+                  {resolveDisplayedOptionLabel(
+                    currentReview.correctOption,
+                    currentReview.displayedOptionOrder ??
+                      attemptSession?.questionOptionOrders?.[currentQuestion.id]
+                  ) ?? currentReview.correctOption}
                 </span>
                 <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
                   (Your choice:{' '}
                   {currentReview.userOption
-                    ? `Option ${currentReview.userOption}`
+                    ? `Option ${
+                        resolveDisplayedOptionLabel(
+                          currentReview.userOption,
+                          currentReview.displayedOptionOrder ??
+                            attemptSession?.questionOptionOrders?.[currentQuestion.id]
+                        ) ?? currentReview.userOption
+                      }`
                     : 'Not Attempted'}
                   )
                 </span>

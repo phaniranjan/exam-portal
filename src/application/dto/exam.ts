@@ -81,6 +81,8 @@ export type EvaluatedQuestionReview = {
   isCorrect: boolean;
   marks: number;
   explanation: string | null;
+  displayedOptionOrder?: string[];
+  displayedOptions?: PublicOptionMap;
 };
 
 /**
@@ -123,6 +125,16 @@ export function parseEvaluatedQuestionReview(raw: unknown): EvaluatedQuestionRev
     return null;
   }
 
+  const displayedOptionOrder = Array.isArray(obj.displayedOptionOrder)
+    ? obj.displayedOptionOrder.filter((item): item is string => typeof item === 'string')
+    : undefined;
+  const displayedOptions =
+    typeof obj.displayedOptions === 'object' &&
+    obj.displayedOptions !== null &&
+    !Array.isArray(obj.displayedOptions)
+      ? normalizeOptionMap(obj.displayedOptions)
+      : undefined;
+
   return {
     questionId: obj.questionId,
     questionNumber: obj.questionNumber,
@@ -133,6 +145,8 @@ export function parseEvaluatedQuestionReview(raw: unknown): EvaluatedQuestionRev
     isCorrect: obj.isCorrect,
     marks: obj.marks,
     explanation: obj.explanation ?? null,
+    ...(displayedOptionOrder && displayedOptionOrder.length > 0 ? { displayedOptionOrder } : {}),
+    ...(displayedOptions && Object.keys(displayedOptions).length > 0 ? { displayedOptions } : {}),
   };
 }
 

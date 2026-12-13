@@ -108,3 +108,61 @@ export interface AdminExtractionDraftQueueDto {
   readonly qualitySummary: ExtractionQualitySummary;
   readonly items: readonly AdminExtractionDraftQueueItemDto[];
 }
+
+import type {
+  GeneratedMockPaperRecord,
+  GeneratedPaperRunRecord,
+  MockBlueprintRecord,
+  MockGenerationShortfallDiagnostics,
+} from '@/src/domain/admin/mocks';
+
+export interface AdminMockOverviewDto {
+  readonly principal: AdminPrincipalDto;
+  readonly blueprints: readonly MockBlueprintRecord[];
+  readonly generatedPapers: readonly GeneratedMockPaperRecord[];
+  readonly recentRuns: readonly GeneratedPaperRunRecord[];
+}
+
+export interface AdminMockPreviewDto {
+  readonly principal: AdminPrincipalDto;
+  readonly blueprint: MockBlueprintRecord;
+  readonly seed: string;
+  readonly ok: boolean;
+  readonly requestedQuestionCount: number;
+  readonly selectedQuestionCount: number;
+  readonly reusedRecentCount: number;
+  readonly excludedRecentCount: number;
+  readonly eligiblePoolCount: number;
+  readonly diagnostics: MockGenerationShortfallDiagnostics | null;
+  readonly selectedSummary: readonly {
+    readonly questionNumber: number;
+    readonly questionId: string;
+    readonly questionVersionId: string;
+    readonly sectionName: string;
+    readonly topicLabel: string | null;
+    readonly difficulty: string;
+    readonly marks: number;
+    readonly negativeMarks: number;
+    readonly wasRecentlyUsed: boolean;
+  }[];
+}
+
+export interface AdminMockPaperQuestionItemDto {
+  readonly questionNumber: number;
+  readonly questionId: string;
+  readonly questionVersionId: string;
+  readonly versionNumber: number;
+  readonly sectionName: string;
+  readonly topicLabel: string | null;
+  readonly difficulty: string;
+  readonly questionText: string;
+  readonly marks: number;
+  readonly negativeMarks: number;
+}
+
+export interface AdminGeneratedMockDetailDto {
+  readonly principal: AdminPrincipalDto;
+  readonly paper: GeneratedMockPaperRecord;
+  readonly run: GeneratedPaperRunRecord | null;
+  readonly questions: readonly AdminMockPaperQuestionItemDto[];
+}

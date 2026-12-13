@@ -56,14 +56,14 @@ flowchart LR
 - **Performance Gate:** Dashboard API p95 `< 500 ms`; First question p95 `< 2 s`; paper payload `< 1 MB` compressed.
 - **Exit Criteria:** Planned Playwright E2E and API/DB security tests pass for guardian onboarding/consent → student `username + PIN` login → lockout/PIN reset/session isolation → start → refresh recovery → deadline expiry (`TIME_EXPIRED`) → persistent `/results/[attemptId]`.
 
-### Phase 3 — Admin Portal, Central Question Bank & Blueprint Mock Generator (Operational MVP Prerequisite)
+### Phase 3 — Admin Portal, Central Question Bank & Blueprint Mock Generator *(3.0–3.1 Implemented)*
 - **Objective:** Empower content managers and reviewers to manage exams, topic/subtopic taxonomy, immutable historical papers, the central reusable question bank, and blueprint-driven mock generation without developer intervention.
-- **Dependencies:** Phase 2 complete; RBAC (`user_roles`), `paper_blueprints`, and versioning migrations applied.
+- **Dependencies:** Phase 2 complete; RBAC (`user_roles`), `mock_test_blueprints`, and versioning migrations applied.
 - **Deliverables:**
   - RBAC-protected `(admin)/admin/*` workspace (`SEC-003`).
-  - Exam, class, subject, topic, and subtopic (`topics.parent_topic_id`) taxonomy management (`FR-016`).
-  - Immutable `question_versions`, `test_paper_versions` (distinguishing `HISTORICAL_OFFICIAL` vs. `GENERATED_MOCK`, plus per-paper `language_mode` config per `ADR-009`), approved `question_answer_keys` revisions, and explicit policy-gated re-evaluation creating new `attempt_evaluations` revisions (`FR-018`, `FR-019`; no automatic historical re-evaluation on key edit without an approved policy).
-  - Central reusable question bank & blueprint-driven `MockPaperGenerator` (`paper_blueprints`, `generated_paper_runs`, exam/class pool isolation, fail-closed shortfall checking, reproducible seeds, and configurable practice/recency rules per `FR-025`–`FR-028`, `ADR-011`).
+  - Exam, class, subject, and section taxonomy management (`FR-016`, `010`).
+  - Immutable `question_versions`, approved `question_answer_keys` revisions (`011`), historical paper catalog & provenance (`012`), and Phase 3.0 PDF ingestion pipeline (`013`).
+  - Phase 3.1 central reusable question bank mock engine (`014`): `mock_test_blueprints`, `generated_paper_runs`, `test_paper_questions` pinning exact `question_version_id`s with `UNIQUE (paper_id, question_id)`, exam/class pool isolation, fail-closed shortfall diagnostics, four-eyes review/publish on `GENERATED_MOCK` papers, and immutable attempt-level `question_order` + `question_option_orders` persistence (`ADR-011`).
   - `admin_audit_logs` tracking all administrative mutations (`SEC-009`).
 - **Exit Criteria:** Four-eyes constraint verified by integration tests (`preparer !== reviewer`); historical & generated versions immutable once published/started; generator fails closed on insufficient eligible questions; re-evaluation preserves original scores.
 

@@ -1,7 +1,7 @@
 # ADR-011: Separation of Historical Examination Papers, Central Question Bank, and Reproducible Mock Generation
 
-**Status:** Proposed
-**Date:** 2026-12-10
+**Status:** Accepted *(Phase 2.9–3.1 Implemented; Practice Mode & `ADMIN_PREVIEW` Deferred to Later Increments)*
+**Date:** 2026-12-13
 
 ---
 
@@ -47,6 +47,16 @@ Exam Portal must ingest ~20 years of historical AISSEE and JNVST Class 6 & 9 pap
 
 - Strict fail-closed blueprints combined with logical-question recency exclusions may fail to generate if historical ingestion for a specific subtopic/difficulty bucket is incomplete (mitigated via extraction quality/coverage dashboards in Phase 4 and bucket shortfall diagnostics per `OD-PRD-05`).
 - Ephemeral unused generated papers accumulating in `test_paper_versions` (addressed via configurable TTL cleanup in `OD-DB-04`).
+
+## Implementation Mapping (`Migrations 012–014`)
+
+- **Historical Papers (`012_historical_paper_management.sql`):** Stored on `test_papers` with `paper_origin = 'HISTORICAL_OFFICIAL'`, immutable once approved/published, with `shuffle_options = false` permanently enforced.
+- **Mock Blueprints, Generated Runs & Pinned Composition (`014_mock_test_generation.sql`):**
+  - `public.mock_test_blueprints` stores versioned exam/class-isolated mock blueprints (`blueprint_version` incremented on edit so existing mocks remain decoupled).
+  - `public.test_papers` (`paper_origin = 'GENERATED_MOCK'`) always starts in `draft` (`is_published = false`) and requires four-eyes approval (`prepared_by IS DISTINCT FROM approved_by`) before publication; once approved/published or linked to any `user_attempts`, composition is strictly immutable.
+  - `public.test_paper_questions` pins exact `(paper_id, question_id, question_version_id)` snapshots with `UNIQUE (paper_id, question_id)` blocking cross-version logical duplicates.
+  - `public.generated_paper_runs` records every generation attempt (`SUCCEEDED` or `FAILED_SHORTFALL`), random seed, blueprint snapshot, excluded recent `question_id`s, and shortfall diagnostics.
+  - `public.user_attempts.question_order` and `public.user_attempts.question_option_orders` persist attempt-specific question and canonical option sequences atomically inside `start_or_resume_attempt_tx` and freeze them via `guard_user_attempts_lifecycle()`. Scoring evaluates canonical `option_id` against `question_answer_keys` and persists `question_version_id` on `attempt_evaluation_items`.
 
 ## Revisit Conditions
 
