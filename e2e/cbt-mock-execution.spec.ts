@@ -116,6 +116,7 @@ test.describe('Phase 3.2.4 Mobile CBT Workflow & Accessibility', () => {
     // Resume routes cleanly to /test/[paperId] with fail-closed SSR fallback also passing mobile accessibility
     await page.getByRole('button', { name: /Resume Mock/i }).click();
     await expect(page).toHaveURL(new RegExp(`/test/${PAPER_ID}$`));
+    await expect(page.getByRole('heading', { name: /Exam Service Unavailable/i })).toBeVisible();
 
     const arenaMobileOverflow = await page.evaluate(
       () => document.documentElement.scrollWidth > window.innerWidth
