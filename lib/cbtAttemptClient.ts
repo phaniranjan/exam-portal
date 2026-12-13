@@ -103,12 +103,20 @@ async function readErrorMessage(res: Response, fallback: string): Promise<string
 
 export async function startAttemptSession(
   paperId: string,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  options?: {
+    readonly intent?: 'start' | 'resume';
+    readonly expectedAttemptId?: string;
+  }
 ): Promise<StartAttemptOutcome> {
   const res = await fetchImpl('/api/attempts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ paperId }),
+    body: JSON.stringify({
+      paperId,
+      ...(options?.intent ? { intent: options.intent } : {}),
+      ...(options?.expectedAttemptId ? { expectedAttemptId: options.expectedAttemptId } : {}),
+    }),
   });
 
   if (res.status === 401) {

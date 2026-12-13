@@ -145,13 +145,13 @@ describe('Phase 3.2.2 StudentMocksClient UI & states (TDD)', () => {
     // Three explicit mock states and target routes
     expect(html).toContain('Not Started');
     expect(html).toContain('Start Mock');
-    expect(html).toContain('/test/mock-not-started');
+    expect(html).toContain('/mocks/mock-not-started');
 
     expect(html).toContain('In Progress');
     expect(html).toContain('15:00');
     expect(html).toContain('2 questions saved');
     expect(html).toContain('Resume Mock');
-    expect(html).toContain('/test/mock-in-progress');
+    expect(html).toContain('/mocks/mock-in-progress');
 
     expect(html).toContain('Completed');
     expect(html).toContain('2 attempts');

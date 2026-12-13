@@ -172,11 +172,11 @@ test.describe('Phase 3.2.2 Student Mock Dashboard UI E2E & Accessibility', () =>
     // Distinct actions & best vs latest scores on completed mock
     await expect(page.getByRole('link', { name: /Start Mock/i })).toHaveAttribute(
       'href',
-      '/test/mock-not-started'
+      '/mocks/mock-not-started'
     );
     await expect(page.getByRole('link', { name: /Resume Mock/i })).toHaveAttribute(
       'href',
-      '/test/mock-in-progress'
+      '/mocks/mock-in-progress'
     );
     await expect(page.getByRole('link', { name: /View Result/i })).toHaveAttribute(
       'href',

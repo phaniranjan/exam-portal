@@ -17,6 +17,7 @@ import {
   type AttemptSubmissionRepository,
   type FinalizeAttemptEvaluationTxInput,
   type FinalizeAttemptEvaluationTxResult,
+  type ResumeExistingAttemptTxInput,
   type StartOrResumeAttemptTxInput,
   type StoredAttemptRecord,
   type StoredPaperRecord,
@@ -36,7 +37,7 @@ const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const PAPER_COLUMNS =
-  'id, exam_id, title, duration_minutes, total_marks, is_published';
+  'id, exam_id, title, target_class, duration_minutes, total_marks, is_published, is_student_visible, paper_origin';
 
 const ATTEMPT_COLUMNS = [
   'id',
@@ -189,6 +190,68 @@ export function createSupabaseAttemptSubmissionRepository(
     return Number((data as { duration_minutes?: number } | null)?.duration_minutes ?? 150);
   }
 
+  async function hydrateAttemptTxResult(
+    row: Record<string, unknown>,
+    actorId: string
+  ): Promise<{ resumed: boolean; attempt: StoredAttemptRecord }> {
+    const startedAttemptId = String(row.attempt_id);
+    let questionOrder: string[] | null = null;
+    let questionOptionOrders: Record<string, string[]> | null = null;
+    try {
+      const { data: presRow } = await client
+        .from('user_attempts')
+        .select('question_order, question_option_orders')
+        .eq('id', startedAttemptId)
+        .maybeSingle();
+      if (presRow && typeof presRow === 'object') {
+        const typedPres = presRow as Record<string, unknown>;
+        if (Array.isArray(typedPres.question_order)) {
+          questionOrder = typedPres.question_order.map(String);
+        }
+        questionOptionOrders = parseQuestionOptionOrders(typedPres.question_option_orders);
+      }
+    } catch {
+      // Optional column fallback for partial test stubs
+    }
+
+    return {
+      resumed: Boolean(row.resumed),
+      attempt: {
+        id: startedAttemptId,
+        userId: actorId,
+        paperId: String(row.paper_id),
+        durationMinutes: Number(row.duration_minutes),
+        status: String(row.status) as AttemptStatus,
+        createdAt: String(row.started_at),
+        startedAt: String(row.started_at),
+        expiresAt: String(row.expires_at),
+        submittedAt: null,
+        evaluatedAt: null,
+        submissionReason: null,
+        activeSessionToken: String(row.active_session_token),
+        submitIdempotencyKey: null,
+        submitRequestHash: null,
+        responses:
+          row.responses && typeof row.responses === 'object' && !Array.isArray(row.responses)
+            ? (row.responses as Record<string, string>)
+            : {},
+        paletteStatus:
+          row.palette_status &&
+          typeof row.palette_status === 'object' &&
+          !Array.isArray(row.palette_status)
+            ? (row.palette_status as Record<string, string>)
+            : {},
+        questionOrder,
+        questionOptionOrders,
+        lastSyncVersion: Number(row.last_sync_version ?? 0),
+        score: 0,
+        maxScore: 0,
+        isSubmitted: false,
+        completedAt: null,
+      },
+    };
+  }
+
   return {
     async findPublishedPaperByIdentifier(identifier: string): Promise<StoredPaperRecord | null> {
       const normalized = identifier.trim();
@@ -214,7 +277,14 @@ export function createSupabaseAttemptSubmissionRepository(
             title: String(row.title),
             durationMinutes: Number(row.duration_minutes),
             totalMarks: Number(row.total_marks),
+            targetClass:
+              row.target_class !== null && row.target_class !== undefined
+                ? Number(row.target_class)
+                : null,
             isPublished: Boolean(row.is_published),
+            isStudentVisible:
+              row.is_student_visible === undefined ? true : Boolean(row.is_student_visible),
+            paperOrigin: row.paper_origin ? String(row.paper_origin) : null,
           };
         }
       }
@@ -258,7 +328,14 @@ export function createSupabaseAttemptSubmissionRepository(
         title: String(row.title),
         durationMinutes: Number(row.duration_minutes),
         totalMarks: Number(row.total_marks),
+        targetClass:
+          row.target_class !== null && row.target_class !== undefined
+            ? Number(row.target_class)
+            : null,
         isPublished: Boolean(row.is_published),
+        isStudentVisible:
+          row.is_student_visible === undefined ? true : Boolean(row.is_student_visible),
+        paperOrigin: row.paper_origin ? String(row.paper_origin) : null,
       };
     },
 
@@ -346,62 +423,28 @@ export function createSupabaseAttemptSubmissionRepository(
         throw new Error('start_or_resume_attempt_tx returned no row.');
       }
 
-      const startedAttemptId = String(row.attempt_id);
-      let questionOrder: string[] | null = null;
-      let questionOptionOrders: Record<string, string[]> | null = null;
-      try {
-        const { data: presRow } = await client
-          .from('user_attempts')
-          .select('question_order, question_option_orders')
-          .eq('id', startedAttemptId)
-          .maybeSingle();
-        if (presRow && typeof presRow === 'object') {
-          const typedPres = presRow as Record<string, unknown>;
-          if (Array.isArray(typedPres.question_order)) {
-            questionOrder = typedPres.question_order.map(String);
-          }
-          questionOptionOrders = parseQuestionOptionOrders(typedPres.question_option_orders);
-        }
-      } catch {
-        // Optional column fallback for partial test stubs
+      return hydrateAttemptTxResult(row, input.userId);
+    },
+
+    async resumeExistingAttemptTx(
+      input: ResumeExistingAttemptTxInput
+    ): Promise<{ resumed: boolean; attempt: StoredAttemptRecord }> {
+      const { data, error } = await client.rpc('resume_existing_attempt_tx', {
+        p_user_id: input.userId,
+        p_paper_identifier: input.paperIdentifier,
+        p_expected_attempt_id: input.expectedAttemptId,
+      });
+
+      if (error) {
+        throwMappedRpcError(error);
       }
 
-      return {
-        resumed: Boolean(row.resumed),
-        attempt: {
-          id: startedAttemptId,
-          userId: input.userId,
-          paperId: String(row.paper_id),
-          durationMinutes: Number(row.duration_minutes),
-          status: String(row.status) as AttemptStatus,
-          createdAt: String(row.started_at),
-          startedAt: String(row.started_at),
-          expiresAt: String(row.expires_at),
-          submittedAt: null,
-          evaluatedAt: null,
-          submissionReason: null,
-          activeSessionToken: String(row.active_session_token),
-          submitIdempotencyKey: null,
-          submitRequestHash: null,
-          responses:
-            row.responses && typeof row.responses === 'object' && !Array.isArray(row.responses)
-              ? (row.responses as Record<string, string>)
-              : {},
-          paletteStatus:
-            row.palette_status &&
-            typeof row.palette_status === 'object' &&
-            !Array.isArray(row.palette_status)
-              ? (row.palette_status as Record<string, string>)
-              : {},
-          questionOrder,
-          questionOptionOrders,
-          lastSyncVersion: Number(row.last_sync_version ?? 0),
-          score: 0,
-          maxScore: 0,
-          isSubmitted: false,
-          completedAt: null,
-        },
-      };
+      const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | undefined;
+      if (!row) {
+        throw new Error('resume_existing_attempt_tx returned no row.');
+      }
+
+      return hydrateAttemptTxResult(row, input.userId);
     },
 
     async syncAttemptResponsesTx(
