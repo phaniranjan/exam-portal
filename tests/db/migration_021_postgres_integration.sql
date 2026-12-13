@@ -27,6 +27,7 @@ DECLARE
   v_subj_eng_id UUID;
   v_sec_eng_id UUID;
   v_q1 public.question_versions%ROWTYPE;
+  v_q1_v2 public.question_versions%ROWTYPE;
   v_q2 public.question_versions%ROWTYPE;
   v_q_unattr_id UUID := 'd0210000-0000-0000-0000-000000000050';
   v_q_unattr_v1 UUID := 'd0210000-0000-0000-0000-000000000051';
@@ -322,11 +323,17 @@ BEGIN
     RAISE EXCEPTION 'Expected Class 6 student queried under Class 9 filter to return 0 activities, got %', v_page1_cnt;
   END IF;
 
-  -- 7. Subsequent answer-key revision does NOT alter historical mock scores in unified summary
+  -- 7. Subsequent question version + answer-key revision does NOT alter historical mock scores in unified summary
   v_mock_pct_before := v_sum.mock_average_score_percentage;
-  UPDATE public.question_answer_keys SET is_current = false, superseded_at = now() WHERE id = v_ak1_id;
-  INSERT INTO public.question_answer_keys (question_id, question_version_id, revision_number, is_current, correct_option, marks, negative_marks)
-  VALUES (v_q1.question_id, v_q1.id, 2, true, 'D', 5, 0);
+  SELECT * INTO v_q1_v2 FROM public.admin_author_create_question_version_tx(
+    v_cm_id, 'content_manager', v_q1.question_id, v_q1.id, 1,
+    v_aissee_id, 6, v_subj_math_id, v_sec_math_id,
+    'Numbers', 'easy', '021 Math Q1 v2 Edited', '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 'D', 5, 0,
+    'Updated Exp', NULL, 2025
+  );
+  PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q1_v2.id, 'draft', 'submit_for_review', v_cm_id, 'content_manager', NULL);
+  PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q1_v2.id, 'in_review', 'approve', v_rev_id, 'reviewer', NULL);
+  PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q1_v2.id, 'approved', 'publish', v_rev_id, 'reviewer', NULL);
 
   SELECT mock_average_score_percentage INTO v_mock_pct_after
   FROM public.get_student_unified_analytics_summary(v_stu_a, 'aissee', 6, NULL, 'ALL', NULL, NULL);
