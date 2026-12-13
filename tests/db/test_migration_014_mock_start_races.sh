@@ -141,15 +141,15 @@ SELECT id FROM public.admin_transition_generated_mock_lifecycle_tx(
 ATTEMPT_1="e3230000-0000-0000-0000-000000000001"
 ATTEMPT_2="e3230000-0000-0000-0000-000000000002"
 
-psql_cmd -tAc "
+psql_cmd -tA <<SQL >/tmp/mock_start_s1.log 2>&1 &
 BEGIN;
 SET LOCAL ROLE service_role;
 SELECT attempt_id::text || '|' || resumed::text
 FROM public.start_or_resume_attempt_tx('$STU_ID'::uuid, '$MP_ID', '$ATTEMPT_1'::uuid, 'tok-tab-1');
-\\! touch /tmp/mock_start_race_ready
+\! touch /tmp/mock_start_race_ready
 SELECT pg_sleep(1.0);
 COMMIT;
-" >/tmp/mock_start_s1.log 2>&1 &
+SQL
 S1_PID=$!
 
 for _ in $(seq 1 50); do

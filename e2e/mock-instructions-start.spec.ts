@@ -140,7 +140,7 @@ test.describe('Phase 3.2.3 Mock Instructions & Start/Resume Workflow', () => {
     await expect(startButton).toBeEnabled();
 
     await startButton.dblclick();
-    await page.waitForURL(`**/test/${PAPER_ID}`);
+    await expect(page).toHaveURL(new RegExp(`/test/${PAPER_ID}$`));
     expect(startCalls).toBe(1);
   });
 
@@ -210,14 +210,19 @@ test.describe('Phase 3.2.3 Mock Instructions & Start/Resume Workflow', () => {
     await tab1.getByRole('checkbox').check();
     await tab2.getByRole('checkbox').check();
 
+    const start1 = tab1.getByRole('button', { name: /Start Mock/i });
+    const start2 = tab2.getByRole('button', { name: /Start Mock/i });
+    await expect(start1).toBeEnabled();
+    await expect(start2).toBeEnabled();
+
     await Promise.all([
-      tab1.getByRole('button', { name: /Start Mock/i }).click(),
-      tab2.getByRole('button', { name: /Start Mock/i }).click(),
+      start1.click(),
+      start2.click(),
     ]);
 
     await Promise.all([
-      tab1.waitForURL(`**/test/${PAPER_ID}`),
-      tab2.waitForURL(`**/test/${PAPER_ID}`),
+      expect(tab1).toHaveURL(new RegExp(`/test/${PAPER_ID}$`)),
+      expect(tab2).toHaveURL(new RegExp(`/test/${PAPER_ID}$`)),
     ]);
 
     expect(startResponses).toHaveLength(2);
@@ -330,7 +335,7 @@ test.describe('Phase 3.2.3 Mock Instructions & Start/Resume Workflow', () => {
     await openMockInstructionsWithRoute(page);
     await page.getByRole('checkbox').check();
     await page.getByRole('button', { name: /Start Mock/i }).click();
-    await page.waitForURL('**/login?reason=session_expired');
+    await expect(page).toHaveURL(/\/login\?reason=session_expired$/);
     await expect(page.getByText('AISSEE Class 6 Full Mock 1')).toBeHidden();
   });
 });
