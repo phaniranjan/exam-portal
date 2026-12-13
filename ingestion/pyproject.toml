@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "exam-portal-ingestion"
+version = "0.1.0"
+description = "Asynchronous Python PDF ingestion and Gemini extraction worker for Exam Portal"
+requires-python = ">=3.11"
+dependencies = [
+  "google-genai>=2.30.1",
+  "pdf2image>=1.17.0",
+  "Pillow>=11.0.0",
+  "pydantic>=2.10.0",
+  "psycopg2-binary>=2.9.10",
+  "httpx>=0.28.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3.0"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

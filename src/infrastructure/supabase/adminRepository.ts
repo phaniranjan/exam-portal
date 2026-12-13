@@ -29,6 +29,11 @@ import {
   type UpdateHistoricalPaperPersistenceInput,
 } from '@/src/application/services/adminHistoricalPaperService';
 import {
+  AdminIngestionService,
+  type AdminIngestionRepository,
+  type CreateBatchDocumentAndJobInput,
+} from '@/src/application/services/adminIngestionService';
+import {
   AdminConflictError,
   AdminNotFoundError,
   buildHistoricalPaperPagination,
@@ -55,6 +60,20 @@ import {
   type TransitionHistoricalPaperResult,
   type TransitionLifecycleResult,
 } from '@/src/domain/admin';
+import type {
+  DiagramBoundingBox,
+  DraftReviewStatus,
+  DuplicateResolutionMode,
+  ExtractedQuestionDraftRecord,
+  ExtractionOrigin,
+  IngestionBatchRecord,
+  IngestionBatchStatus,
+  IngestionJobRecord,
+  IngestionJobStatus,
+  PdfKind,
+  SourceDocumentRecord,
+} from '@/src/domain/admin/ingestion';
+import { SupabaseIngestionStorageAdapter } from '@/src/infrastructure/supabase/ingestionStorage';
 
 const STAFF_PROFILE_COLUMNS =
   'id, account_type, auth_provider, external_subject_id, display_name, account_status';
@@ -132,6 +151,94 @@ const HISTORICAL_PAPER_COLUMNS = [
 const SAFE_PAPER_QUESTION_COLUMNS = 'id, paper_id, question_number, section, question_text, created_at';
 const SAFE_PAPER_VERSION_PROVENANCE_COLUMNS =
   'id, question_id, version_number, section_name, question_text, origin_source, origin_year, lifecycle_status';
+const INGESTION_BATCH_COLUMNS =
+  'id, name, description, total_documents, status, created_by, cancelled_by, cancelled_at, created_at, updated_at, completed_at';
+const SOURCE_DOCUMENT_COLUMNS = [
+  'id',
+  'batch_id',
+  'exam_id',
+  'target_class',
+  'year',
+  'language_code',
+  'historical_paper_id',
+  'original_filename',
+  'storage_bucket',
+  'storage_object_path',
+  'mime_type',
+  'file_size_bytes',
+  'sha256_checksum',
+  'reprocess_revision',
+  'page_count',
+  'pdf_kind',
+  'official_source',
+  'official_source_url',
+  'copyright_verified',
+  'rights_notes',
+  'duplicate_resolution',
+  'uploaded_by',
+  'created_at',
+  'updated_at',
+].join(', ');
+const INGESTION_JOB_COLUMNS = [
+  'id',
+  'batch_id',
+  'source_document_id',
+  'status',
+  'attempt_count',
+  'max_attempts',
+  'next_retry_at',
+  'worker_id',
+  'lease_expires_at',
+  'last_heartbeat_at',
+  'error_code',
+  'error_message',
+  'extraction_summary_json',
+  'started_at',
+  'completed_at',
+  'created_at',
+  'updated_at',
+].join(', ');
+const EXTRACTED_QUESTION_COLUMNS = [
+  'id',
+  'batch_id',
+  'source_document_id',
+  'ingestion_job_id',
+  'extraction_origin',
+  'source_page',
+  'question_number',
+  'page_image_path',
+  'bbox_json',
+  'cropped_diagram_path',
+  'raw_extraction_json',
+  'question_text',
+  'options',
+  'suggested_correct_option',
+  'suggested_marks',
+  'suggested_negative_marks',
+  'suggested_explanation',
+  'passage_text',
+  'language_code',
+  'suggested_subject_id',
+  'suggested_section_id',
+  'suggested_topic_label',
+  'suggested_difficulty',
+  'confidence_score',
+  'text_fingerprint',
+  'near_duplicate_candidate_ids',
+  'extraction_flags',
+  'validation_errors',
+  'review_status',
+  'prepared_by',
+  'reviewed_by',
+  'approved_by',
+  'review_notes',
+  'reviewed_at',
+  'approved_at',
+  'promoted_question_id',
+  'promoted_question_version_id',
+  'created_at',
+  'updated_at',
+].join(', ');
 
 function mapAdminDbError(err: { code?: string; message?: string }): Error {
   const code = err.code ?? '';
@@ -1118,6 +1225,441 @@ export class SupabaseAdminHistoricalPaperRepository implements AdminHistoricalPa
   }
 }
 
+function mapBatchRow(row: Record<string, unknown>): IngestionBatchRecord {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    description: row.description ? String(row.description) : null,
+    totalDocuments: Number(row.total_documents),
+    status: String(row.status) as IngestionBatchStatus,
+    createdBy: String(row.created_by),
+    cancelledBy: row.cancelled_by ? String(row.cancelled_by) : null,
+    cancelledAt: row.cancelled_at ? String(row.cancelled_at) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    completedAt: row.completed_at ? String(row.completed_at) : null,
+  };
+}
+
+function mapSourceDocRow(
+  row: Record<string, unknown>,
+  examById?: ReadonlyMap<string, { slug: string; name: string }>
+): SourceDocumentRecord {
+  const examId = String(row.exam_id);
+  const exam = examById?.get(examId);
+  return {
+    id: String(row.id),
+    batchId: String(row.batch_id),
+    examId,
+    examSlug: exam?.slug ?? null,
+    examName: exam?.name ?? null,
+    targetClass: Number(row.target_class) === 9 ? 9 : 6,
+    year: Number(row.year),
+    languageCode: String(row.language_code ?? 'en') as PaperLanguageCode,
+    historicalPaperId: row.historical_paper_id ? String(row.historical_paper_id) : null,
+    originalFilename: String(row.original_filename),
+    storageBucket: String(row.storage_bucket ?? 'exam-source-pdfs'),
+    storageObjectPath: String(row.storage_object_path),
+    mimeType: 'application/pdf',
+    fileSizeBytes: Number(row.file_size_bytes),
+    sha256Checksum: String(row.sha256_checksum),
+    reprocessRevision: Number(row.reprocess_revision ?? 1),
+    pageCount: row.page_count !== null && row.page_count !== undefined ? Number(row.page_count) : null,
+    pdfKind: String(row.pdf_kind ?? 'UNKNOWN') as PdfKind,
+    officialSource: String(row.official_source),
+    officialSourceUrl: row.official_source_url ? String(row.official_source_url) : null,
+    copyrightVerified: Boolean(row.copyright_verified),
+    rightsNotes: row.rights_notes ? String(row.rights_notes) : null,
+    duplicateResolution: String(row.duplicate_resolution ?? 'UNIQUE') as DuplicateResolutionMode,
+    uploadedBy: String(row.uploaded_by),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapIngestionJobRow(row: Record<string, unknown>): IngestionJobRecord {
+  return {
+    id: String(row.id),
+    batchId: String(row.batch_id),
+    sourceDocumentId: String(row.source_document_id),
+    status: String(row.status) as IngestionJobStatus,
+    attemptCount: Number(row.attempt_count ?? 0),
+    maxAttempts: Number(row.max_attempts ?? 3),
+    nextRetryAt: String(row.next_retry_at),
+    workerId: row.worker_id ? String(row.worker_id) : null,
+    leaseExpiresAt: row.lease_expires_at ? String(row.lease_expires_at) : null,
+    lastHeartbeatAt: row.last_heartbeat_at ? String(row.last_heartbeat_at) : null,
+    errorCode: row.error_code ? String(row.error_code) : null,
+    errorMessage: row.error_message ? String(row.error_message) : null,
+    extractionSummary:
+      row.extraction_summary_json &&
+      typeof row.extraction_summary_json === 'object' &&
+      !Array.isArray(row.extraction_summary_json)
+        ? (row.extraction_summary_json as Record<string, unknown>)
+        : {},
+    startedAt: row.started_at ? String(row.started_at) : null,
+    completedAt: row.completed_at ? String(row.completed_at) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapExtractedDraftRow(row: Record<string, unknown>): ExtractedQuestionDraftRecord {
+  const rawBbox = row.bbox_json;
+  const bbox: DiagramBoundingBox | null =
+    rawBbox && typeof rawBbox === 'object' && !Array.isArray(rawBbox)
+      ? {
+          ymin: Number((rawBbox as Record<string, unknown>).ymin ?? 0),
+          xmin: Number((rawBbox as Record<string, unknown>).xmin ?? 0),
+          ymax: Number((rawBbox as Record<string, unknown>).ymax ?? 0),
+          xmax: Number((rawBbox as Record<string, unknown>).xmax ?? 0),
+        }
+      : null;
+
+  return {
+    id: String(row.id),
+    batchId: String(row.batch_id),
+    sourceDocumentId: String(row.source_document_id),
+    ingestionJobId: row.ingestion_job_id ? String(row.ingestion_job_id) : null,
+    extractionOrigin: String(row.extraction_origin) as ExtractionOrigin,
+    sourcePage: Number(row.source_page),
+    questionNumber: Number(row.question_number),
+    pageImagePath: row.page_image_path ? String(row.page_image_path) : null,
+    bbox,
+    croppedDiagramPath: row.cropped_diagram_path ? String(row.cropped_diagram_path) : null,
+    rawExtractionJson:
+      row.raw_extraction_json &&
+      typeof row.raw_extraction_json === 'object' &&
+      !Array.isArray(row.raw_extraction_json)
+        ? (row.raw_extraction_json as Record<string, unknown>)
+        : null,
+    questionText: String(row.question_text),
+    options:
+      row.options && typeof row.options === 'object' && !Array.isArray(row.options)
+        ? (row.options as Record<string, string>)
+        : {},
+    suggestedCorrectOption: row.suggested_correct_option
+      ? String(row.suggested_correct_option)
+      : null,
+    suggestedMarks: Number(row.suggested_marks ?? 1),
+    suggestedNegativeMarks: Number(row.suggested_negative_marks ?? 0),
+    suggestedExplanation: row.suggested_explanation ? String(row.suggested_explanation) : null,
+    passageText: row.passage_text ? String(row.passage_text) : null,
+    languageCode: String(row.language_code ?? 'en') as PaperLanguageCode,
+    suggestedSubjectId: row.suggested_subject_id ? String(row.suggested_subject_id) : null,
+    suggestedSectionId: row.suggested_section_id ? String(row.suggested_section_id) : null,
+    suggestedTopicLabel: row.suggested_topic_label ? String(row.suggested_topic_label) : null,
+    suggestedDifficulty: row.suggested_difficulty
+      ? (String(row.suggested_difficulty) as QuestionDifficulty)
+      : null,
+    confidenceScore:
+      row.confidence_score !== null && row.confidence_score !== undefined
+        ? Number(row.confidence_score)
+        : null,
+    textFingerprint: row.text_fingerprint ? String(row.text_fingerprint) : null,
+    nearDuplicateCandidateIds: Array.isArray(row.near_duplicate_candidate_ids)
+      ? row.near_duplicate_candidate_ids.map(String)
+      : [],
+    extractionFlags: Array.isArray(row.extraction_flags) ? row.extraction_flags.map(String) : [],
+    validationErrors: Array.isArray(row.validation_errors) ? row.validation_errors : [],
+    reviewStatus: String(row.review_status) as DraftReviewStatus,
+    preparedBy: String(row.prepared_by),
+    reviewedBy: row.reviewed_by ? String(row.reviewed_by) : null,
+    approvedBy: row.approved_by ? String(row.approved_by) : null,
+    reviewNotes: row.review_notes ? String(row.review_notes) : null,
+    reviewedAt: row.reviewed_at ? String(row.reviewed_at) : null,
+    approvedAt: row.approved_at ? String(row.approved_at) : null,
+    promotedQuestionId: row.promoted_question_id ? String(row.promoted_question_id) : null,
+    promotedQuestionVersionId: row.promoted_question_version_id
+      ? String(row.promoted_question_version_id)
+      : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export class SupabaseAdminIngestionRepository implements AdminIngestionRepository {
+  private readonly normalizedActorUserId: string;
+  private readonly foundationRepo: SupabaseAdminFoundationRepository;
+
+  constructor(actorUserId: string) {
+    const trimmed = actorUserId?.trim() ?? '';
+    if (!trimmed) {
+      throw new Error('Authenticated actorUserId is required for admin ingestion repository.');
+    }
+    this.normalizedActorUserId = trimmed;
+    this.foundationRepo = new SupabaseAdminFoundationRepository(trimmed);
+  }
+
+  private getClient(reason: string) {
+    return createPrivilegedServiceRoleClient({
+      authorizedBy: 'rbac_admin',
+      reason,
+      actorId: this.normalizedActorUserId,
+    });
+  }
+
+  findExamById(examId: string): Promise<AdminExamSummary | null> {
+    return this.foundationRepo.findExamById(examId);
+  }
+
+  findSubjectById(subjectId: string): Promise<AdminSubjectSummary | null> {
+    return this.foundationRepo.findSubjectById(subjectId);
+  }
+
+  async findExamSectionById(sectionId: string): Promise<AdminExamSectionSummary | null> {
+    const client = this.getClient('Read exam section for ingestion promotion verification');
+    const { data, error } = await client
+      .from('exam_sections')
+      .select(SECTION_COLUMNS)
+      .eq('id', sectionId)
+      .maybeSingle();
+    if (error) throw mapAdminDbError(error);
+    return data ? mapSectionRow(data as unknown as Record<string, unknown>) : null;
+  }
+
+  async findSourceDocumentsByChecksum(
+    sha256Checksum: string
+  ): Promise<readonly SourceDocumentRecord[]> {
+    const client = this.getClient('Check source_documents by SHA-256 checksum for duplicate detection');
+    const [{ data: docsData, error: docsErr }, { data: examsData }] = await Promise.all([
+      client
+        .from('source_documents')
+        .select(SOURCE_DOCUMENT_COLUMNS)
+        .eq('sha256_checksum', sha256Checksum),
+      client.from('exams').select('id, slug, name'),
+    ]);
+    if (docsErr) throw mapAdminDbError(docsErr);
+    const examById = new Map<string, { slug: string; name: string }>();
+    for (const e of (examsData ?? []) as unknown as Array<Record<string, unknown>>) {
+      examById.set(String(e.id), { slug: String(e.slug), name: String(e.name) });
+    }
+    return ((docsData ?? []) as unknown as Array<Record<string, unknown>>).map((row) =>
+      mapSourceDocRow(row, examById)
+    );
+  }
+
+  async findSourceDocumentById(documentId: string): Promise<SourceDocumentRecord | null> {
+    const client = this.getClient('Load single source_document for rights and provenance verification');
+    const [{ data, error }, { data: examsData }] = await Promise.all([
+      client
+        .from('source_documents')
+        .select(SOURCE_DOCUMENT_COLUMNS)
+        .eq('id', documentId)
+        .maybeSingle(),
+      client.from('exams').select('id, slug, name'),
+    ]);
+    if (error) throw mapAdminDbError(error);
+    if (!data) return null;
+    const examById = new Map<string, { slug: string; name: string }>();
+    for (const e of (examsData ?? []) as unknown as Array<Record<string, unknown>>) {
+      examById.set(String(e.id), { slug: String(e.slug), name: String(e.name) });
+    }
+    return mapSourceDocRow(data as unknown as Record<string, unknown>, examById);
+  }
+
+  async listIngestionBatches(): Promise<readonly IngestionBatchRecord[]> {
+    const client = this.getClient('List PDF ingestion batches for admin portal');
+    const { data, error } = await client
+      .from('ingestion_batches')
+      .select(INGESTION_BATCH_COLUMNS)
+      .order('created_at', { ascending: false })
+      .limit(50);
+    if (error) throw mapAdminDbError(error);
+    return ((data ?? []) as unknown as Array<Record<string, unknown>>).map(mapBatchRow);
+  }
+
+  async findIngestionBatchDetail(batchId: string): Promise<{
+    readonly batch: IngestionBatchRecord;
+    readonly documents: readonly SourceDocumentRecord[];
+    readonly jobs: readonly IngestionJobRecord[];
+  } | null> {
+    const client = this.getClient('Load PDF ingestion batch detail, source documents, and job queue states');
+    const [{ data: batchRow, error: batchErr }, { data: docRows, error: docErr }, { data: jobRows, error: jobErr }, { data: examsData }] =
+      await Promise.all([
+        client.from('ingestion_batches').select(INGESTION_BATCH_COLUMNS).eq('id', batchId).maybeSingle(),
+        client
+          .from('source_documents')
+          .select(SOURCE_DOCUMENT_COLUMNS)
+          .eq('batch_id', batchId)
+          .order('created_at', { ascending: true }),
+        client
+          .from('ingestion_jobs')
+          .select(INGESTION_JOB_COLUMNS)
+          .eq('batch_id', batchId)
+          .order('created_at', { ascending: true }),
+        client.from('exams').select('id, slug, name'),
+      ]);
+    if (batchErr) throw mapAdminDbError(batchErr);
+    if (docErr) throw mapAdminDbError(docErr);
+    if (jobErr) throw mapAdminDbError(jobErr);
+    if (!batchRow) return null;
+
+    const examById = new Map<string, { slug: string; name: string }>();
+    for (const e of (examsData ?? []) as unknown as Array<Record<string, unknown>>) {
+      examById.set(String(e.id), { slug: String(e.slug), name: String(e.name) });
+    }
+    return {
+      batch: mapBatchRow(batchRow as unknown as Record<string, unknown>),
+      documents: ((docRows ?? []) as unknown as Array<Record<string, unknown>>).map((row) =>
+        mapSourceDocRow(row, examById)
+      ),
+      jobs: ((jobRows ?? []) as unknown as Array<Record<string, unknown>>).map(mapIngestionJobRow),
+    };
+  }
+
+  async createBatchDocumentAndJob(input: CreateBatchDocumentAndJobInput) {
+    const client = this.getClient('Atomically register ingestion batch, source document, and QUEUED job');
+    const { data, error } = await client.rpc('ingestion_create_batch_document_and_job_tx', {
+      p_actor_user_id: input.actorUserId,
+      p_actor_role: input.actorRole,
+      p_batch_id: input.batchId,
+      p_batch_name: input.batchName,
+      p_total_documents: input.totalDocuments,
+      p_exam_id: input.examId,
+      p_target_class: input.targetClass,
+      p_year: input.year,
+      p_language_code: input.languageCode,
+      p_historical_paper_id: input.historicalPaperId,
+      p_original_filename: input.originalFilename,
+      p_storage_bucket: input.storageBucket,
+      p_storage_object_path: input.storageObjectPath,
+      p_file_size_bytes: input.fileSizeBytes,
+      p_sha256_checksum: input.sha256Checksum,
+      p_reprocess_revision: input.reprocessRevision,
+      p_pdf_kind: input.pdfKind,
+      p_official_source: input.officialSource,
+      p_official_source_url: input.officialSourceUrl,
+      p_copyright_verified: input.copyrightVerified,
+      p_rights_notes: input.rightsNotes,
+      p_duplicate_resolution: input.duplicateResolution,
+      p_enqueue_job: input.enqueueJob,
+    });
+    if (error || !data || typeof data !== 'object') {
+      throw mapAdminDbError(error ?? { message: 'Failed to create ingestion batch document atomically' });
+    }
+    const payload = data as Record<string, unknown>;
+    return {
+      batch: mapBatchRow(payload.batch as Record<string, unknown>),
+      sourceDocument: mapSourceDocRow(payload.sourceDocument as Record<string, unknown>),
+      job: payload.job ? mapIngestionJobRow(payload.job as Record<string, unknown>) : null,
+    };
+  }
+
+  async controlIngestionJob(input: {
+    readonly actorUserId: string;
+    readonly actorRole: 'admin' | 'content_manager';
+    readonly jobId: string;
+    readonly action: 'retry' | 'cancel';
+  }) {
+    const client = this.getClient('Control ingestion job (retry or cancel) atomically');
+    const { data, error } = await client.rpc('ingestion_retry_or_cancel_job_tx', {
+      p_actor_user_id: input.actorUserId,
+      p_actor_role: input.actorRole,
+      p_job_id: input.jobId,
+      p_action: input.action,
+    });
+    if (error || !data || typeof data !== 'object') {
+      throw mapAdminDbError(error ?? { message: 'Failed to control ingestion job atomically' });
+    }
+    const payload = data as Record<string, unknown>;
+    return {
+      batch: mapBatchRow(payload.batch as Record<string, unknown>),
+      job: mapIngestionJobRow(payload.job as Record<string, unknown>),
+    };
+  }
+
+  async listExtractedDrafts(filter: {
+    readonly sourceDocumentId?: string;
+    readonly batchId?: string;
+    readonly reviewStatus?: string;
+  } = {}): Promise<readonly ExtractedQuestionDraftRecord[]> {
+    const client = this.getClient('List extracted_questions review queue for admin reviewers');
+    let query = client
+      .from('extracted_questions')
+      .select(EXTRACTED_QUESTION_COLUMNS)
+      .order('confidence_score', { ascending: true })
+      .order('question_number', { ascending: true })
+      .limit(200);
+    if (filter.sourceDocumentId) query = query.eq('source_document_id', filter.sourceDocumentId);
+    if (filter.batchId) query = query.eq('batch_id', filter.batchId);
+    if (filter.reviewStatus) query = query.eq('review_status', filter.reviewStatus);
+
+    const { data, error } = await query;
+    if (error) throw mapAdminDbError(error);
+    return ((data ?? []) as unknown as Array<Record<string, unknown>>).map(mapExtractedDraftRow);
+  }
+
+  async findExtractedDraftById(draftId: string): Promise<ExtractedQuestionDraftRecord | null> {
+    const client = this.getClient('Load single extracted_question draft for review');
+    const { data, error } = await client
+      .from('extracted_questions')
+      .select(EXTRACTED_QUESTION_COLUMNS)
+      .eq('id', draftId)
+      .maybeSingle();
+    if (error) throw mapAdminDbError(error);
+    return data ? mapExtractedDraftRow(data as unknown as Record<string, unknown>) : null;
+  }
+
+  async reviewExtractedDraft(input: {
+    readonly draftId: string;
+    readonly actorUserId: string;
+    readonly actorRole: 'admin' | 'content_manager' | 'reviewer';
+    readonly action: 'edit' | 'submit_for_review' | 'approve' | 'reject';
+    readonly nextStatus: ExtractedQuestionDraftRecord['reviewStatus'];
+    readonly preparedBy: string;
+    readonly reviewedBy: string | null;
+    readonly approvedBy: string | null;
+    readonly approvedAt: string | null;
+    readonly reviewNotes: string | null;
+    readonly edits?: Record<string, unknown> | null;
+  }): Promise<ExtractedQuestionDraftRecord> {
+    const client = this.getClient('Apply human review transition on extracted_question draft atomically');
+    const { data, error } = await client.rpc('admin_review_extracted_question_tx', {
+      p_actor_user_id: input.actorUserId,
+      p_actor_role: input.actorRole,
+      p_draft_id: input.draftId,
+      p_action: input.action,
+      p_edits: input.edits ?? null,
+      p_review_notes: input.reviewNotes,
+    });
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(error ?? { message: 'Failed to review extracted draft atomically' });
+    }
+    return mapExtractedDraftRow(row);
+  }
+
+  async promoteApprovedDraftToBank(input: {
+    readonly actorUserId: string;
+    readonly actorRole: 'admin' | 'reviewer';
+    readonly draftId: string;
+    readonly subjectId: string;
+    readonly sectionId: string;
+    readonly topicLabel?: string | null;
+    readonly difficulty?: QuestionDifficulty | null;
+  }): Promise<QuestionVersionRecord> {
+    const client = this.getClient(
+      'Promote four-eyes approved draft into draft Question Bank version (no auto-publish)'
+    );
+    const { data, error } = await client.rpc('admin_promote_extracted_question_tx', {
+      p_actor_user_id: input.actorUserId,
+      p_actor_role: input.actorRole,
+      p_draft_id: input.draftId,
+      p_subject_id: input.subjectId,
+      p_section_id: input.sectionId,
+      p_topic_label: input.topicLabel ?? null,
+      p_difficulty: input.difficulty ?? null,
+    });
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(error ?? { message: 'Failed to promote extracted draft atomically' });
+    }
+    const hydrated = await hydrateQuestionVersionRows(client, [row]);
+    return hydrated[0]!;
+  }
+}
+
 export function createAdminAuthService(): AdminAuthService {
   return new AdminAuthService(new SupabaseAdminAuthRepository());
 }
@@ -1135,5 +1677,12 @@ export function createAdminHistoricalPaperService(
 ): AdminHistoricalPaperService {
   return new AdminHistoricalPaperService(
     new SupabaseAdminHistoricalPaperRepository(actorUserId)
+  );
+}
+
+export function createAdminIngestionService(actorUserId: string): AdminIngestionService {
+  return new AdminIngestionService(
+    new SupabaseAdminIngestionRepository(actorUserId),
+    new SupabaseIngestionStorageAdapter(actorUserId)
   );
 }

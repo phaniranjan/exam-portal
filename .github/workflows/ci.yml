@@ -45,6 +45,26 @@ jobs:
         run: |
           node -e "const fs=require('node:fs'); const cfg=fs.readFileSync('next.config.ts','utf8'); if(!cfg.includes(\"@node-rs/argon2\")) throw new Error('Missing serverExternalPackages'); const {hash,verify}=require('@node-rs/argon2'); hash('482915',{algorithm:2,memoryCost:19456,timeCost:2,parallelism:1,outputLen:32}).then(h=>verify(h,'482915')).then(ok=>{if(!ok)process.exit(1); console.log('Argon2id native runtime verified');});"
 
+  python-ingestion-worker:
+    name: Python Ingestion Worker Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python ingestion dependencies
+        run: python -m pip install --upgrade pip && pip install -r ingestion/requirements.txt
+
+      - name: Run Python worker pytest suite
+        working-directory: ingestion
+        run: pytest -v
+
   postgres-migration-test:
     name: PostgreSQL Migration & RLS Integration
     runs-on: ubuntu-latest
@@ -106,9 +126,12 @@ jobs:
             -f supabase/migrations/011_question_authoring_and_versioning.sql \
             -f tests/db/migration_011_postgres_integration.sql \
             -f supabase/migrations/012_historical_paper_management.sql \
-            -f tests/db/migration_012_postgres_integration.sql
+            -f tests/db/migration_012_postgres_integration.sql \
+            -f supabase/migrations/013_pdf_ingestion_pipeline.sql \
+            -f tests/db/migration_013_postgres_integration.sql
           bash tests/db/test_migration_007_session_rotation_race.sh
           bash tests/db/test_migration_012_publish_locks.sh
+          bash tests/db/test_migration_013_queue_locks.sh
 
           set +e
           stderr_output=$(psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
@@ -185,6 +208,14 @@ jobs:
             exit 1
           fi
 
+          psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+            -c "INSERT INTO public.profiles (id, account_type, auth_provider, external_subject_id, display_name, account_status) VALUES ('44444444-4444-4444-4444-444444440010', 'staff', 'supabase_auth', 'sub-guard-010', 'Guard Staff', 'active') ON CONFLICT (id) DO NOTHING; INSERT INTO public.admin_audit_logs (actor_user_id, actor_role, action, target_type, target_id, metadata_json) VALUES ('44444444-4444-4444-4444-444444440010', 'admin', 'INGESTION_DOCUMENT_REGISTERED', 'source_document', 'guard-013', '{}'::jsonb);"
+          if psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+            -f supabase/rollbacks/013_pdf_ingestion_pipeline_rollback.sql; then
+            echo "Rollback 013 should have refused because ingestion audit/queue data exists"
+            exit 1
+          fi
+
           psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 \
             -c "CREATE DATABASE exam_portal_lifecycle_guard_test;"
           psql -h 127.0.0.1 -U postgres -d exam_portal_lifecycle_guard_test -v ON_ERROR_STOP=1 \
@@ -237,4 +268,7 @@ jobs:
             -f supabase/migrations/011_question_authoring_and_versioning.sql \
             -f supabase/migrations/012_historical_paper_management.sql \
             -f supabase/rollbacks/012_historical_paper_management_rollback.sql \
-            -f supabase/migrations/012_historical_paper_management.sql
+            -f supabase/migrations/012_historical_paper_management.sql \
+            -f supabase/migrations/013_pdf_ingestion_pipeline.sql \
+            -f supabase/rollbacks/013_pdf_ingestion_pipeline_rollback.sql \
+            -f supabase/migrations/013_pdf_ingestion_pipeline.sql
