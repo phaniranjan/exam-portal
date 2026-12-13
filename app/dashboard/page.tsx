@@ -10,12 +10,14 @@ import {
 import { isServiceRoleConfigured, isSupabaseServerConfigured } from '@/lib/supabaseServer';
 import { assertSafeStudentPayload } from '@/src/application/dto/serverAssertions';
 import type { StudentDashboardDto } from '@/src/application/dto/studentDashboard';
+import type { StudentSubjectAnalyticsDto } from '@/src/application/dto/studentSubjectAnalytics';
 import {
   StudentAuthForbiddenError,
   StudentPinResetRequiredError,
   StudentSessionInvalidError,
 } from '@/src/application/services/studentAuthService';
 import { createStudentDashboardService } from '@/src/infrastructure/supabase/studentDashboardRepository';
+import { createStudentSubjectAnalyticsServiceForUser } from '@/src/infrastructure/supabase/studentSubjectAnalyticsRepository';
 
 async function StudentDashboardLoader() {
   const cookieStore = await cookies();
@@ -40,6 +42,8 @@ async function StudentDashboardLoader() {
   }
 
   let dashboard: StudentDashboardDto | null = null;
+  let subjectAnalytics: StudentSubjectAnalyticsDto | null = null;
+  let subjectAnalyticsError: string | null = null;
   let shouldRedirectToLogin = false;
   let forbiddenMessage: string | null = null;
   let unavailableMessage: string | null = null;
@@ -51,11 +55,26 @@ async function StudentDashboardLoader() {
       },
     });
     const actor = await authenticateStudentRequest(req);
-    const loaded = await createStudentDashboardService().getDashboard({
-      expiresAt: actor.expiresAt,
-      student: actor.student,
-    });
+    const [loaded, analyticsOutcome] = await Promise.all([
+      createStudentDashboardService().getDashboard({
+        expiresAt: actor.expiresAt,
+        student: actor.student,
+      }),
+      createStudentSubjectAnalyticsServiceForUser(actor.student.id)
+        .getSubjectAnalytics(actor.student)
+        .then((data) => ({ ok: true as const, data }))
+        .catch(() => ({
+          ok: false as const,
+          error: 'We could not load subject-wise analytics right now.',
+        })),
+    ]);
     assertSafeStudentPayload(loaded);
+    if (analyticsOutcome.ok) {
+      assertSafeStudentPayload(analyticsOutcome.data);
+      subjectAnalytics = analyticsOutcome.data;
+    } else {
+      subjectAnalyticsError = analyticsOutcome.error;
+    }
     dashboard = loaded;
   } catch (err) {
     if (err instanceof StudentSessionInvalidError) {
@@ -102,7 +121,13 @@ async function StudentDashboardLoader() {
     );
   }
 
-  return <StudentDashboardClient initialDashboard={dashboard} />;
+  return (
+    <StudentDashboardClient
+      initialDashboard={dashboard}
+      initialSubjectAnalytics={subjectAnalytics}
+      initialSubjectAnalyticsError={subjectAnalyticsError}
+    />
+  );
 }
 
 export default function StudentDashboardPage() {
