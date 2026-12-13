@@ -187,6 +187,21 @@ BEGIN
         RAISE EXCEPTION 'Expected anon list_published_mock_summaries() to exclude hidden/draft/empty mocks, got %', v_count;
       END IF;
 
+      SELECT COUNT(*) INTO v_count FROM public.test_paper_questions WHERE paper_id = v_hidden_mock_id;
+      IF v_count <> 0 THEN
+        RAISE EXCEPTION 'Expected anon test_paper_questions RLS to exclude hidden mock, got %', v_count;
+      END IF;
+
+      SELECT COUNT(*) INTO v_count FROM public.list_published_paper_summaries() WHERE id = 'b0000000-0000-0000-0000-000000000001';
+      IF v_count <> 1 THEN
+        RAISE EXCEPTION 'Expected anon list_published_paper_summaries() to keep historical paper visible after 015, got %', v_count;
+      END IF;
+
+      SELECT COUNT(*) INTO v_count FROM public.list_published_paper_summaries() WHERE id = v_hidden_mock_id;
+      IF v_count <> 0 THEN
+        RAISE EXCEPTION 'Expected anon list_published_paper_summaries() to exclude hidden mock, got %', v_count;
+      END IF;
+
       RESET ROLE;
 
       SET LOCAL ROLE authenticated;
@@ -196,9 +211,34 @@ BEGIN
         RAISE EXCEPTION 'Expected authenticated direct SELECT on hidden test_papers row to return 0 via RLS, got %', v_count;
       END IF;
 
+      SELECT COUNT(*) INTO v_count FROM public.test_papers WHERE id = 'b0000000-0000-0000-0000-000000000001';
+      IF v_count <> 1 THEN
+        RAISE EXCEPTION 'Expected historical visible test_papers row to stay readable by authenticated, got %', v_count;
+      END IF;
+
+      SELECT COUNT(*) INTO v_count FROM public.test_paper_questions WHERE paper_id = v_hidden_mock_id;
+      IF v_count <> 0 THEN
+        RAISE EXCEPTION 'Expected authenticated test_paper_questions RLS to exclude hidden mock, got %', v_count;
+      END IF;
+
       SELECT COUNT(*) INTO v_count FROM public.list_published_mock_summaries() WHERE id = v_visible_mock_id;
       IF v_count <> 1 THEN
         RAISE EXCEPTION 'Expected authenticated list_published_mock_summaries() to include visible mock, got %', v_count;
+      END IF;
+
+      SELECT COUNT(*) INTO v_count FROM public.list_published_mock_summaries() WHERE id IN (v_hidden_mock_id, v_draft_mock_id, v_empty_mock_id, 'b0000000-0000-0000-0000-000000000001');
+      IF v_count <> 0 THEN
+        RAISE EXCEPTION 'Expected authenticated list_published_mock_summaries() to exclude hidden/draft/empty/historical rows, got %', v_count;
+      END IF;
+
+      SELECT COUNT(*) INTO v_count FROM public.list_published_paper_summaries() WHERE id = 'b0000000-0000-0000-0000-000000000001';
+      IF v_count <> 1 THEN
+        RAISE EXCEPTION 'Expected authenticated list_published_paper_summaries() to keep historical paper visible after 015, got %', v_count;
+      END IF;
+
+      SELECT COUNT(*) INTO v_count FROM public.list_published_paper_summaries() WHERE id = v_hidden_mock_id;
+      IF v_count <> 0 THEN
+        RAISE EXCEPTION 'Expected authenticated list_published_paper_summaries() to exclude hidden mock, got %', v_count;
       END IF;
 
       RESET ROLE;

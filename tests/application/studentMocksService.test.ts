@@ -366,4 +366,99 @@ describe('Phase 3.2.1 StudentMocksService (TDD)', () => {
       })
     ).rejects.toBeInstanceOf(StudentAuthForbiddenError);
   });
+
+  it('computes bestPercentage and latestResult independently across multiple evaluated attempts and keeps expired-only IN_PROGRESS non-resumable', async () => {
+    const attempts: StudentMockAttemptSummaryRecord[] = [
+      // Older highest-scoring attempt on mock-c6-en
+      {
+        id: 'att-eval-older-best',
+        userId: 'stu-c6-1',
+        paperId: 'mock-c6-en',
+        status: 'EVALUATED',
+        startedAt: '2026-12-11T08:00:00.000Z',
+        expiresAt: '2026-12-11T10:30:00.000Z',
+        submittedAt: '2026-12-11T10:15:00.000Z',
+        evaluatedAt: '2026-12-11T10:15:01.000Z',
+        responses: { q1: 'A' },
+        lastSyncVersion: 5,
+      },
+      // Newer lower-scoring attempt on mock-c6-en
+      {
+        id: 'att-eval-newer-lower',
+        userId: 'stu-c6-1',
+        paperId: 'mock-c6-en',
+        status: 'EVALUATED',
+        startedAt: '2026-12-12T08:00:00.000Z',
+        expiresAt: '2026-12-12T10:30:00.000Z',
+        submittedAt: '2026-12-12T10:10:00.000Z',
+        evaluatedAt: '2026-12-12T10:10:01.000Z',
+        responses: { q1: 'B' },
+        lastSyncVersion: 4,
+      },
+      // Expired-only IN_PROGRESS attempt on mock-c6-hi -> not resumable
+      {
+        id: 'att-c6-hi-expired',
+        userId: 'stu-c6-1',
+        paperId: 'mock-c6-hi',
+        status: 'IN_PROGRESS',
+        startedAt: '2026-12-13T09:00:00.000Z',
+        expiresAt: '2026-12-13T11:00:00.000Z',
+        submittedAt: null,
+        evaluatedAt: null,
+        responses: { q1: 'A' },
+        lastSyncVersion: 1,
+      },
+    ];
+
+    const evaluations: StudentMockEvaluationSummaryRecord[] = [
+      {
+        id: 'eval-best',
+        attemptId: 'att-eval-older-best',
+        totalScore: 276,
+        maxScore: 300,
+        percentage: 92,
+        accuracy: 94,
+        evaluatedAt: '2026-12-11T10:15:01.000Z',
+      },
+      {
+        id: 'eval-latest',
+        attemptId: 'att-eval-newer-lower',
+        totalScore: 228,
+        maxScore: 300,
+        percentage: 76,
+        accuracy: 80,
+        evaluatedAt: '2026-12-12T10:10:01.000Z',
+      },
+    ];
+
+    const service = new StudentMocksService(
+      createRepo(attempts, evaluations),
+      () => '2026-12-13T12:00:00.000Z'
+    );
+
+    const dto = await service.listMocks({
+      expiresAt: '2026-12-13T14:00:00.000Z',
+      student: makeStudent(),
+    });
+
+    const multiAttemptMock = dto.mocks.find((m) => m.id === 'mock-c6-en');
+    expect(multiAttemptMock?.attemptState).toBe('completed');
+    expect(multiAttemptMock?.completedAttemptCount).toBe(2);
+    expect(multiAttemptMock?.bestPercentage).toBe(92);
+    expect(multiAttemptMock?.latestResult).toEqual({
+      attemptId: 'att-eval-newer-lower',
+      evaluationId: 'eval-latest',
+      totalScore: 228,
+      maxScore: 300,
+      percentage: 76,
+      accuracy: 80,
+      submittedAt: '2026-12-12T10:10:00.000Z',
+      evaluatedAt: '2026-12-12T10:10:01.000Z',
+    });
+
+    const expiredOnlyMock = dto.mocks.find((m) => m.id === 'mock-c6-hi');
+    expect(expiredOnlyMock?.activeAttempt).toBeNull();
+    expect(expiredOnlyMock?.attemptState).toBe('not_started');
+    expect(expiredOnlyMock?.completedAttemptCount).toBe(0);
+  });
 });
