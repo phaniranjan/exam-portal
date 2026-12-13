@@ -5,6 +5,7 @@ import {
   type CurriculumSubjectCandidateSummary,
   type LearningPlanExamRecord,
   type LearningPlanPaperActionRecord,
+  type LearningPlanPracticeSubjectSummary,
   type StudentLearningPlanRepository,
 } from '@/src/application/services/studentLearningPlanService';
 import { createStudentSubjectAnalyticsServiceForUser } from '@/src/infrastructure/supabase/studentSubjectAnalyticsRepository';
@@ -140,6 +141,46 @@ export class SupabaseStudentLearningPlanRepository implements StudentLearningPla
       });
     }
     return mapped;
+  }
+
+  async listCompletedPracticeSummary(query: {
+    studentUserId: string;
+    examSlug: string;
+    targetClass: 6 | 9;
+  }): Promise<readonly LearningPlanPracticeSubjectSummary[]> {
+    if (query.studentUserId.trim() !== this.normalizedActorUserId) {
+      throw new AttemptOwnershipError(
+        'Authenticated repository actor cannot read learning plan practice summary for another student.'
+      );
+    }
+
+    const supabase = createPrivilegedServiceRoleClient({
+      authorizedBy: 'authenticated_owner',
+      reason: 'Read evaluated subject practice session aggregates for learning plan priority updates',
+      actorId: this.normalizedActorUserId,
+    });
+
+    const { data, error } = await supabase.rpc('get_student_learning_plan_practice_summary', {
+      p_student_user_id: this.normalizedActorUserId,
+      p_exam_slug: query.examSlug,
+      p_target_class: query.targetClass,
+    });
+
+    if (error) {
+      throw new Error(`Failed to fetch learning plan practice summary: ${error.message}`);
+    }
+
+    return ((data ?? []) as unknown as Array<Record<string, unknown>>).map((row) => ({
+      subjectId: String(row.subject_id),
+      completedSessionsCount: Number(row.completed_sessions_count ?? 0),
+      answeredQuestions: Number(row.answered_questions ?? 0),
+      correctCount: Number(row.correct_count ?? 0),
+      incorrectCount: Number(row.incorrect_count ?? 0),
+      unansweredCount: Number(row.unanswered_count ?? 0),
+      marksObtained: Number(row.marks_obtained ?? 0),
+      totalMarksAvailable: Number(row.total_marks_available ?? 0),
+      scorePercentageSum: Number(row.score_percentage_sum ?? 0),
+    }));
   }
 }
 

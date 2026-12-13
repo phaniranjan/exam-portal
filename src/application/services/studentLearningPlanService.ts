@@ -17,7 +17,7 @@ import {
 } from '@/src/application/services/studentSubjectAnalyticsService';
 
 export const LEARNING_PLAN_FRESHNESS_BASIS =
-  'Questions in published subject pool not present in the student’s persisted evaluated attempt history (attempt_evaluation_items); browser-only /practice scratchpads are excluded.';
+  'Questions in published subject pool not present in the student’s persisted evaluated history (attempt_evaluation_items and student_practice_session_items); browser-only /practice scratchpads are excluded.';
 
 const EXAM_SLUG_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/i;
 const MAX_PAPER_ACTIONS_PER_SUBJECT = 3;
@@ -69,6 +69,18 @@ export interface LearningPlanPaperActionRecord {
   readonly durationMinutes: number;
 }
 
+export interface LearningPlanPracticeSubjectSummary {
+  readonly subjectId: string;
+  readonly completedSessionsCount: number;
+  readonly answeredQuestions: number;
+  readonly correctCount: number;
+  readonly incorrectCount: number;
+  readonly unansweredCount: number;
+  readonly marksObtained: number;
+  readonly totalMarksAvailable: number;
+  readonly scorePercentageSum: number;
+}
+
 export interface StudentLearningPlanRepository {
   getExamBySlug(examSlug: string): Promise<LearningPlanExamRecord | null>;
   listActiveCurriculumSubjectAvailability(query: {
@@ -80,6 +92,11 @@ export interface StudentLearningPlanRepository {
     examSlug: string;
     targetClass: 6 | 9;
   }): Promise<readonly LearningPlanPaperActionRecord[]>;
+  listCompletedPracticeSummary?(query: {
+    studentUserId: string;
+    examSlug: string;
+    targetClass: 6 | 9;
+  }): Promise<readonly LearningPlanPracticeSubjectSummary[]>;
 }
 
 export interface SubjectAnalyticsReader {
@@ -186,6 +203,7 @@ export function buildStudentLearningPlanPriorities(input: {
   readonly curriculumSubjects: readonly CurriculumSubjectCandidateSummary[];
   readonly subjectAnalytics: StudentSubjectAnalyticsDto;
   readonly paperActions: readonly LearningPlanPaperActionRecord[];
+  readonly practiceSummaries?: readonly LearningPlanPracticeSubjectSummary[];
   readonly nowIso: string;
 }): StudentLearningPlanPrioritiesDto {
   const analyticsBySubjectId = new Map<
@@ -200,6 +218,13 @@ export function buildStudentLearningPlanPriorities(input: {
       continue;
     }
     analyticsBySubjectId.set(subj.subjectId, subj);
+  }
+
+  const practiceBySubjectId = new Map<string, LearningPlanPracticeSubjectSummary>();
+  for (const p of input.practiceSummaries ?? []) {
+    if (p.completedSessionsCount > 0) {
+      practiceBySubjectId.set(p.subjectId, p);
+    }
   }
 
   const actionsBySubjectId = new Map<string, LearningPlanPaperActionRecord[]>();
@@ -220,11 +245,46 @@ export function buildStudentLearningPlanPriorities(input: {
 
   for (const curriculum of input.curriculumSubjects) {
     const stats = analyticsBySubjectId.get(curriculum.subjectId);
+    const practice = practiceBySubjectId.get(curriculum.subjectId);
     const eligibleCount = Math.max(0, Math.floor(curriculum.eligiblePublishedQuestionsCount));
     const freshCount = Math.max(
       0,
       Math.min(eligibleCount, Math.floor(curriculum.freshQuestionsCount))
     );
+
+    const mockCompleted = stats?.completedAttemptsCount ?? 0;
+    const practiceCompleted = practice?.completedSessionsCount ?? 0;
+    const combinedCompleted = mockCompleted + practiceCompleted;
+
+    const mockTotalQ = stats?.totalQuestions ?? 0;
+    const practiceTotalQ =
+      (practice?.correctCount ?? 0) +
+      (practice?.incorrectCount ?? 0) +
+      (practice?.unansweredCount ?? 0);
+    const combinedTotalQ = mockTotalQ + practiceTotalQ;
+
+    const mockAnswered = stats?.answeredQuestions ?? 0;
+    const practiceAnswered = practice?.answeredQuestions ?? 0;
+    const combinedAnswered = mockAnswered + practiceAnswered;
+
+    const combinedCorrect = (stats?.correctCount ?? 0) + (practice?.correctCount ?? 0);
+    const combinedAccuracy =
+      practiceCompleted <= 0
+        ? (stats?.accuracyPercentage ?? 0)
+        : combinedAnswered > 0
+          ? Math.round((combinedCorrect / combinedAnswered) * 10000) / 100
+          : 0;
+    const combinedAvgScore =
+      practiceCompleted <= 0
+        ? (stats?.averageScorePercentage ?? 0)
+        : mockCompleted <= 0
+          ? Math.round((practice!.scorePercentageSum / practiceCompleted) * 100) / 100
+          : Math.round(
+              ((mockCompleted * (stats?.averageScorePercentage ?? 0) +
+                practice!.scorePercentageSum) /
+                combinedCompleted) *
+                100
+            ) / 100;
 
     const rawActions = actionsBySubjectId.get(curriculum.subjectId) ?? [];
     const seenActionKeys = new Set<string>();
@@ -250,7 +310,7 @@ export function buildStudentLearningPlanPriorities(input: {
     let hasBaseline: boolean;
     let evidence: LearningPlanSubjectEvidenceDto | null;
 
-    if (!stats || stats.completedAttemptsCount <= 0) {
+    if (combinedCompleted <= 0) {
       status = 'INSUFFICIENT_DATA';
       recommendationCode = 'NO_BASELINE';
       recommendationLabel = 'No baseline yet';
@@ -265,18 +325,18 @@ export function buildStudentLearningPlanPriorities(input: {
     } else {
       const weakAssessment = evaluateWeakSubjectStatus({
         subjectId: curriculum.subjectId,
-        completedAttemptsCount: stats.completedAttemptsCount,
-        totalQuestions: stats.totalQuestions,
-        answeredQuestions: stats.answeredQuestions,
-        accuracyPercentage: stats.accuracyPercentage,
-        averageScorePercentage: stats.averageScorePercentage,
+        completedAttemptsCount: combinedCompleted,
+        totalQuestions: combinedTotalQ,
+        answeredQuestions: combinedAnswered,
+        accuracyPercentage: combinedAccuracy,
+        averageScorePercentage: combinedAvgScore,
       });
 
       evidence = {
-        completedAttempts: stats.completedAttemptsCount,
-        answeredQuestions: stats.answeredQuestions,
-        accuracyPercentage: stats.accuracyPercentage,
-        scorePercentage: stats.averageScorePercentage,
+        completedAttempts: combinedCompleted,
+        answeredQuestions: combinedAnswered,
+        accuracyPercentage: combinedAccuracy,
+        scorePercentage: combinedAvgScore,
       };
 
       if (weakAssessment.status === 'needs_improvement') {
@@ -287,7 +347,7 @@ export function buildStudentLearningPlanPriorities(input: {
         needsAttentionCount += 1;
         const baseReason =
           weakAssessment.reason ??
-          `Accuracy (${stats.accuracyPercentage}%) or average score (${stats.averageScorePercentage}%) is below target thresholds.`;
+          `Accuracy (${combinedAccuracy}%) or average score (${combinedAvgScore}%) is below target thresholds.`;
         reason =
           eligibleCount > 0
             ? baseReason
@@ -298,14 +358,14 @@ export function buildStudentLearningPlanPriorities(input: {
         recommendationLabel = 'On track';
         hasBaseline = true;
         onTrackCount += 1;
-        reason = `Accuracy (${stats.accuracyPercentage}%) and average score (${stats.averageScorePercentage}%) meet target readiness thresholds (accuracy ${WEAK_SUBJECT_THRESHOLDS.accuracyThreshold}%+, score ${WEAK_SUBJECT_THRESHOLDS.scorePercentageThreshold}%+).`;
+        reason = `Accuracy (${combinedAccuracy}%) and average score (${combinedAvgScore}%) meet target readiness thresholds (accuracy ${WEAK_SUBJECT_THRESHOLDS.accuracyThreshold}%+, score ${WEAK_SUBJECT_THRESHOLDS.scorePercentageThreshold}%+).`;
       } else {
         status = 'INSUFFICIENT_DATA';
         recommendationCode = 'INSUFFICIENT_EVIDENCE';
         recommendationLabel = 'Insufficient data';
         hasBaseline = false;
         insufficientDataCount += 1;
-        reason = `Completed ${stats.completedAttemptsCount} ${stats.completedAttemptsCount === 1 ? 'attempt' : 'attempts'} with ${stats.answeredQuestions} answered ${stats.answeredQuestions === 1 ? 'question' : 'questions'}; at least ${WEAK_SUBJECT_THRESHOLDS.minCompletedAttempts} completed attempts and ${WEAK_SUBJECT_THRESHOLDS.minAnsweredQuestions} answered questions (excluding skipped items) are required before classification.`;
+        reason = `Completed ${combinedCompleted} ${combinedCompleted === 1 ? 'attempt' : 'attempts'} with ${combinedAnswered} answered ${combinedAnswered === 1 ? 'question' : 'questions'}; at least ${WEAK_SUBJECT_THRESHOLDS.minCompletedAttempts} completed attempts and ${WEAK_SUBJECT_THRESHOLDS.minAnsweredQuestions} answered questions (excluding skipped items) are required before classification.`;
       }
     }
 
@@ -424,7 +484,7 @@ export class StudentLearningPlanService {
       );
     }
 
-    const [curriculumSubjects, subjectAnalytics, paperActions] = await Promise.all([
+    const [curriculumSubjects, subjectAnalytics, paperActions, practiceSummaries] = await Promise.all([
       this.repo.listActiveCurriculumSubjectAvailability({
         studentUserId: student.id,
         examSlug: exam.slug,
@@ -438,6 +498,13 @@ export class StudentLearningPlanService {
         examSlug: exam.slug,
         targetClass: effectiveClass,
       }),
+      this.repo.listCompletedPracticeSummary
+        ? this.repo.listCompletedPracticeSummary({
+            studentUserId: student.id,
+            examSlug: exam.slug,
+            targetClass: effectiveClass,
+          })
+        : Promise.resolve([]),
     ]);
 
     return buildStudentLearningPlanPriorities({
@@ -447,6 +514,7 @@ export class StudentLearningPlanService {
       curriculumSubjects,
       subjectAnalytics,
       paperActions,
+      practiceSummaries,
       nowIso: this.nowProvider(),
     });
   }

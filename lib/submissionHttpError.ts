@@ -28,6 +28,13 @@ import {
   InvalidAttemptTransitionError,
   SessionConflictError,
 } from '@/src/domain/attempts';
+import {
+  InvalidPracticeSessionInputError,
+  PracticeSessionConflictError,
+  PracticeSessionExamClassMismatchError,
+  PracticeSessionExpiredError,
+  PracticeSessionNotFoundError,
+} from '@/src/application/services/studentPracticeSessionService';
 import { InvalidResponseError } from '@/src/domain/assessment';
 
 export function toSubmissionErrorResponse(err: unknown): NextResponse {
@@ -49,7 +56,8 @@ export function toSubmissionErrorResponse(err: unknown): NextResponse {
   if (
     err instanceof PaperNotFoundError ||
     err instanceof AttemptNotFoundError ||
-    err instanceof BookmarkTargetNotFoundError
+    err instanceof BookmarkTargetNotFoundError ||
+    err instanceof PracticeSessionNotFoundError
   ) {
     return NextResponse.json({ error: err.message }, { status: 404 });
   }
@@ -58,7 +66,8 @@ export function toSubmissionErrorResponse(err: unknown): NextResponse {
     err instanceof SyncVersionConflictError ||
     err instanceof IdempotencyConflictError ||
     err instanceof AttemptAlreadyEvaluatedError ||
-    err instanceof AttemptNotEvaluatedError
+    err instanceof AttemptNotEvaluatedError ||
+    err instanceof PracticeSessionConflictError
   ) {
     return NextResponse.json({ error: err.message }, { status: 409 });
   }
@@ -66,11 +75,17 @@ export function toSubmissionErrorResponse(err: unknown): NextResponse {
     err instanceof InvalidSubmissionInputError ||
     err instanceof InvalidAttemptInputError ||
     err instanceof InvalidResponseError ||
-    err instanceof InvalidBookmarkInputError
+    err instanceof InvalidBookmarkInputError ||
+    err instanceof InvalidPracticeSessionInputError
   ) {
     return NextResponse.json({ error: err.message }, { status: 400 });
   }
-  if (err instanceof InvalidAttemptTransitionError || err instanceof AttemptExpiredError) {
+  if (
+    err instanceof InvalidAttemptTransitionError ||
+    err instanceof AttemptExpiredError ||
+    err instanceof PracticeSessionExpiredError ||
+    err instanceof PracticeSessionExamClassMismatchError
+  ) {
     return NextResponse.json({ error: err.message }, { status: 422 });
   }
 
