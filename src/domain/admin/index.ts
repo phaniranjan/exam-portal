@@ -25,6 +25,10 @@ export type AdminCapability =
   | 'manage_exams'
   | 'manage_taxonomy'
   | 'author_questions'
+  | 'manage_historical_papers'
+  | 'review_historical_paper_decision'
+  | 'publish_historical_paper'
+  | 'archive_historical_paper'
   | 'submit_question_for_review'
   | 'return_question_to_draft'
   | 'review_question_decision'
@@ -185,6 +189,10 @@ const CAPABILITY_ROLE_MATRIX: Record<AdminCapability, readonly StaffRole[]> = {
   manage_exams: ['admin'],
   manage_taxonomy: ['admin', 'content_manager'],
   author_questions: ['admin', 'content_manager'],
+  manage_historical_papers: ['admin', 'content_manager'],
+  review_historical_paper_decision: ['admin', 'reviewer'],
+  publish_historical_paper: ['admin', 'reviewer'],
+  archive_historical_paper: ['admin'],
   submit_question_for_review: ['admin', 'content_manager'],
   return_question_to_draft: ['admin', 'content_manager'],
   review_question_decision: ['admin', 'reviewer'],
@@ -738,5 +746,571 @@ export function computeNextQuestionVersionNumber(
   return {
     latestVersionNumber,
     nextVersionNumber: latestVersionNumber + 1,
+  };
+}
+
+export type PaperOrigin =
+  | 'HISTORICAL_OFFICIAL'
+  | 'GENERATED_MOCK'
+  | 'CURATED_CUSTOM'
+  | 'ADMIN_PREVIEW';
+
+export type PaperLifecycleStatus =
+  | 'draft'
+  | 'in_review'
+  | 'approved'
+  | 'published'
+  | 'rejected'
+  | 'archived';
+
+export type PaperLifecycleAction =
+  | 'submit_for_review'
+  | 'approve'
+  | 'reject'
+  | 'return_to_draft'
+  | 'publish'
+  | 'archive';
+
+export type PaperLanguageCode = 'en' | 'hi' | 'bilingual_en_hi';
+export type OriginProvenanceType = 'OFFICIAL_ARCHIVE' | 'SEED_IMPORT' | 'ADMIN_CURATED';
+
+const VALID_PAPER_LANGUAGES: readonly PaperLanguageCode[] = ['en', 'hi', 'bilingual_en_hi'];
+const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
+
+export interface HistoricalPaperRecord {
+  readonly id: string;
+  readonly examId: string;
+  readonly examSlug: string | null;
+  readonly examName: string | null;
+  readonly targetClass: 6 | 9;
+  readonly title: string;
+  readonly year: number;
+  readonly sessionLabel: string | null;
+  readonly paperSetCode: string | null;
+  readonly languageCode: PaperLanguageCode;
+  readonly officialSource: string | null;
+  readonly officialSourceUrl: string | null;
+  readonly provenanceNotes: string | null;
+  readonly sourceChecksumSha256: string | null;
+  readonly originProvenanceType: OriginProvenanceType;
+  readonly paperOrigin: PaperOrigin;
+  readonly durationMinutes: number;
+  readonly totalMarks: number;
+  readonly sections: readonly string[];
+  readonly lifecycleStatus: PaperLifecycleStatus;
+  readonly isPublished: boolean;
+  readonly preparedBy: string | null;
+  readonly reviewedBy: string | null;
+  readonly approvedBy: string | null;
+  readonly publishedBy: string | null;
+  readonly archivedBy: string | null;
+  readonly reviewNotes: string | null;
+  readonly submittedForReviewAt: string | null;
+  readonly approvedAt: string | null;
+  readonly publishedAt: string | null;
+  readonly archivedAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly questionCount: number;
+}
+
+export interface HistoricalPaperQuestionProvenance {
+  readonly questionId: string;
+  readonly latestVersionId: string;
+  readonly questionNumber: number;
+  readonly sectionName: string;
+  readonly questionText: string;
+  readonly originSource: QuestionOriginSource;
+  readonly originYear: number | null;
+  readonly lifecycleStatus: QuestionLifecycleStatus;
+  readonly versionNumber: number;
+}
+
+export interface HistoricalPaperInput {
+  readonly examId: string;
+  readonly targetClass: number;
+  readonly title: string;
+  readonly year: number;
+  readonly sessionLabel?: string | null;
+  readonly paperSetCode?: string | null;
+  readonly languageCode: string;
+  readonly officialSource?: string | null;
+  readonly officialSourceUrl?: string | null;
+  readonly provenanceNotes?: string | null;
+  readonly sourceChecksumSha256?: string | null;
+  readonly durationMinutes: number;
+  readonly totalMarks: number;
+  readonly sections: readonly string[];
+}
+
+export interface NormalizedHistoricalPaperInput {
+  readonly examId: string;
+  readonly targetClass: 6 | 9;
+  readonly title: string;
+  readonly year: number;
+  readonly sessionLabel: string | null;
+  readonly paperSetCode: string | null;
+  readonly languageCode: PaperLanguageCode;
+  readonly officialSource: string | null;
+  readonly officialSourceUrl: string | null;
+  readonly provenanceNotes: string | null;
+  readonly sourceChecksumSha256: string | null;
+  readonly durationMinutes: number;
+  readonly totalMarks: number;
+  readonly sections: readonly string[];
+}
+
+function validateSafeHttpUrl(raw: string | null | undefined, label: string): string | null {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) return null;
+  if (trimmed.length > 500 || /\s/.test(trimmed)) {
+    throw new InvalidAdminInputError(`${label} must be a compact URL without whitespace.`);
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('https://') || lower.startsWith('http://')) {
+    return trimmed;
+  }
+  throw new InvalidAdminInputError(`${label} must begin with https:// or http://.`);
+}
+
+export function validateAndNormalizeHistoricalPaperInput(
+  input: HistoricalPaperInput
+): NormalizedHistoricalPaperInput {
+  const examId = input.examId?.trim() ?? '';
+  if (!examId) throw new InvalidAdminInputError('examId is required.');
+
+  if (input.targetClass !== 6 && input.targetClass !== 9) {
+    throw new InvalidAdminInputError('targetClass must be 6 or 9.');
+  }
+
+  const title = input.title?.trim() ?? '';
+  if (title.length < 5 || title.length > 180) {
+    throw new InvalidAdminInputError('title must be between 5 and 180 characters.');
+  }
+
+  if (!Number.isInteger(input.year) || input.year < 1990 || input.year > 2100) {
+    throw new InvalidAdminInputError('year must be an integer between 1990 and 2100.');
+  }
+
+  const sessionLabel = input.sessionLabel?.trim() || null;
+  if (sessionLabel && sessionLabel.length > 80) {
+    throw new InvalidAdminInputError('sessionLabel must not exceed 80 characters.');
+  }
+
+  const paperSetCode = input.paperSetCode?.trim() || null;
+  if (paperSetCode && paperSetCode.length > 40) {
+    throw new InvalidAdminInputError('paperSetCode must not exceed 40 characters.');
+  }
+
+  const languageCode = input.languageCode?.trim() as PaperLanguageCode;
+  if (!VALID_PAPER_LANGUAGES.includes(languageCode)) {
+    throw new InvalidAdminInputError(
+      `languageCode must be one of: ${VALID_PAPER_LANGUAGES.join(', ')}.`
+    );
+  }
+
+  const officialSource = input.officialSource?.trim() || null;
+  if (officialSource && officialSource.length > 160) {
+    throw new InvalidAdminInputError('officialSource must not exceed 160 characters.');
+  }
+
+  const officialSourceUrl = validateSafeHttpUrl(input.officialSourceUrl, 'officialSourceUrl');
+  const provenanceNotes = input.provenanceNotes?.trim() || null;
+  if (provenanceNotes && provenanceNotes.length > 2000) {
+    throw new InvalidAdminInputError('provenanceNotes must not exceed 2000 characters.');
+  }
+
+  const checksum = input.sourceChecksumSha256?.trim().toLowerCase() || null;
+  if (checksum && !SHA256_HEX_REGEX.test(checksum)) {
+    throw new InvalidAdminInputError('sourceChecksumSha256 must be a valid 64-char hex digest.');
+  }
+
+  if (
+    !Number.isInteger(input.durationMinutes) ||
+    input.durationMinutes < 10 ||
+    input.durationMinutes > 360
+  ) {
+    throw new InvalidAdminInputError('durationMinutes must be an integer between 10 and 360.');
+  }
+
+  if (typeof input.totalMarks !== 'number' || !Number.isFinite(input.totalMarks) || input.totalMarks <= 0 || input.totalMarks > 1000) {
+    throw new InvalidAdminInputError('totalMarks must be a finite positive number up to 1000.');
+  }
+
+  const dedupedSections: string[] = [];
+  const seen = new Set<string>();
+  for (const rawSec of input.sections ?? []) {
+    const trimmed = typeof rawSec === 'string' ? rawSec.trim() : '';
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      dedupedSections.push(trimmed);
+    }
+  }
+  if (dedupedSections.length === 0 || dedupedSections.length > 12) {
+    throw new InvalidAdminInputError('sections must contain between 1 and 12 section names.');
+  }
+
+  return {
+    examId,
+    targetClass: input.targetClass,
+    title,
+    year: input.year,
+    sessionLabel,
+    paperSetCode,
+    languageCode,
+    officialSource,
+    officialSourceUrl,
+    provenanceNotes,
+    sourceChecksumSha256: checksum,
+    durationMinutes: input.durationMinutes,
+    totalMarks: input.totalMarks,
+    sections: dedupedSections,
+  };
+}
+
+export interface TransitionHistoricalPaperInput {
+  readonly paper: HistoricalPaperRecord;
+  readonly action: PaperLifecycleAction;
+  readonly actor: AdminPrincipal;
+  readonly reviewNotes?: string | null;
+  readonly nowIso: string;
+}
+
+export interface TransitionHistoricalPaperResult {
+  readonly paperId: string;
+  readonly action: PaperLifecycleAction;
+  readonly previousStatus: PaperLifecycleStatus;
+  readonly nextStatus: PaperLifecycleStatus;
+  readonly actorRole: StaffRole;
+  readonly reviewedBy: string | null;
+  readonly approvedBy: string | null;
+  readonly publishedBy: string | null;
+  readonly archivedBy: string | null;
+  readonly reviewNotes: string | null;
+  readonly submittedForReviewAt: string | null;
+  readonly approvedAt: string | null;
+  readonly publishedAt: string | null;
+  readonly archivedAt: string | null;
+}
+
+export function transitionHistoricalPaperLifecycle(
+  input: TransitionHistoricalPaperInput
+): TransitionHistoricalPaperResult {
+  const { paper, action, actor, nowIso } = input;
+  const trimmedNotes = input.reviewNotes?.trim() ? input.reviewNotes.trim() : null;
+
+  const capabilityByAction: Record<PaperLifecycleAction, AdminCapability> = {
+    submit_for_review: 'manage_historical_papers',
+    approve: 'review_historical_paper_decision',
+    reject: 'review_historical_paper_decision',
+    return_to_draft: 'manage_historical_papers',
+    publish: 'publish_historical_paper',
+    archive: 'archive_historical_paper',
+  };
+
+  const capability = capabilityByAction[action];
+  assertStaffCapability(actor, capability);
+  const actorRole = pickPrimaryStaffRole(actor, capability);
+
+  const prev = paper.lifecycleStatus;
+  if (prev === 'archived') {
+    throw new InvalidLifecycleTransitionError(
+      'Archived historical papers are terminal and cannot be transitioned.'
+    );
+  }
+
+  if (action === 'submit_for_review' || action === 'approve' || action === 'publish') {
+    if (!paper.officialSource || !paper.officialSource.trim()) {
+      throw new InvalidAdminInputError(
+        'officialSource is required before submitting, approving, or publishing a historical paper.'
+      );
+    }
+    if (paper.sections.length === 0) {
+      throw new InvalidAdminInputError('At least one paper section is required.');
+    }
+  }
+
+  switch (action) {
+    case 'submit_for_review': {
+      if (prev !== 'draft') {
+        throw new InvalidLifecycleTransitionError(
+          `Only draft historical papers can be submitted for review (current: "${prev}").`
+        );
+      }
+      return {
+        paperId: paper.id,
+        action,
+        previousStatus: prev,
+        nextStatus: 'in_review',
+        actorRole,
+        reviewedBy: paper.reviewedBy,
+        approvedBy: null,
+        publishedBy: null,
+        archivedBy: null,
+        reviewNotes: trimmedNotes ?? paper.reviewNotes,
+        submittedForReviewAt: nowIso,
+        approvedAt: null,
+        publishedAt: null,
+        archivedAt: null,
+      };
+    }
+
+    case 'approve': {
+      if (prev !== 'in_review') {
+        throw new InvalidLifecycleTransitionError(
+          `Only in_review historical papers can be approved (current: "${prev}").`
+        );
+      }
+      if (paper.preparedBy && paper.preparedBy === actor.id) {
+        throw new FourEyesViolationError(
+          'The staff member who prepared a historical paper cannot approve it.'
+        );
+      }
+      return {
+        paperId: paper.id,
+        action,
+        previousStatus: prev,
+        nextStatus: 'approved',
+        actorRole,
+        reviewedBy: actor.id,
+        approvedBy: actor.id,
+        publishedBy: null,
+        archivedBy: null,
+        reviewNotes: trimmedNotes ?? paper.reviewNotes,
+        submittedForReviewAt: paper.submittedForReviewAt,
+        approvedAt: nowIso,
+        publishedAt: null,
+        archivedAt: null,
+      };
+    }
+
+    case 'reject': {
+      if (prev !== 'in_review') {
+        throw new InvalidLifecycleTransitionError(
+          `Only in_review historical papers can be rejected (current: "${prev}").`
+        );
+      }
+      if (!trimmedNotes) {
+        throw new InvalidAdminInputError(
+          'Review notes explaining the reason are required when rejecting a historical paper.'
+        );
+      }
+      return {
+        paperId: paper.id,
+        action,
+        previousStatus: prev,
+        nextStatus: 'rejected',
+        actorRole,
+        reviewedBy: actor.id,
+        approvedBy: null,
+        publishedBy: null,
+        archivedBy: null,
+        reviewNotes: trimmedNotes,
+        submittedForReviewAt: paper.submittedForReviewAt,
+        approvedAt: null,
+        publishedAt: null,
+        archivedAt: null,
+      };
+    }
+
+    case 'return_to_draft': {
+      if (prev !== 'rejected') {
+        throw new InvalidLifecycleTransitionError(
+          `Only rejected historical papers can be returned to draft (current: "${prev}").`
+        );
+      }
+      return {
+        paperId: paper.id,
+        action,
+        previousStatus: prev,
+        nextStatus: 'draft',
+        actorRole,
+        reviewedBy: paper.reviewedBy,
+        approvedBy: null,
+        publishedBy: null,
+        archivedBy: null,
+        reviewNotes: trimmedNotes ?? paper.reviewNotes,
+        submittedForReviewAt: null,
+        approvedAt: null,
+        publishedAt: null,
+        archivedAt: null,
+      };
+    }
+
+    case 'publish': {
+      if (prev !== 'approved') {
+        throw new InvalidLifecycleTransitionError(
+          `Historical paper must be in "approved" state before publishing (current: "${prev}").`
+        );
+      }
+      if (paper.originProvenanceType !== 'SEED_IMPORT') {
+        if (!paper.approvedBy || !paper.approvedAt) {
+          throw new FourEyesViolationError(
+            'An independent approval record is required before publishing a historical paper.'
+          );
+        }
+        if (paper.preparedBy && paper.preparedBy === actor.id) {
+          throw new FourEyesViolationError(
+            'The historical paper preparer cannot publish their own paper.'
+          );
+        }
+      }
+      return {
+        paperId: paper.id,
+        action,
+        previousStatus: prev,
+        nextStatus: 'published',
+        actorRole,
+        reviewedBy: paper.reviewedBy,
+        approvedBy: paper.approvedBy,
+        publishedBy: actor.id,
+        archivedBy: null,
+        reviewNotes: trimmedNotes ?? paper.reviewNotes,
+        submittedForReviewAt: paper.submittedForReviewAt,
+        approvedAt: paper.approvedAt,
+        publishedAt: nowIso,
+        archivedAt: null,
+      };
+    }
+
+    case 'archive': {
+      if (prev !== 'published') {
+        throw new InvalidLifecycleTransitionError(
+          `Only published historical papers can be archived (current: "${prev}").`
+        );
+      }
+      return {
+        paperId: paper.id,
+        action,
+        previousStatus: prev,
+        nextStatus: 'archived',
+        actorRole,
+        reviewedBy: paper.reviewedBy,
+        approvedBy: paper.approvedBy,
+        publishedBy: paper.publishedBy,
+        archivedBy: actor.id,
+        reviewNotes: trimmedNotes ?? paper.reviewNotes,
+        submittedForReviewAt: paper.submittedForReviewAt,
+        approvedAt: paper.approvedAt,
+        publishedAt: paper.publishedAt,
+        archivedAt: nowIso,
+      };
+    }
+  }
+}
+
+export interface HistoricalPaperFilter {
+  readonly examId?: string;
+  readonly targetClass?: 6 | 9;
+  readonly year?: number;
+  readonly languageCode?: PaperLanguageCode;
+  readonly lifecycleStatus?: PaperLifecycleStatus;
+  readonly searchQuery?: string;
+  readonly page?: number;
+  readonly pageSize?: number;
+}
+
+export interface NormalizedHistoricalPaperFilter {
+  readonly examId?: string;
+  readonly targetClass?: 6 | 9;
+  readonly year?: number;
+  readonly languageCode?: PaperLanguageCode;
+  readonly lifecycleStatus?: PaperLifecycleStatus;
+  readonly searchQuery?: string;
+  readonly page: number;
+  readonly pageSize: number;
+}
+
+export function normalizeHistoricalPaperFilter(
+  filter: HistoricalPaperFilter = {}
+): NormalizedHistoricalPaperFilter {
+  const page = filter.page ?? 1;
+  const pageSize = filter.pageSize ?? DEFAULT_PAGE_SIZE;
+  if (!Number.isInteger(page) || page < 1) {
+    throw new InvalidAdminInputError('page must be a positive integer.');
+  }
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > MAX_PAGE_SIZE) {
+    throw new InvalidAdminInputError(
+      `pageSize must be an integer between 1 and ${MAX_PAGE_SIZE}.`
+    );
+  }
+  if (
+    filter.year !== undefined &&
+    (!Number.isInteger(filter.year) || filter.year < 1990 || filter.year > 2100)
+  ) {
+    throw new InvalidAdminInputError('year filter must be an integer between 1990 and 2100.');
+  }
+
+  return {
+    examId: filter.examId?.trim() || undefined,
+    targetClass: filter.targetClass,
+    year: filter.year,
+    languageCode: filter.languageCode,
+    lifecycleStatus: filter.lifecycleStatus,
+    searchQuery: filter.searchQuery?.trim() || undefined,
+    page,
+    pageSize,
+  };
+}
+
+export function buildHistoricalPaperPagination(
+  page: number,
+  pageSize: number,
+  totalItems: number
+): QuestionBankPagination {
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  return {
+    page,
+    pageSize,
+    totalItems,
+    totalPages,
+    hasNextPage: page < totalPages,
+    hasPreviousPage: page > 1,
+  };
+}
+
+export function filterAndPaginateHistoricalPapers(
+  records: readonly HistoricalPaperRecord[],
+  filter: HistoricalPaperFilter
+): {
+  readonly items: readonly HistoricalPaperRecord[];
+  readonly pagination: QuestionBankPagination;
+} {
+  const normalized = normalizeHistoricalPaperFilter(filter);
+  const examId = normalized.examId ?? '';
+  const q = normalized.searchQuery?.toLowerCase() ?? '';
+
+  const filtered = records
+    .filter((rec) => {
+      if (examId && rec.examId !== examId) return false;
+      if (normalized.targetClass !== undefined && rec.targetClass !== normalized.targetClass) return false;
+      if (normalized.year !== undefined && rec.year !== normalized.year) return false;
+      if (normalized.languageCode && rec.languageCode !== normalized.languageCode) return false;
+      if (normalized.lifecycleStatus && rec.lifecycleStatus !== normalized.lifecycleStatus) return false;
+      if (q) {
+        const hay = `${rec.title} ${rec.officialSource ?? ''} ${rec.sessionLabel ?? ''} ${rec.paperSetCode ?? ''} ${rec.examName ?? ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      if (a.year !== b.year) return b.year - a.year;
+      const aMs = Date.parse(a.updatedAt) || 0;
+      const bMs = Date.parse(b.updatedAt) || 0;
+      if (aMs !== bMs) return bMs - aMs;
+      return a.id.localeCompare(b.id);
+    });
+
+  const offset = (normalized.page - 1) * normalized.pageSize;
+
+  return {
+    items: filtered.slice(offset, offset + normalized.pageSize),
+    pagination: buildHistoricalPaperPagination(
+      normalized.page,
+      normalized.pageSize,
+      filtered.length
+    ),
   };
 }

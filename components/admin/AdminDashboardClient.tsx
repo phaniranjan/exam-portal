@@ -9,6 +9,7 @@ import {
   ClipboardCheck,
   FileText,
   Layers,
+  ScrollText,
   ShieldAlert,
 } from 'lucide-react';
 import AdminNavShell from '@/components/admin/AdminNavShell';
@@ -60,6 +61,13 @@ export default function AdminDashboardClient({
               <BookOpen className="h-4 w-4" />
               <span>Open Question Bank</span>
               <ArrowRight className="h-4 w-4" />
+            </Link>
+            <Link
+              href="/admin/papers"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <ScrollText className="h-4 w-4" />
+              <span>Historical Papers</span>
             </Link>
             <Link
               href="/admin/taxonomy"

@@ -3,12 +3,12 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useState } from 'react';
-import { BookOpen, Layers, LayoutDashboard, LogOut, ShieldCheck } from 'lucide-react';
+import { BookOpen, Layers, LayoutDashboard, LogOut, ScrollText, ShieldCheck } from 'lucide-react';
 import type { AdminPrincipalDto } from '@/src/application/dto/admin';
 
 export interface AdminNavShellProps {
   readonly principal: AdminPrincipalDto | null;
-  readonly activeTab: 'dashboard' | 'question-bank' | 'taxonomy';
+  readonly activeTab: 'dashboard' | 'question-bank' | 'papers' | 'taxonomy';
   readonly children: React.ReactNode;
 }
 
@@ -54,6 +54,12 @@ export default function AdminNavShell({
       href: '/admin/question-bank',
       label: 'Question Bank',
       icon: <BookOpen className="h-4 w-4" />,
+    },
+    {
+      key: 'papers',
+      href: '/admin/papers',
+      label: 'Historical Papers',
+      icon: <ScrollText className="h-4 w-4" />,
     },
     {
       key: 'taxonomy',
