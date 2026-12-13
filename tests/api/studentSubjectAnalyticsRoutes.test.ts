@@ -302,6 +302,7 @@ describe('Phase 3.3.2 GET /api/student/analytics/subjects (TDD)', () => {
     const json = await okRes.json();
     expect(Object.keys(json).sort()).toEqual([
       'filters',
+      'populationScope',
       'profile',
       'serverTime',
       'subjects',
@@ -311,6 +312,12 @@ describe('Phase 3.3.2 GET /api/student/analytics/subjects (TDD)', () => {
       'weakSubjects',
     ]);
     expect(json.totalCompletedAttempts).toBe(2);
+    expect(json.populationScope).toEqual({
+      allFilteredAttemptsSummarized: 2,
+      recentAttemptsShownInTrend: 2,
+      trendLimit: 20,
+      isTrendTruncated: false,
+    });
     expect(json.subjects.map((s: { subjectSlug: string }) => s.subjectSlug)).toEqual([
       'mathematics',
       'intelligence',

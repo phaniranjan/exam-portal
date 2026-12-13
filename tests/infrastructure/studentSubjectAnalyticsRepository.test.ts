@@ -78,6 +78,41 @@ describe('Phase 3.3.2 SupabaseStudentSubjectAnalyticsRepository (TDD)', () => {
           best_score_percentage: 33.33,
           best_accuracy_percentage: 33.33,
         },
+        {
+          total_completed_attempts_in_scope: 2,
+          subject_id: 'legacy:unattributed',
+          subject_slug: 'legacy-unattributed',
+          subject_name: 'Legacy / Unattributed Subject',
+          display_order: 9999,
+          completed_attempts_count: 3,
+          total_questions: 10,
+          answered_questions: 10,
+          correct_count: 1,
+          incorrect_count: 9,
+          unanswered_count: 0,
+          total_marks_available: 10,
+          marks_obtained: 1,
+          accuracy_percentage: 10,
+          average_score_percentage: 10,
+          latest_attempt_id: 'att-2',
+          latest_paper_id: 'p-2',
+          latest_paper_title: 'AISSEE Mock 2',
+          latest_submitted_at: '2026-12-12T10:00:00.000Z',
+          latest_evaluated_at: '2026-12-12T10:00:01.000Z',
+          latest_marks_obtained: 1,
+          latest_total_marks_available: 10,
+          latest_score_percentage: 10,
+          latest_accuracy_percentage: 10,
+          best_attempt_id: 'att-2',
+          best_paper_id: 'p-2',
+          best_paper_title: 'AISSEE Mock 2',
+          best_submitted_at: '2026-12-12T10:00:00.000Z',
+          best_evaluated_at: '2026-12-12T10:00:01.000Z',
+          best_marks_obtained: 1,
+          best_total_marks_available: 10,
+          best_score_percentage: 10,
+          best_accuracy_percentage: 10,
+        },
       ],
       error: null,
     };
@@ -135,6 +170,9 @@ describe('Phase 3.3.2 SupabaseStudentSubjectAnalyticsRepository (TDD)', () => {
     });
     expect(result.totalCompletedAttempts).toBe(2);
     expect(result.subjects[0]?.isWeak).toBe(true);
+    expect(result.subjects[1]?.subjectId).toBe('legacy:unattributed');
+    expect(result.subjects[1]?.isWeak).toBe(false);
+    expect(result.subjects[1]?.weakSubjectStatus).toBe('insufficient_data');
     expect(result.weakSubjects).toHaveLength(1);
     expect(result.trend).toHaveLength(1);
   });

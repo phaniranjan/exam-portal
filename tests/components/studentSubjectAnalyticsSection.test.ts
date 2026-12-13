@@ -23,6 +23,12 @@ describe('Phase 3.3.2 StudentSubjectAnalyticsSection rendering (TDD)', () => {
         toDate: null,
         trendLimit: 20,
       },
+      populationScope: {
+        allFilteredAttemptsSummarized: 2,
+        recentAttemptsShownInTrend: 1,
+        trendLimit: 20,
+        isTrendTruncated: true,
+      },
       thresholds: {
         minCompletedAttempts: 2,
         minAnsweredQuestions: 5,
@@ -118,6 +124,10 @@ describe('Phase 3.3.2 StudentSubjectAnalyticsSection rendering (TDD)', () => {
     );
 
     expect(html).toContain('Subject-wise Performance');
+    expect(html).toContain('All filtered attempts summarized:');
+    expect(html).toContain('Recent attempts shown:');
+    expect(html).toContain('Accuracy (excludes skipped)');
+    expect(html).toContain('excludes skipped questions');
     expect(html).toContain('Mathematics');
     expect(html).toContain('Needs Improvement');
     expect(html).toContain('40%');
@@ -145,6 +155,12 @@ describe('Phase 3.3.2 StudentSubjectAnalyticsSection rendering (TDD)', () => {
         fromDate: null,
         toDate: null,
         trendLimit: 20,
+      },
+      populationScope: {
+        allFilteredAttemptsSummarized: 0,
+        recentAttemptsShownInTrend: 0,
+        trendLimit: 20,
+        isTrendTruncated: false,
       },
       thresholds: {
         minCompletedAttempts: 2,

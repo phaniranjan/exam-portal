@@ -28,6 +28,9 @@ describe('Phase 3.3.2 migration 018 student subject analytics SQL RPCs & indexes
     expect(sql).toMatch(/TO authenticated, service_role/i);
     expect(sql).toMatch(/attempt_evaluation_items/i);
     expect(sql).toMatch(/question_versions/i);
+    expect(sql).toMatch(/SEED_IMPORT/);
+    expect(sql).toMatch(/legacy:unattributed/);
+    expect(sql).toMatch(/Legacy \/ Unattributed Subject/);
     expect(sql).toMatch(/idx_attempt_eval_items_eval_qv/i);
     expect(sql).not.toMatch(/question_answer_keys|correct_option|explanation/i);
 

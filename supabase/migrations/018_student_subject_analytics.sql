@@ -3,20 +3,29 @@
 --   and covering index without modifying existing tables or grading records.
 --
 -- Subject Provenance Strategy:
---   1. Prefers the immutable pinned question version referenced by
---      attempt_evaluation_items.question_version_id -> question_versions.subject_id
---      (and exam_sections.subject_id) -> public.subjects.
---   2. When attempt_evaluation_items.question_version_id is NULL (legacy/historical
---      paper evaluations), falls back to test_paper_questions pinned subject/version,
---      then historical question_versions (version_number = 1), then deterministic
---      (exam_id, target_class, section slug) lookup on public.subjects.
---   3. Never joins later mutable question_versions (e.g., v2+) when an item pins
---      an earlier question_version_id, and never reads answer keys or recalculates
---      historical scores.
+--   1. Authoritative pinned path: attempt_evaluation_items.question_version_id ->
+--      question_versions.subject_id (and exam_sections.subject_id) -> public.subjects.
+--   2. Pinned paper snapshot path (when aei.question_version_id IS NULL):
+--      test_paper_questions (tpq.paper_id, tpq.question_id) -> tpq.question_version_id
+--      (or tpq snapshot subject/section columns without falling back to v1).
+--   3. Verified legacy path (when aei.question_version_id IS NULL AND tpq.id IS NULL):
+--      Only trusts public.questions (q_legacy.paper_id = sc.p_id) / version_number = 1
+--      when the historical data model guarantees original-paper attribution
+--      (question_versions v1 has origin_source = 'SEED_IMPORT', or the question has
+--      only a single version). When an unpinned paper-question row has multiple
+--      non-SEED_IMPORT versions (which may differ in subject), it is surfaced as an
+--      explicit 'legacy:unattributed' ('Legacy / Unattributed Subject') bucket rather
+--      than asserting an unverified subject.
+--   4. Never reads answer keys or recalculates historical scores.
 --
 -- Security Model:
 --   - SECURITY INVOKER with fixed search_path = public, pg_temp.
---   - Rejects cross-student queries when auth.uid() is set and differs from p_student_user_id.
+--   - Note: In production API calls executed via createPrivilegedServiceRoleClient
+--     (service_role, which holds BYPASSRLS), auth.uid() is normally NULL; therefore
+--     student authorization in that path is enforced by the authenticated API route +
+--     actor-bound repository ownership check, not PostgreSQL RLS. When executed
+--     directly as `authenticated`, auth.uid() AND table RLS enforce single-student
+--     isolation.
 --   - REVOKES EXECUTE from PUBLIC and anon; GRANTS EXECUTE only to authenticated and service_role.
 
 BEGIN;
@@ -146,29 +155,63 @@ BEGIN
       aei.status AS item_status,
       COALESCE(aei.marks_awarded, 0)::numeric AS item_marks_awarded,
       COALESCE(aei.max_marks, 0)::numeric AS item_max_marks,
-      COALESCE(
-        subj_direct.id::text,
-        subj_fallback.id::text,
-        'section:' || COALESCE(
-          NULLIF(lower(regexp_replace(btrim(COALESCE(qv_pinned.section_name, tpq.section_name, qv_tpq.section_name, qv_v1.section_name, q_legacy.section, 'General')), '[^a-zA-Z0-9]+', '-', 'g')), ''),
-          'general'
-        )
-      ) AS r_subj_id,
-      COALESCE(
-        subj_direct.slug,
-        subj_fallback.slug,
-        COALESCE(
-          NULLIF(lower(regexp_replace(btrim(COALESCE(qv_pinned.section_name, tpq.section_name, qv_tpq.section_name, qv_v1.section_name, q_legacy.section, 'General')), '[^a-zA-Z0-9]+', '-', 'g')), ''),
-          'general'
-        )
-      ) AS r_subj_slug,
-      COALESCE(
-        subj_direct.name,
-        subj_fallback.name,
-        NULLIF(btrim(COALESCE(qv_pinned.section_name, tpq.section_name, qv_tpq.section_name, qv_v1.section_name, q_legacy.section, 'General')), ''),
-        'General'
-      ) AS r_subj_name,
-      COALESCE(subj_direct.display_order, subj_fallback.display_order, 999)::int AS r_display_order
+      CASE
+        WHEN qv_pinned.id IS NOT NULL OR tpq.id IS NOT NULL OR leg_chk.is_verified_legacy THEN
+          COALESCE(
+            subj_direct.id::text,
+            subj_fallback.id::text,
+            'section:' || COALESCE(
+              NULLIF(lower(regexp_replace(btrim(COALESCE(
+                qv_pinned.section_name,
+                tpq.section_name,
+                qv_tpq.section_name,
+                CASE WHEN leg_chk.is_verified_legacy THEN COALESCE(qv_v1_raw.section_name, q_legacy.section) ELSE NULL END,
+                'General'
+              )), '[^a-zA-Z0-9]+', '-', 'g')), ''),
+              'general'
+            )
+          )
+        ELSE 'legacy:unattributed'
+      END AS r_subj_id,
+      CASE
+        WHEN qv_pinned.id IS NOT NULL OR tpq.id IS NOT NULL OR leg_chk.is_verified_legacy THEN
+          COALESCE(
+            subj_direct.slug,
+            subj_fallback.slug,
+            COALESCE(
+              NULLIF(lower(regexp_replace(btrim(COALESCE(
+                qv_pinned.section_name,
+                tpq.section_name,
+                qv_tpq.section_name,
+                CASE WHEN leg_chk.is_verified_legacy THEN COALESCE(qv_v1_raw.section_name, q_legacy.section) ELSE NULL END,
+                'General'
+              )), '[^a-zA-Z0-9]+', '-', 'g')), ''),
+              'general'
+            )
+          )
+        ELSE 'legacy-unattributed'
+      END AS r_subj_slug,
+      CASE
+        WHEN qv_pinned.id IS NOT NULL OR tpq.id IS NOT NULL OR leg_chk.is_verified_legacy THEN
+          COALESCE(
+            subj_direct.name,
+            subj_fallback.name,
+            NULLIF(btrim(COALESCE(
+              qv_pinned.section_name,
+              tpq.section_name,
+              qv_tpq.section_name,
+              CASE WHEN leg_chk.is_verified_legacy THEN COALESCE(qv_v1_raw.section_name, q_legacy.section) ELSE NULL END,
+              'General'
+            )), ''),
+            'General'
+          )
+        ELSE 'Legacy / Unattributed Subject'
+      END AS r_subj_name,
+      CASE
+        WHEN qv_pinned.id IS NOT NULL OR tpq.id IS NOT NULL OR leg_chk.is_verified_legacy
+          THEN COALESCE(subj_direct.display_order, subj_fallback.display_order, 999)::int
+        ELSE 9999
+      END AS r_display_order
     FROM scoped_completed sc
     JOIN public.attempt_evaluation_items aei ON aei.evaluation_id = sc.eval_id
     LEFT JOIN public.question_versions qv_pinned
@@ -183,27 +226,54 @@ BEGIN
       ON aei.question_version_id IS NULL
      AND tpq.id IS NULL
      AND q_legacy.id = aei.question_id
-    LEFT JOIN public.question_versions qv_v1
-      ON aei.question_version_id IS NULL
-     AND tpq.id IS NULL
-     AND qv_v1.question_id = aei.question_id
-     AND qv_v1.version_number = 1
+     AND q_legacy.paper_id = sc.p_id
+    LEFT JOIN public.question_versions qv_v1_raw
+      ON q_legacy.id IS NOT NULL
+     AND qv_v1_raw.question_id = aei.question_id
+     AND qv_v1_raw.version_number = 1
+    LEFT JOIN LATERAL (
+      SELECT
+        (
+          q_legacy.id IS NOT NULL
+          AND (
+            qv_v1_raw.origin_source = 'SEED_IMPORT'
+            OR NOT EXISTS (
+              SELECT 1
+              FROM public.question_versions qv_extra
+              WHERE qv_extra.question_id = aei.question_id
+                AND qv_extra.version_number <> 1
+            )
+          )
+        ) AS is_verified_legacy
+    ) leg_chk ON true
     LEFT JOIN public.exam_sections es
-      ON es.id = COALESCE(qv_pinned.section_id, tpq.section_id, qv_tpq.section_id, qv_v1.section_id)
+      ON es.id = COALESCE(
+        qv_pinned.section_id,
+        tpq.section_id,
+        qv_tpq.section_id,
+        CASE WHEN leg_chk.is_verified_legacy THEN qv_v1_raw.section_id ELSE NULL END
+      )
     LEFT JOIN public.subjects subj_direct
       ON subj_direct.id = COALESCE(
         qv_pinned.subject_id,
         tpq.subject_id,
         qv_tpq.subject_id,
-        qv_v1.subject_id,
+        CASE WHEN leg_chk.is_verified_legacy THEN qv_v1_raw.subject_id ELSE NULL END,
         es.subject_id
       )
     LEFT JOIN public.subjects subj_fallback
       ON subj_direct.id IS NULL
+     AND (qv_pinned.id IS NOT NULL OR tpq.id IS NOT NULL OR leg_chk.is_verified_legacy)
      AND subj_fallback.exam_id = sc.ex_id
      AND subj_fallback.target_class = sc.t_class
      AND subj_fallback.slug = COALESCE(
-       NULLIF(lower(regexp_replace(btrim(COALESCE(qv_pinned.section_name, tpq.section_name, qv_tpq.section_name, qv_v1.section_name, q_legacy.section, 'General')), '[^a-zA-Z0-9]+', '-', 'g')), ''),
+       NULLIF(lower(regexp_replace(btrim(COALESCE(
+         qv_pinned.section_name,
+         tpq.section_name,
+         qv_tpq.section_name,
+         CASE WHEN leg_chk.is_verified_legacy THEN COALESCE(qv_v1_raw.section_name, q_legacy.section) ELSE NULL END,
+         'General'
+       )), '[^a-zA-Z0-9]+', '-', 'g')), ''),
        'general'
      )
   ),
@@ -451,29 +521,63 @@ BEGIN
       aei.status AS item_status,
       COALESCE(aei.marks_awarded, 0)::numeric AS item_marks_awarded,
       COALESCE(aei.max_marks, 0)::numeric AS item_max_marks,
-      COALESCE(
-        subj_direct.id::text,
-        subj_fallback.id::text,
-        'section:' || COALESCE(
-          NULLIF(lower(regexp_replace(btrim(COALESCE(qv_pinned.section_name, tpq.section_name, qv_tpq.section_name, qv_v1.section_name, q_legacy.section, 'General')), '[^a-zA-Z0-9]+', '-', 'g')), ''),
-          'general'
-        )
-      ) AS r_subj_id,
-      COALESCE(
-        subj_direct.slug,
-        subj_fallback.slug,
-        COALESCE(
-          NULLIF(lower(regexp_replace(btrim(COALESCE(qv_pinned.section_name, tpq.section_name, qv_tpq.section_name, qv_v1.section_name, q_legacy.section, 'General')), '[^a-zA-Z0-9]+', '-', 'g')), ''),
-          'general'
-        )
-      ) AS r_subj_slug,
-      COALESCE(
-        subj_direct.name,
-        subj_fallback.name,
-        NULLIF(btrim(COALESCE(qv_pinned.section_name, tpq.section_name, qv_tpq.section_name, qv_v1.section_name, q_legacy.section, 'General')), ''),
-        'General'
-      ) AS r_subj_name,
-      COALESCE(subj_direct.display_order, subj_fallback.display_order, 999)::int AS r_display_order
+      CASE
+        WHEN qv_pinned.id IS NOT NULL OR tpq.id IS NOT NULL OR leg_chk.is_verified_legacy THEN
+          COALESCE(
+            subj_direct.id::text,
+            subj_fallback.id::text,
+            'section:' || COALESCE(
+              NULLIF(lower(regexp_replace(btrim(COALESCE(
+                qv_pinned.section_name,
+                tpq.section_name,
+                qv_tpq.section_name,
+                CASE WHEN leg_chk.is_verified_legacy THEN COALESCE(qv_v1_raw.section_name, q_legacy.section) ELSE NULL END,
+                'General'
+              )), '[^a-zA-Z0-9]+', '-', 'g')), ''),
+              'general'
+            )
+          )
+        ELSE 'legacy:unattributed'
+      END AS r_subj_id,
+      CASE
+        WHEN qv_pinned.id IS NOT NULL OR tpq.id IS NOT NULL OR leg_chk.is_verified_legacy THEN
+          COALESCE(
+            subj_direct.slug,
+            subj_fallback.slug,
+            COALESCE(
+              NULLIF(lower(regexp_replace(btrim(COALESCE(
+                qv_pinned.section_name,
+                tpq.section_name,
+                qv_tpq.section_name,
+                CASE WHEN leg_chk.is_verified_legacy THEN COALESCE(qv_v1_raw.section_name, q_legacy.section) ELSE NULL END,
+                'General'
+              )), '[^a-zA-Z0-9]+', '-', 'g')), ''),
+              'general'
+            )
+          )
+        ELSE 'legacy-unattributed'
+      END AS r_subj_slug,
+      CASE
+        WHEN qv_pinned.id IS NOT NULL OR tpq.id IS NOT NULL OR leg_chk.is_verified_legacy THEN
+          COALESCE(
+            subj_direct.name,
+            subj_fallback.name,
+            NULLIF(btrim(COALESCE(
+              qv_pinned.section_name,
+              tpq.section_name,
+              qv_tpq.section_name,
+              CASE WHEN leg_chk.is_verified_legacy THEN COALESCE(qv_v1_raw.section_name, q_legacy.section) ELSE NULL END,
+              'General'
+            )), ''),
+            'General'
+          )
+        ELSE 'Legacy / Unattributed Subject'
+      END AS r_subj_name,
+      CASE
+        WHEN qv_pinned.id IS NOT NULL OR tpq.id IS NOT NULL OR leg_chk.is_verified_legacy
+          THEN COALESCE(subj_direct.display_order, subj_fallback.display_order, 999)::int
+        ELSE 9999
+      END AS r_display_order
     FROM bounded_recent br
     JOIN public.attempt_evaluation_items aei ON aei.evaluation_id = br.eval_id
     LEFT JOIN public.question_versions qv_pinned
@@ -488,27 +592,54 @@ BEGIN
       ON aei.question_version_id IS NULL
      AND tpq.id IS NULL
      AND q_legacy.id = aei.question_id
-    LEFT JOIN public.question_versions qv_v1
-      ON aei.question_version_id IS NULL
-     AND tpq.id IS NULL
-     AND qv_v1.question_id = aei.question_id
-     AND qv_v1.version_number = 1
+     AND q_legacy.paper_id = br.p_id
+    LEFT JOIN public.question_versions qv_v1_raw
+      ON q_legacy.id IS NOT NULL
+     AND qv_v1_raw.question_id = aei.question_id
+     AND qv_v1_raw.version_number = 1
+    LEFT JOIN LATERAL (
+      SELECT
+        (
+          q_legacy.id IS NOT NULL
+          AND (
+            qv_v1_raw.origin_source = 'SEED_IMPORT'
+            OR NOT EXISTS (
+              SELECT 1
+              FROM public.question_versions qv_extra
+              WHERE qv_extra.question_id = aei.question_id
+                AND qv_extra.version_number <> 1
+            )
+          )
+        ) AS is_verified_legacy
+    ) leg_chk ON true
     LEFT JOIN public.exam_sections es
-      ON es.id = COALESCE(qv_pinned.section_id, tpq.section_id, qv_tpq.section_id, qv_v1.section_id)
+      ON es.id = COALESCE(
+        qv_pinned.section_id,
+        tpq.section_id,
+        qv_tpq.section_id,
+        CASE WHEN leg_chk.is_verified_legacy THEN qv_v1_raw.section_id ELSE NULL END
+      )
     LEFT JOIN public.subjects subj_direct
       ON subj_direct.id = COALESCE(
         qv_pinned.subject_id,
         tpq.subject_id,
         qv_tpq.subject_id,
-        qv_v1.subject_id,
+        CASE WHEN leg_chk.is_verified_legacy THEN qv_v1_raw.subject_id ELSE NULL END,
         es.subject_id
       )
     LEFT JOIN public.subjects subj_fallback
       ON subj_direct.id IS NULL
+     AND (qv_pinned.id IS NOT NULL OR tpq.id IS NOT NULL OR leg_chk.is_verified_legacy)
      AND subj_fallback.exam_id = br.ex_id
      AND subj_fallback.target_class = br.t_class
      AND subj_fallback.slug = COALESCE(
-       NULLIF(lower(regexp_replace(btrim(COALESCE(qv_pinned.section_name, tpq.section_name, qv_tpq.section_name, qv_v1.section_name, q_legacy.section, 'General')), '[^a-zA-Z0-9]+', '-', 'g')), ''),
+       NULLIF(lower(regexp_replace(btrim(COALESCE(
+         qv_pinned.section_name,
+         tpq.section_name,
+         qv_tpq.section_name,
+         CASE WHEN leg_chk.is_verified_legacy THEN COALESCE(qv_v1_raw.section_name, q_legacy.section) ELSE NULL END,
+         'General'
+       )), '[^a-zA-Z0-9]+', '-', 'g')), ''),
        'general'
      )
   )

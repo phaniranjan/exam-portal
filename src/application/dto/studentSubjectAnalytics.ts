@@ -87,10 +87,18 @@ export interface StudentSubjectAnalyticsFiltersDto {
   readonly trendLimit: number;
 }
 
+export interface SubjectAnalyticsPopulationScopeDto {
+  readonly allFilteredAttemptsSummarized: number;
+  readonly recentAttemptsShownInTrend: number;
+  readonly trendLimit: number;
+  readonly isTrendTruncated: boolean;
+}
+
 export interface StudentSubjectAnalyticsDto {
   readonly serverTime: string;
   readonly profile: StudentAnalyticsProfileDto;
   readonly filters: StudentSubjectAnalyticsFiltersDto;
+  readonly populationScope: SubjectAnalyticsPopulationScopeDto;
   readonly thresholds: WeakSubjectThresholdsDto;
   readonly totalCompletedAttempts: number;
   readonly weakSubjects: readonly WeakSubjectIndicatorDto[];

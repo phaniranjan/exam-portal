@@ -207,6 +207,7 @@ function normalizeFilters(
  * Never flags a subject with insufficient completed attempts or answered questions.
  */
 export function evaluateWeakSubjectStatus(metrics: {
+  subjectId?: string;
   completedAttemptsCount: number;
   totalQuestions: number;
   answeredQuestions: number;
@@ -218,6 +219,7 @@ export function evaluateWeakSubjectStatus(metrics: {
   reason: string | null;
 } {
   if (
+    metrics.subjectId === 'legacy:unattributed' ||
     metrics.totalQuestions <= 0 ||
     metrics.completedAttemptsCount < WEAK_SUBJECT_THRESHOLDS.minCompletedAttempts ||
     metrics.answeredQuestions < WEAK_SUBJECT_THRESHOLDS.minAnsweredQuestions
@@ -545,6 +547,7 @@ export function aggregateStudentSubjectAnalytics(
         : null;
 
     const weakAssessment = evaluateWeakSubjectStatus({
+      subjectId: bucket.subjectId,
       completedAttemptsCount,
       totalQuestions,
       answeredQuestions,
@@ -632,6 +635,12 @@ export class StudentSubjectAnalyticsService {
         fromDate: normalized.fromDateLabel,
         toDate: normalized.toDateLabel,
         trendLimit: normalized.trendLimit,
+      },
+      populationScope: {
+        allFilteredAttemptsSummarized: aggregated.totalCompletedAttempts,
+        recentAttemptsShownInTrend: aggregated.trend.length,
+        trendLimit: normalized.trendLimit,
+        isTrendTruncated: aggregated.totalCompletedAttempts > aggregated.trend.length,
       },
       thresholds: WEAK_SUBJECT_THRESHOLDS,
       totalCompletedAttempts: aggregated.totalCompletedAttempts,

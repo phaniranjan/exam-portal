@@ -45,6 +45,12 @@ const POPULATED_ANALYTICS = {
     toDate: null,
     trendLimit: 20,
   },
+  populationScope: {
+    allFilteredAttemptsSummarized: 2,
+    recentAttemptsShownInTrend: 2,
+    trendLimit: 20,
+    isTrendTruncated: false,
+  },
   thresholds: {
     minCompletedAttempts: 2,
     minAnsweredQuestions: 5,
@@ -242,6 +248,12 @@ test.describe('Phase 3.3.2 Subject-wise Performance Analytics E2E & Accessibilit
           body: JSON.stringify({
             ...POPULATED_ANALYTICS,
             filters: { ...POPULATED_ANALYTICS.filters, examSlug: 'jnvst' },
+            populationScope: {
+              allFilteredAttemptsSummarized: 0,
+              recentAttemptsShownInTrend: 0,
+              trendLimit: 20,
+              isTrendTruncated: false,
+            },
             totalCompletedAttempts: 0,
             weakSubjects: [],
             subjects: [],
@@ -269,6 +281,9 @@ test.describe('Phase 3.3.2 Subject-wise Performance Analytics E2E & Accessibilit
     }
 
     await expect(page.getByRole('heading', { name: 'Subject-wise Performance' })).toBeVisible();
+    await expect(page.getByText(/All filtered attempts summarized:/i)).toBeVisible();
+    await expect(page.getByText(/Recent attempts shown:/i)).toBeVisible();
+    await expect(page.getByText('Accuracy (excludes skipped)').first()).toBeVisible();
     await expect(page.getByText('Focus Areas Detected (1)')).toBeVisible();
     await expect(page.getByText('Needs Improvement')).toBeVisible();
     await expect(page.getByText('On Track')).toBeVisible();

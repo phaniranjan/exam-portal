@@ -67,6 +67,9 @@ export class SupabaseStudentSubjectAnalyticsRepository
       );
     }
 
+    // Security boundary: service_role holds BYPASSRLS (auth.uid() is normally NULL here).
+    // Student isolation is therefore enforced by the authenticated route + actorUserId check
+    // above rather than PostgreSQL RLS.
     const supabase = createPrivilegedServiceRoleClient({
       authorizedBy: 'authenticated_owner',
       reason: 'Read DB-aggregated subject analytics and chronological trends for authenticated student',
@@ -121,17 +124,18 @@ export class SupabaseStudentSubjectAnalyticsRepository
       const accuracyPercentage = toNum(row.accuracy_percentage);
       const averageScorePercentage = toNum(row.average_score_percentage);
 
+      const subjectId = String(row.subject_id);
+      const subjectSlug = String(row.subject_slug);
+      const subjectName = String(row.subject_name);
+
       const weakAssessment = evaluateWeakSubjectStatus({
+        subjectId,
         completedAttemptsCount,
         totalQuestions,
         answeredQuestions,
         accuracyPercentage,
         averageScorePercentage,
       });
-
-      const subjectId = String(row.subject_id);
-      const subjectSlug = String(row.subject_slug);
-      const subjectName = String(row.subject_name);
 
       subjects.push({
         subjectId,

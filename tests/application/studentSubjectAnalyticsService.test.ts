@@ -4,6 +4,7 @@ import type { StudentPrincipalDto } from '@/src/application/dto/studentAuth';
 import { StudentAuthForbiddenError } from '@/src/application/services/studentAuthService';
 import {
   aggregateStudentSubjectAnalytics,
+  evaluateWeakSubjectStatus,
   InvalidStudentSubjectAnalyticsFilterError,
   StudentSubjectAnalyticsService,
   type StudentSubjectAnalyticsRepository,
@@ -420,7 +421,29 @@ describe('Phase 3.3.2 StudentSubjectAnalyticsService (TDD)', () => {
       }
     );
     expect(bounded.totalCompletedAttempts).toBe(2);
+    expect(bounded.populationScope).toEqual({
+      allFilteredAttemptsSummarized: 2,
+      recentAttemptsShownInTrend: 1,
+      trendLimit: 1,
+      isTrendTruncated: true,
+    });
     expect(bounded.trend.map((t) => t.attemptId)).toEqual(['att-c6-new']);
+
+    // Unattributed legacy bucket must never raise a false weak-subject curriculum alert
+    expect(
+      evaluateWeakSubjectStatus({
+        subjectId: 'legacy:unattributed',
+        completedAttemptsCount: 5,
+        totalQuestions: 20,
+        answeredQuestions: 20,
+        accuracyPercentage: 20,
+        averageScorePercentage: 20,
+      })
+    ).toEqual({
+      status: 'insufficient_data',
+      isWeak: false,
+      reason: null,
+    });
 
     // Validation & isolation rejections
     await expect(

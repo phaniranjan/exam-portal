@@ -186,13 +186,15 @@ export default function StudentSubjectAnalyticsSection({
               </h2>
             </div>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-1">
-              Accuracy, marks, and trends calculated strictly from your completed evaluations.
+              Subject cards and focus areas summarize all filtered completed evaluations. Accuracy
+              excludes skipped questions (correct ÷ attempted), while Average Score uses total
+              available marks.
             </p>
           </div>
 
           {analytics && (
             <span className="inline-flex items-center self-start px-3 py-1 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold">
-              {analytics.totalCompletedAttempts}{' '}
+              All filtered attempts summarized: {analytics.totalCompletedAttempts}{' '}
               {analytics.totalCompletedAttempts === 1 ? 'completed test' : 'completed tests'}
             </span>
           )}
@@ -386,6 +388,12 @@ export default function StudentSubjectAnalyticsSection({
                       {subj.completedAttemptsCount === 1 ? 'attempt' : 'attempts'} •{' '}
                       {subj.totalQuestions} questions
                     </p>
+                    {subj.subjectId === 'legacy:unattributed' && (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        Historical items without a pinned question version; curriculum subject is not
+                        asserted.
+                      </p>
+                    )}
                   </div>
                   <span
                     className={`px-2.5 py-1 rounded-full text-xs font-bold shrink-0 ${badge.className}`}
@@ -398,7 +406,12 @@ export default function StudentSubjectAnalyticsSection({
                 <div className="space-y-2.5">
                   <div>
                     <div className="flex items-center justify-between text-xs font-semibold mb-1">
-                      <span className="text-slate-700 dark:text-slate-300">Accuracy</span>
+                      <span
+                        className="text-slate-700 dark:text-slate-300"
+                        title="Calculated as correct answers divided by attempted questions; skipped/unanswered questions are excluded from accuracy."
+                      >
+                        Accuracy (excludes skipped)
+                      </span>
                       <span className="text-slate-900 dark:text-slate-100">
                         {subj.accuracyPercentage}%
                       </span>
@@ -491,11 +504,19 @@ export default function StudentSubjectAnalyticsSection({
       {!isLoading && !errorMessage && analytics && analytics.trend.length > 0 && (
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs p-5 sm:p-6 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-            <div className="flex items-center space-x-2">
-              <TrendingUp className="w-5 h-5 text-blue-700 dark:text-blue-400" />
-              <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
-                Subject Performance Trend
-              </h3>
+            <div>
+              <div className="flex items-center space-x-2">
+                <TrendingUp className="w-5 h-5 text-blue-700 dark:text-blue-400" />
+                <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
+                  Recent Subject Performance Trend
+                </h3>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
+                Recent attempts shown: {analytics.trend.length} of{' '}
+                {analytics.totalCompletedAttempts} filtered completed{' '}
+                {analytics.totalCompletedAttempts === 1 ? 'attempt' : 'attempts'} (latest{' '}
+                {analytics.filters.trendLimit} max with evaluated items).
+              </p>
             </div>
 
             <div className="flex items-center gap-2">

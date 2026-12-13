@@ -27,21 +27,33 @@ DECLARE
   v_q1 public.question_versions%ROWTYPE;
   v_q2 public.question_versions%ROWTYPE;
   v_q1_v2 public.question_versions%ROWTYPE;
+  v_q_multi public.question_versions%ROWTYPE;
+  v_q_multi_v2 public.question_versions%ROWTYPE;
+  v_q_seed_id UUID := 'd0180000-0000-0000-0000-000000000010';
+  v_q_seed_qv_id UUID := 'd0180000-0000-0000-0000-000000000011';
   v_ak1_id UUID;
   v_ak2_id UUID;
+  v_ak_seed_id UUID := 'd0180000-0000-0000-0000-000000000012';
+  v_ak_multi_id UUID;
   v_bp public.mock_test_blueprints%ROWTYPE;
   v_gen_json JSONB;
   v_mock_id UUID;
   v_hist_id UUID := 'b0180000-0000-0000-0000-000000000002';
+  v_hist_unpinned_id UUID := 'b0180000-0000-0000-0000-000000000003';
   v_att_mock UUID := 'c0180000-0000-0000-0000-000000000001';
   v_att_hist UUID := 'c0180000-0000-0000-0000-000000000002';
   v_att_missing UUID := 'c0180000-0000-0000-0000-000000000003';
   v_att_stu_b UUID := 'c0180000-0000-0000-0000-000000000004';
+  v_att_unpinned UUID := 'c0180000-0000-0000-0000-000000000005';
   v_ev_sup UUID := 'e0180000-0000-0000-0000-000000000001';
   v_ev_mock UUID := 'e0180000-0000-0000-0000-000000000002';
   v_ev_hist UUID := 'e0180000-0000-0000-0000-000000000003';
   v_ev_stu_b UUID := 'e0180000-0000-0000-0000-000000000004';
+  v_ev_unpinned UUID := 'e0180000-0000-0000-0000-000000000005';
   v_math_row RECORD;
+  v_intel_row RECORD;
+  v_legacy_row RECORD;
+  v_trend_unpinned RECORD;
   v_cnt INT;
 BEGIN
   -- 1. Security metadata & index verification
@@ -172,7 +184,7 @@ BEGIN
     PERFORM id FROM public.admin_transition_generated_mock_lifecycle_tx(v_rev_id, 'reviewer', v_mock_id, 'in_review', 'approve', NULL);
     PERFORM id FROM public.admin_transition_generated_mock_lifecycle_tx(v_rev_id, 'reviewer', v_mock_id, 'approved', 'publish', NULL);
 
-    -- Historical paper where item leaves question_version_id NULL (tests fallback attribution)
+    -- Historical paper with verified SEED_IMPORT legacy question (paper_id = v_hist_id)
     INSERT INTO public.test_papers (
       id, exam_id, title, year, paper_set_code, target_class, duration_minutes, total_marks, sections,
       is_published, is_student_visible, paper_origin, lifecycle_status,
@@ -184,18 +196,84 @@ BEGIN
       'Official 018 Archive', 'ADMIN_CURATED', v_cm_id, v_rev_id, now(), now()
     );
 
+    INSERT INTO public.questions (
+      id, paper_id, section, question_number, question_text, options, correct_option, marks, negative_marks
+    )
+    VALUES (
+      v_q_seed_id, v_hist_id, 'Mathematics', 1, '018 Seed Legacy Math Q',
+      '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 'A', 3, 0
+    );
+
+    INSERT INTO public.question_versions (
+      id, question_id, version_number, exam_id, target_class, subject_id, section_id, section_name,
+      difficulty, question_type, origin_source, lifecycle_status, question_text, options, origin_year, published_at
+    )
+    VALUES (
+      v_q_seed_qv_id, v_q_seed_id, 1, v_aissee_id, 6, v_subj_math_id, v_sec_math_id, 'Mathematics',
+      'medium', 'single_choice', 'SEED_IMPORT', 'published', '018 Seed Legacy Math Q',
+      '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 2024, now()
+    );
+
+    INSERT INTO public.question_answer_keys (
+      id, question_id, question_version_id, revision_number, is_current, correct_option, marks, negative_marks
+    )
+    VALUES (
+      v_ak_seed_id, v_q_seed_id, v_q_seed_qv_id, 1, true, 'A', 3, 0
+    );
+
+    -- P1 Fixture: Unpinned paper-question row (public.questions with paper_id = v_hist_unpinned_id,
+    -- NO test_paper_questions row, NULL evaluation question_version_id) where the question has
+    -- multiple published versions with DIFFERENT subjects (v1 Math, v2 Intelligence 018).
+    SELECT * INTO v_q_multi FROM public.admin_author_create_question_tx(
+      v_cm_id, 'content_manager', v_aissee_id, 6, v_subj_math_id, v_sec_math_id,
+      'Geometry', 'easy', '018 Multi-Version Math v1', '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 'A', 4, 0, 'v1 exp', NULL, 2023
+    );
+    PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_multi.id, 'draft', 'submit_for_review', v_cm_id, 'content_manager', NULL);
+    PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_multi.id, 'in_review', 'approve', v_rev_id, 'reviewer', NULL);
+    PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_multi.id, 'approved', 'publish', v_rev_id, 'reviewer', NULL);
+
+    SELECT * INTO v_q_multi_v2 FROM public.admin_author_create_question_version_tx(
+      v_cm_id, 'content_manager', v_q_multi.question_id, v_q_multi.id, 1,
+      v_aissee_id, 6, v_subj_alt_id, v_sec_alt_id,
+      'Series', 'medium', '018 Multi-Version Intel v2', '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 'B', 4, 0, 'v2 exp', NULL, 2023
+    );
+    PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_multi_v2.id, 'draft', 'submit_for_review', v_cm_id, 'content_manager', NULL);
+    PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_multi_v2.id, 'in_review', 'approve', v_rev_id, 'reviewer', NULL);
+    PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_multi_v2.id, 'approved', 'publish', v_rev_id, 'reviewer', NULL);
+
+    SELECT id INTO v_ak_multi_id
+    FROM public.question_answer_keys
+    WHERE question_version_id = v_q_multi_v2.id AND is_current = true;
+
+    INSERT INTO public.test_papers (
+      id, exam_id, title, year, paper_set_code, target_class, duration_minutes, total_marks, sections,
+      is_published, is_student_visible, paper_origin, lifecycle_status,
+      official_source, origin_provenance_type, prepared_by
+    )
+    VALUES (
+      v_hist_unpinned_id, v_aissee_id, 'AISSEE 018 Unpinned Multi-Version Paper', 2023, 'SET-018-U', 6, 150, 4, ARRAY['Mathematics'],
+      false, true, 'HISTORICAL_OFFICIAL', 'draft',
+      'Official 018 Archive', 'ADMIN_CURATED', v_cm_id
+    );
+    PERFORM public.admin_link_question_to_historical_paper_tx(v_cm_id, 'content_manager', v_hist_unpinned_id, v_q_multi.question_id, 1);
+    PERFORM * FROM public.admin_transition_historical_paper_lifecycle_tx(v_hist_unpinned_id, 'draft', 'submit_for_review', v_cm_id, 'content_manager', NULL);
+    PERFORM * FROM public.admin_transition_historical_paper_lifecycle_tx(v_hist_unpinned_id, 'in_review', 'approve', v_rev_id, 'reviewer', NULL);
+    PERFORM * FROM public.admin_transition_historical_paper_lifecycle_tx(v_hist_unpinned_id, 'approved', 'publish', v_rev_id, 'reviewer', NULL);
+
     -- Attempts for Stu A:
     --   1) v_att_mock (EVALUATED, superseded rev 1 + current rev 2 with pinned question_version_id -> Math 0/3 incorrect + Intel 2/2 correct)
-    --   2) v_att_hist (EVALUATED, question_version_id = NULL -> Math 3/3 correct via version 1 provenance)
-    --   3) v_att_missing (EVALUATED without attempt_evaluations -> excluded!)
+    --   2) v_att_hist (EVALUATED, question_version_id = NULL on SEED_IMPORT paper-question -> verified Math 3/3)
+    --   3) v_att_unpinned (EVALUATED, question_version_id = NULL on MANUAL_AUTHORED multi-version paper-question -> Legacy / Unattributed Subject 4/4)
+    --   4) v_att_missing (EVALUATED without attempt_evaluations -> excluded!)
     -- Attempts for Stu B:
-    --   4) v_att_stu_b (must never appear in Stu A results)
+    --   5) v_att_stu_b (must never appear in Stu A results)
     INSERT INTO public.user_attempts (
       id, user_id, paper_id, status, submission_reason, started_at, expires_at, submitted_at, evaluated_at, is_submitted, score, max_score
     )
     VALUES
       (v_att_mock, v_stu_a, v_mock_id, 'EVALUATED', 'USER_SUBMITTED', '2026-12-10T10:00:00Z', '2026-12-10T10:30:00Z', '2026-12-10T10:15:00Z', '2026-12-10T10:15:01Z', true, 2, 5),
       (v_att_hist, v_stu_a, v_hist_id, 'EVALUATED', 'USER_SUBMITTED', '2026-12-12T10:00:00Z', '2026-12-12T12:30:00Z', '2026-12-12T10:20:00Z', '2026-12-12T10:20:01Z', true, 3, 3),
+      (v_att_unpinned, v_stu_a, v_hist_unpinned_id, 'EVALUATED', 'USER_SUBMITTED', '2026-12-09T10:00:00Z', '2026-12-09T12:30:00Z', '2026-12-09T10:20:00Z', '2026-12-09T10:20:01Z', true, 4, 4),
       (v_att_missing, v_stu_a, v_hist_id, 'EVALUATED', 'USER_SUBMITTED', '2026-12-13T09:00:00Z', '2026-12-13T11:30:00Z', '2026-12-13T09:10:00Z', '2026-12-13T09:10:01Z', true, 0, 0),
       (v_att_stu_b, v_stu_b, v_mock_id, 'EVALUATED', 'USER_SUBMITTED', '2026-12-12T11:00:00Z', '2026-12-12T11:30:00Z', '2026-12-12T11:10:00Z', '2026-12-12T11:10:01Z', true, 5, 5);
 
@@ -206,6 +284,7 @@ BEGIN
       (v_ev_sup, v_att_mock, 1, false, 'INITIAL_SUBMISSION', 99, 99, 99, 100, 100, 5, 0, 0, '2026-12-10T10:15:01Z'),
       (v_ev_mock, v_att_mock, 2, true, 'ANSWER_KEY_REVISION', 2, 2, 5, 40, 50, 1, 1, 0, '2026-12-10T10:45:00Z'),
       (v_ev_hist, v_att_hist, 1, true, 'INITIAL_SUBMISSION', 3, 3, 3, 100, 100, 1, 0, 0, '2026-12-12T10:20:01Z'),
+      (v_ev_unpinned, v_att_unpinned, 1, true, 'INITIAL_SUBMISSION', 4, 4, 4, 100, 100, 1, 0, 0, '2026-12-09T10:20:01Z'),
       (v_ev_stu_b, v_att_stu_b, 1, true, 'INITIAL_SUBMISSION', 5, 5, 5, 100, 100, 2, 0, 0, '2026-12-12T11:10:01Z');
 
     INSERT INTO public.attempt_evaluation_items (
@@ -215,8 +294,10 @@ BEGIN
       (v_ev_sup, v_q1.question_id, v_q1.id, v_ak1_id, 1, 'A', 'correct', true, 99, 99),
       (v_ev_mock, v_q1.question_id, v_q1.id, v_ak1_id, 1, 'B', 'incorrect', false, 0, 3),
       (v_ev_mock, v_q2.question_id, v_q2.id, v_ak2_id, 1, 'B', 'correct', true, 2, 2),
-      -- Legacy historical item intentionally leaves question_version_id NULL
-      (v_ev_hist, v_q1.question_id, NULL, v_ak1_id, 1, 'A', 'correct', true, 3, 3),
+      -- Legacy SEED_IMPORT paper-owned item intentionally leaves question_version_id NULL
+      (v_ev_hist, v_q_seed_id, NULL, v_ak_seed_id, 1, 'A', 'correct', true, 3, 3),
+      -- Unpinned multi-version historical paper-question item leaves question_version_id NULL
+      (v_ev_unpinned, v_q_multi.question_id, NULL, v_ak_multi_id, 2, 'B', 'correct', true, 4, 4),
       (v_ev_stu_b, v_q1.question_id, v_q1.id, v_ak1_id, 1, 'A', 'correct', true, 3, 3);
 
     -- Historical provenance test: edit & publish v2 of Q1 moved to Intelligence 018 with marks=10!
@@ -237,12 +318,12 @@ BEGIN
       RAISE EXCEPTION 'Expected 0 subject summary rows for empty student, got %', v_cnt;
     END IF;
 
-    -- B. Verify Math summary for Stu A (2 completed attempts: 0/3 + 3/3 = 3/6 = 50% acc & avg score; best=att_hist, latest=att_hist)
+    -- B. Verify Math summary for Stu A (3 completed attempts in scope; 2 Math attempts: 0/3 + 3/3 = 3/6 = 50% acc & avg score)
     SELECT * INTO v_math_row
     FROM public.get_student_subject_analytics_summary(v_stu_a, 'aissee', 6, NULL, NULL)
     WHERE subject_id = v_subj_math_id::text;
 
-    IF v_math_row.total_completed_attempts_in_scope <> 2
+    IF v_math_row.total_completed_attempts_in_scope <> 3
       OR v_math_row.completed_attempts_count <> 2
       OR v_math_row.total_questions <> 2
       OR v_math_row.correct_count <> 1
@@ -254,6 +335,37 @@ BEGIN
       OR v_math_row.best_attempt_id <> v_att_hist
       OR v_math_row.latest_attempt_id <> v_att_hist THEN
       RAISE EXCEPTION 'Unexpected Mathematics summary metrics (provenance/dedup check): %', row_to_json(v_math_row);
+    END IF;
+
+    -- B2. Verify Intelligence 018 summary is NOT contaminated by unpinned multi-version question v2
+    SELECT * INTO v_intel_row
+    FROM public.get_student_subject_analytics_summary(v_stu_a, 'aissee', 6, NULL, NULL)
+    WHERE subject_id = v_subj_alt_id::text;
+    IF v_intel_row.completed_attempts_count <> 1
+      OR v_intel_row.marks_obtained <> 2
+      OR v_intel_row.total_marks_available <> 2 THEN
+      RAISE EXCEPTION 'Unexpected Intelligence 018 contamination: %', row_to_json(v_intel_row);
+    END IF;
+
+    -- B3. Verify unpinned multi-version paper-question surfaces explicit legacy/unattributed bucket
+    SELECT * INTO v_legacy_row
+    FROM public.get_student_subject_analytics_summary(v_stu_a, 'aissee', 6, NULL, NULL)
+    WHERE subject_id = 'legacy:unattributed';
+    IF v_legacy_row.subject_slug <> 'legacy-unattributed'
+      OR v_legacy_row.subject_name <> 'Legacy / Unattributed Subject'
+      OR v_legacy_row.completed_attempts_count <> 1
+      OR v_legacy_row.marks_obtained <> 4
+      OR v_legacy_row.total_marks_available <> 4
+      OR v_legacy_row.latest_attempt_id <> v_att_unpinned THEN
+      RAISE EXCEPTION 'Expected explicit legacy:unattributed bucket for multi-version unpinned item: %', row_to_json(v_legacy_row);
+    END IF;
+
+    SELECT * INTO v_trend_unpinned
+    FROM public.get_student_subject_trends(v_stu_a, 'aissee', 6, NULL, NULL, 20)
+    WHERE attempt_id = v_att_unpinned;
+    IF v_trend_unpinned.subject_id <> 'legacy:unattributed'
+      OR v_trend_unpinned.subject_name <> 'Legacy / Unattributed Subject' THEN
+      RAISE EXCEPTION 'Expected trend RPC to surface legacy:unattributed for multi-version unpinned item: %', row_to_json(v_trend_unpinned);
     END IF;
 
     -- C. Date range + bounded trend limit
@@ -268,8 +380,8 @@ BEGIN
     SET LOCAL ROLE authenticated;
     PERFORM set_config('request.jwt.claim.sub', v_stu_a::text, true);
     SELECT COUNT(*) INTO v_cnt FROM public.get_student_subject_analytics_summary(v_stu_a, 'aissee', 6, NULL, NULL);
-    IF v_cnt <> 2 THEN
-      RAISE EXCEPTION 'Expected authenticated own subject rows = 2, got %', v_cnt;
+    IF v_cnt <> 3 THEN
+      RAISE EXCEPTION 'Expected authenticated own subject rows = 3, got %', v_cnt;
     END IF;
 
     BEGIN
