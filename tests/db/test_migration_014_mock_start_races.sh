@@ -206,7 +206,7 @@ fi
 FROZEN_COUNT=$(psql_cmd -tAc "
 SELECT CASE
   WHEN question_order IS NOT NULL
-   AND array_length(question_order, 1) = 2
+   AND jsonb_array_length(question_order) = 2
    AND question_option_orders ? '$Q1_ID'
    AND question_option_orders ? '$Q2_ID'
   THEN 1 ELSE 0
