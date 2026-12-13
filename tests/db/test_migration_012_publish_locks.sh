@@ -193,6 +193,10 @@ SELECT * FROM public.admin_transition_question_version_lifecycle_tx(
 SELECT * FROM public.admin_transition_question_version_lifecycle_tx(
   '$Q2V_ID'::uuid, 'in_review', 'approve', '$REV_ID'::uuid, 'reviewer', 'Approved lock q2'
 );
+" >/dev/null
+
+psql_cmd -c "
+SET LOCAL ROLE service_role;
 SELECT public.admin_link_question_to_historical_paper_tx(
   '$CM_ID'::uuid, 'content_manager', '$PAPER2_ID'::uuid, '$Q2_ID'::uuid, 1
 );
