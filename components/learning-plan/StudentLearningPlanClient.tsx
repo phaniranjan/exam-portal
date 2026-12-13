@@ -85,6 +85,56 @@ export default function StudentLearningPlanClient({
   const [errorState, setErrorState] = useState<LearningPlanErrorState | null>(initialError);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isSigningOut, setIsSigningOut] = useState<boolean>(false);
+  const [startingSubjectId, setStartingSubjectId] = useState<string | null>(null);
+  const [practiceStartError, setPracticeStartError] = useState<string | null>(null);
+
+  const handleStartSubjectPractice = useCallback(
+    async (subjectId: string) => {
+      if (!plan || startingSubjectId !== null) return;
+      setStartingSubjectId(subjectId);
+      setPracticeStartError(null);
+
+      try {
+        const res = await fetch('/api/student/practice-sessions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            examSlug: plan.exam.slug,
+            subjectId,
+            questionCount: 10,
+          }),
+        });
+
+        if (res.status === 401) {
+          router.replace('/login?reason=session_expired');
+          return;
+        }
+
+        if (!res.ok) {
+          const payload = (await res.json().catch(() => ({}))) as { error?: string };
+          setPracticeStartError(
+            payload.error ?? 'Could not start subject practice right now.'
+          );
+          return;
+        }
+
+        const started = (await res.json()) as { sessionId?: string };
+        if (!started.sessionId) {
+          setPracticeStartError('Invalid practice session response received.');
+          return;
+        }
+
+        router.push(`/practice/session/${encodeURIComponent(started.sessionId)}`);
+      } catch {
+        setPracticeStartError(
+          'Network error while starting practice. Please try again.'
+        );
+      } finally {
+        setStartingSubjectId(null);
+      }
+    },
+    [plan, router, startingSubjectId]
+  );
 
   const loadPriorities = useCallback(
     async (examSlug: string) => {
@@ -322,6 +372,16 @@ export default function StudentLearningPlanClient({
       </header>
 
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-10 space-y-6">
+        {/* Practice Start Error Banner */}
+        {practiceStartError && (
+          <div
+            role="alert"
+            className="rounded-2xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/60 px-4 py-3 text-sm text-red-900 dark:text-red-200 flex items-center justify-between gap-3"
+          >
+            <span>{practiceStartError}</span>
+          </div>
+        )}
+
         {/* Inline Error Banner when refreshing fails while prior plan is visible */}
         {errorState && (
           <div
@@ -625,11 +685,36 @@ export default function StudentLearningPlanClient({
                       </div>
                     </div>
 
-                    {/* Recommended Paper Actions */}
-                    <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                    {/* Recommended Practice & Paper Actions */}
+                    <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
                       <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                         Recommended Next Step
                       </div>
+
+                      {subj.availability.eligiblePublishedQuestionsCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void handleStartSubjectPractice(subj.subjectId)}
+                          disabled={startingSubjectId !== null}
+                          data-testid={`start-practice-${subj.subjectSlug}`}
+                          className="w-full flex items-center justify-between gap-3 p-3 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white transition-colors"
+                        >
+                          <div className="text-left">
+                            <div className="text-xs sm:text-sm font-bold">
+                              {startingSubjectId === subj.subjectId
+                                ? 'Starting Subject Practice...'
+                                : `Practice ${subj.subjectName}`}
+                            </div>
+                            <div className="text-[11px] text-blue-100">
+                              Focused 10-question drill • Server-timed &amp; graded
+                            </div>
+                          </div>
+                          <span className="inline-flex items-center space-x-1 text-xs font-bold shrink-0">
+                            <PlayCircle className="w-4 h-4" />
+                            <span>Start</span>
+                          </span>
+                        </button>
+                      )}
 
                       {safeActions.length > 0 ? (
                         <div className="space-y-2">

@@ -569,4 +569,76 @@ describe('Phase 3.3.3.1 StudentLearningPlanService (TDD)', () => {
       })
     ).rejects.toThrow(StudentAuthForbiddenError);
   });
+
+  it('merges completed practice session aggregates into learning plan priorities without altering mock analytics', async () => {
+    const updatedPlan = buildStudentLearningPlanPriorities({
+      student: makeStudent(),
+      exam: aisseeExam,
+      targetClass: 6,
+      curriculumSubjects: [
+        makeCurriculum({
+          subjectId: 'subj-math',
+          subjectSlug: 'mathematics',
+          subjectName: 'Mathematics',
+          displayOrder: 1,
+          eligiblePublishedQuestionsCount: 20,
+          freshQuestionsCount: 10,
+        }),
+        makeCurriculum({
+          subjectId: 'subj-gk',
+          subjectSlug: 'general-knowledge',
+          subjectName: 'General Knowledge',
+          displayOrder: 2,
+          eligiblePublishedQuestionsCount: 15,
+          freshQuestionsCount: 5,
+        }),
+      ],
+      subjectAnalytics: makeSubjectAnalyticsDto([]),
+      paperActions: [],
+      practiceSummaries: [
+        {
+          subjectId: 'subj-math',
+          completedSessionsCount: 2,
+          answeredQuestions: 10,
+          correctCount: 9,
+          incorrectCount: 1,
+          unansweredCount: 0,
+          marksObtained: 27,
+          totalMarksAvailable: 30,
+          scorePercentageSum: 180,
+        },
+        {
+          subjectId: 'subj-gk',
+          completedSessionsCount: 2,
+          answeredQuestions: 10,
+          correctCount: 3,
+          incorrectCount: 7,
+          unansweredCount: 0,
+          marksObtained: 9,
+          totalMarksAvailable: 30,
+          scorePercentageSum: 60,
+        },
+      ],
+      nowIso: '2026-12-13T18:45:00.000Z',
+    });
+
+    expect(updatedPlan.summary.untouchedSubjectsCount).toBe(0);
+    expect(updatedPlan.summary.needsAttentionCount).toBe(1);
+    expect(updatedPlan.summary.onTrackCount).toBe(1);
+
+    // GK (30% accuracy) is ranked #1 NEEDS_ATTENTION above Math (90% accuracy ON_TRACK)
+    expect(updatedPlan.subjects[0]!.subjectSlug).toBe('general-knowledge');
+    expect(updatedPlan.subjects[0]!.status).toBe('NEEDS_ATTENTION');
+    expect(updatedPlan.subjects[0]!.evidence).toEqual({
+      completedAttempts: 2,
+      answeredQuestions: 10,
+      accuracyPercentage: 30,
+      scorePercentage: 30,
+    });
+    expect(updatedPlan.subjects[0]!.availability.freshQuestionsCount).toBe(5);
+
+    expect(updatedPlan.subjects[1]!.subjectSlug).toBe('mathematics');
+    expect(updatedPlan.subjects[1]!.status).toBe('ON_TRACK');
+    expect(updatedPlan.subjects[1]!.evidence?.accuracyPercentage).toBe(90);
+  });
 });
