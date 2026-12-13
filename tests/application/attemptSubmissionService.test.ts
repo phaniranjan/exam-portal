@@ -828,4 +828,49 @@ describe('AttemptSubmissionService (PR #6)', () => {
     expect(attempts.get(started.attemptId)?.status).toBe('IN_PROGRESS');
     expect(evaluations.size).toBe(0);
   });
+
+  it('produces exactly one evaluation when two tabs submit simultaneously with distinct idempotency keys and replays existing evaluation on same-key retry', async () => {
+    const { repo, evaluations, getCounts } = makeInMemoryRepo();
+    const service = new AttemptSubmissionService(repo, {
+      now: () => new Date('2026-12-11T10:05:00.000Z'),
+    });
+
+    const started = await service.startOrResumeAttempt({
+      actorUserId: 'user-1',
+      paperIdentifier: 'aissee',
+    });
+
+    const payload = {
+      attemptId: started.attemptId,
+      actorUserId: 'user-1',
+      sessionToken: started.activeSessionToken,
+      responses: { 'd0000000-0000-0000-0000-000000000001': 'A' },
+    };
+
+    const settled = await Promise.allSettled([
+      service.submitAndEvaluateAttempt({ ...payload, idempotencyKey: 'tab-1-key' }),
+      service.submitAndEvaluateAttempt({ ...payload, idempotencyKey: 'tab-2-key' }),
+    ]);
+
+    const fulfilled = settled.filter((r) => r.status === 'fulfilled');
+    const rejected = settled.filter((r) => r.status === 'rejected');
+
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].reason).toBeInstanceOf(AttemptAlreadyEvaluatedError);
+    expect(evaluations.size).toBe(1);
+    expect(getCounts().saveEvalCalls).toBe(1);
+
+    // Timeout recovery: winning tab retries with its same idempotencyKey and gets the exact same evaluation
+    const winningKey =
+      settled[0].status === 'fulfilled' ? 'tab-1-key' : 'tab-2-key';
+    const replayed = await service.submitAndEvaluateAttempt({
+      ...payload,
+      idempotencyKey: winningKey,
+    });
+    expect(replayed.attemptId).toBe(started.attemptId);
+    expect(replayed.score).toBe(3);
+    expect(evaluations.size).toBe(1);
+    expect(getCounts().saveEvalCalls).toBe(1);
+  });
 });

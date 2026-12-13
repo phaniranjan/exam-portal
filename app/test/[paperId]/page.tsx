@@ -18,7 +18,7 @@ async function ExamPaperLoader({ params }: PageProps) {
   } catch (err) {
     if (err instanceof ExamCatalogError) {
       return (
-        <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-4">
+        <main className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-4">
           <div className="max-w-md w-full bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-md p-6 text-center space-y-4">
             <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">
               Exam Service Unavailable
@@ -28,12 +28,12 @@ async function ExamPaperLoader({ params }: PageProps) {
             </p>
             <Link
               href="/"
-              className="inline-flex items-center justify-center px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors"
+              className="inline-flex items-center justify-center px-5 py-2.5 min-h-[44px] rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold transition-colors"
             >
               Return Home
             </Link>
           </div>
-        </div>
+        </main>
       );
     }
     throw err;
@@ -59,14 +59,14 @@ export default function TestPage({ params }: PageProps) {
   return (
     <Suspense
       fallback={
-        <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950">
+        <main className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950">
           <div className="flex flex-col items-center space-y-3">
             <div className="w-8 h-8 border-4 border-blue-600 border-t-transparent rounded-full animate-spin" />
-            <p className="text-sm font-medium text-slate-600 dark:text-slate-400">
+            <h1 className="text-sm font-medium text-slate-700 dark:text-slate-300">
               Loading exam session...
-            </p>
+            </h1>
           </div>
-        </div>
+        </main>
       }
     >
       <ExamPaperLoader params={params} />

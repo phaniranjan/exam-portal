@@ -29,7 +29,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
     if (!isSupabaseServerConfigured() || !isServiceRoleConfigured()) {
       return NextResponse.json(
         { error: 'Submission service is not configured.' },
-        { status: 503 }
+        { status: 503, headers: { 'Cache-Control': 'no-store' } }
       );
     }
 
@@ -37,14 +37,20 @@ export async function POST(req: NextRequest, context: RouteContext) {
     const { attemptId } = await context.params;
     const normalizedAttemptId = attemptId?.trim();
     if (!normalizedAttemptId) {
-      return NextResponse.json({ error: 'attemptId is required.' }, { status: 400 });
+      return NextResponse.json(
+        { error: 'attemptId is required.' },
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
+      );
     }
 
     let body: SubmitAttemptRequestBody;
     try {
       body = (await req.json()) as SubmitAttemptRequestBody;
     } catch {
-      return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
+      return NextResponse.json(
+        { error: 'Invalid JSON request body.' },
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
+      );
     }
 
     assertBodyClaimedUserIdMatchesActor(actor.student.id, body);
@@ -54,7 +60,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
     if (!idempotencyKey) {
       return NextResponse.json(
         { error: 'Idempotency-Key header or idempotencyKey is required.' },
-        { status: 400 }
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
       );
     }
 
@@ -68,8 +74,13 @@ export async function POST(req: NextRequest, context: RouteContext) {
       paletteStatus: body.paletteStatus,
     });
 
-    return NextResponse.json(review, { status: 200 });
+    return NextResponse.json(review, {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+    });
   } catch (err) {
-    return toSubmissionErrorResponse(err);
+    const res = toSubmissionErrorResponse(err);
+    res.headers.set('Cache-Control', 'no-store');
+    return res;
   }
 }

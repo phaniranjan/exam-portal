@@ -29,7 +29,7 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
     if (!isSupabaseServerConfigured() || !isServiceRoleConfigured()) {
       return NextResponse.json(
         { error: 'Attempt sync service is not configured.' },
-        { status: 503 }
+        { status: 503, headers: { 'Cache-Control': 'no-store' } }
       );
     }
 
@@ -37,14 +37,20 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
     const { attemptId } = await context.params;
     const normalizedAttemptId = attemptId?.trim();
     if (!normalizedAttemptId) {
-      return NextResponse.json({ error: 'attemptId is required.' }, { status: 400 });
+      return NextResponse.json(
+        { error: 'attemptId is required.' },
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
+      );
     }
 
     let body: SyncAttemptRequestBody;
     try {
       body = (await req.json()) as SyncAttemptRequestBody;
     } catch {
-      return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
+      return NextResponse.json(
+        { error: 'Invalid JSON request body.' },
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
+      );
     }
 
     assertBodyClaimedUserIdMatchesActor(actor.student.id, body);
@@ -54,7 +60,7 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
     if (!sessionToken) {
       return NextResponse.json(
         { error: 'sessionToken is required for response sync.' },
-        { status: 400 }
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
       );
     }
 
@@ -65,7 +71,7 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
     ) {
       return NextResponse.json(
         { error: 'expectedSyncVersion must be a non-negative integer.' },
-        { status: 400 }
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
       );
     }
 
@@ -90,8 +96,13 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
       paletteStatus,
     });
 
-    return NextResponse.json(synced, { status: 200 });
+    return NextResponse.json(synced, {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+    });
   } catch (err) {
-    return toSubmissionErrorResponse(err);
+    const res = toSubmissionErrorResponse(err);
+    res.headers.set('Cache-Control', 'no-store');
+    return res;
   }
 }

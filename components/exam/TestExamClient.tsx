@@ -1,17 +1,27 @@
 'use client';
 
 import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
+import Link from 'next/link';
 import { useCBT } from '@/hooks/useCBT';
 import { resolveDisplayedOptionLabel } from '@/lib/optionOrder';
 import {
+  clearPersistedAttemptIdempotencyKey,
   executeExpirySubmitFlow,
   executeManualSubmitFlow,
+  getOrPersistAttemptIdempotencyKey,
   startAttemptSession,
   submitDevDemoPaper,
   syncAttemptSession,
   type ClientAttemptSession,
   type ResponseSnapshot,
 } from '@/lib/cbtAttemptClient';
+import {
+  clearReconciliationRecord,
+  extractUnsyncedResponseDiff,
+  persistReconciliationRecord,
+  resolveOrderedQuestionIds,
+  type UnsyncedResponseDiffEntry,
+} from '@/lib/cbtExecutionHelpers';
 import TimerHeader from '@/components/exam/TimerHeader';
 import QuestionCard from '@/components/exam/QuestionCard';
 import QuestionPalette from '@/components/exam/QuestionPalette';
@@ -60,32 +70,30 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
 
   const questions = useMemo(() => {
     const order = attemptSession?.questionOrder;
-    if (!order || order.length === 0) {
-      return initialQuestions;
-    }
+    const orderedIds = resolveOrderedQuestionIds(
+      initialQuestions.map((q) => q.id),
+      order
+    );
     const byId = new Map(initialQuestions.map((q) => [q.id, q]));
-    const ordered: PublicQuestion[] = [];
-    const seen = new Set<string>();
-    for (const qId of order) {
-      const matched = byId.get(qId);
-      if (matched && !seen.has(qId)) {
-        seen.add(qId);
-        ordered.push(matched);
-      }
-    }
-    for (const q of initialQuestions) {
-      if (!seen.has(q.id)) {
-        ordered.push(q);
-      }
-    }
-    return ordered;
+    return orderedIds
+      .map((id) => byId.get(id))
+      .filter((q): q is PublicQuestion => Boolean(q));
   }, [initialQuestions, attemptSession?.questionOrder]);
   const questionIds = useMemo(() => questions.map((q) => q.id), [questions]);
   const [authRequired, setAuthRequired] = useState(false);
   const [demoUnavailableDb, setDemoUnavailableDb] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [syncStatus, setSyncStatus] = useState<
+    'idle' | 'saving' | 'saved' | 'offline' | 'error' | 'conflict' | 'expired' | 'unauthenticated'
+  >('idle');
+  const [tabConflictLocked, setTabConflictLocked] = useState(false);
+  const [reconciliationDiff, setReconciliationDiff] = useState<Record<
+    string,
+    UnsyncedResponseDiffEntry
+  > | null>(null);
   const [attemptEpoch, setAttemptEpoch] = useState(0);
   const submitIdempotencyKeyRef = useRef<string | null>(null);
+  const submitInFlightRef = useRef<boolean>(false);
   const syncVersionRef = useRef<number>(0);
   const lastSyncedFingerprintRef = useRef<string>('');
   const lastAcknowledgedSnapshotRef = useRef<ResponseSnapshot>({
@@ -93,19 +101,57 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     paletteStatus: {},
   });
   const inFlightSyncPromiseRef = useRef<Promise<void> | null>(null);
+  const pendingResyncRef = useRef<boolean>(false);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSubmitTriggerRef = useRef<'manual' | 'expiry'>('manual');
   const syncInFlightRef = useRef<boolean>(false);
+  const tabInstanceIdRef = useRef<string | null>(null);
+  const flushSyncToServerRef = useRef<(forceHeartbeat?: boolean) => Promise<void>>(
+    async () => {}
+  );
 
-  const getOrCreateSubmitIdempotencyKey = useCallback(() => {
-    if (!submitIdempotencyKeyRef.current) {
-      submitIdempotencyKeyRef.current =
+  useEffect(() => {
+    if (!tabInstanceIdRef.current) {
+      tabInstanceIdRef.current =
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
-          : `submit-${paper.id}-${Date.now()}`;
+          : `tab-${Date.now()}`;
     }
-    return submitIdempotencyKeyRef.current;
-  }, [paper.id]);
+  }, []);
+
+  const getOrCreateSubmitIdempotencyKey = useCallback(
+    (activeAttemptId?: string | null) => {
+      if (activeAttemptId && typeof window !== 'undefined') {
+        const persisted = getOrPersistAttemptIdempotencyKey(
+          activeAttemptId,
+          () =>
+            typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+              ? crypto.randomUUID()
+              : `submit-${paper.id}-${Date.now()}`,
+          window.localStorage
+        );
+        submitIdempotencyKeyRef.current = persisted;
+        return persisted;
+      }
+      if (!submitIdempotencyKeyRef.current) {
+        submitIdempotencyKeyRef.current =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `submit-${paper.id}-${Date.now()}`;
+      }
+      return submitIdempotencyKeyRef.current;
+    },
+    [paper.id]
+  );
+
+  const resolveOrderedIds = useCallback(
+    (order?: readonly string[] | null): string[] =>
+      resolveOrderedQuestionIds(
+        initialQuestions.map((q) => q.id),
+        order
+      ),
+    [initialQuestions]
+  );
 
   // Reference to submit handler for auto-submit timer callback
   const finalSubmitRef = useRef<(trigger?: 'manual' | 'expiry') => void>(() => {});
@@ -119,6 +165,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     responses,
     paletteStatus,
     secondsRemaining,
+    isDeadlineElapsed,
     isSubmitted,
     stats,
     selectOption,
@@ -129,11 +176,14 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     goToPrevious,
     submitExam,
     resetExam,
+    syncServerClock,
     applyServerAttemptSnapshot,
   } = useCBT({
     paperId: paper.id,
+    attemptId: attemptSession?.attemptId ?? null,
     questionIds,
     durationMinutes: paper.duration_minutes,
+    requireServerTimer: !demoUnavailableDb && !authRequired,
     onAutoSubmit: handleAutoSubmit,
   });
 
@@ -142,6 +192,71 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     () => passages.find((p) => p.id === currentQuestion?.passage_id) || null,
     [passages, currentQuestion]
   );
+
+  // BroadcastChannel multi-tab awareness for active/submitted attempts
+  const broadcastAttemptEvent = useCallback(
+    (event: {
+      type: 'ATTEMPT_SUBMITTED' | 'ATTEMPT_CONFLICT';
+      attemptId: string;
+    }) => {
+      if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
+      try {
+        const channel = new BroadcastChannel(`exam-portal-cbt-${paper.id}`);
+        channel.postMessage({
+          ...event,
+          tabId: tabInstanceIdRef.current,
+        });
+        channel.close();
+      } catch {
+        // BroadcastChannel optional fallback
+      }
+    },
+    [paper.id]
+  );
+
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      typeof BroadcastChannel === 'undefined' ||
+      !attemptSession?.attemptId
+    ) {
+      return;
+    }
+
+    const channel = new BroadcastChannel(`exam-portal-cbt-${paper.id}`);
+    channel.onmessage = (msg: MessageEvent<unknown>) => {
+      const data = msg.data as {
+        type?: string;
+        attemptId?: string;
+        tabId?: string;
+      } | null;
+      if (
+        !data ||
+        data.tabId === tabInstanceIdRef.current ||
+        data.attemptId !== attemptSession.attemptId
+      ) {
+        return;
+      }
+
+      if (data.type === 'ATTEMPT_SUBMITTED') {
+        setTabConflictLocked(true);
+        setSyncStatus('conflict');
+        setSyncNotice(
+          'This exam attempt was submitted in another tab. Editing is locked in this tab.'
+        );
+      } else if (data.type === 'ATTEMPT_CONFLICT') {
+        setTabConflictLocked(true);
+        setSyncStatus('conflict');
+        setSyncNotice(
+          'Session updated in another tab or window. Reload this page to resume safely.'
+        );
+      }
+    };
+
+    return () => {
+      channel.close();
+    };
+  }, [paper.id, attemptSession?.attemptId]);
 
   // 1. Start or resume server-authoritative attempt session via POST /api/attempts
   useEffect(() => {
@@ -157,7 +272,9 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
           setAttemptSession(outcome.session);
           setAuthRequired(false);
           setDemoUnavailableDb(false);
+          setTabConflictLocked(false);
           setSyncNotice(null);
+          setSyncStatus('saved');
           syncVersionRef.current = outcome.session.lastSyncVersion;
           lastAcknowledgedSnapshotRef.current = {
             responses: { ...outcome.session.responses },
@@ -166,8 +283,12 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
           lastSyncedFingerprintRef.current = JSON.stringify(
             lastAcknowledgedSnapshotRef.current
           );
+          const orderedIds = resolveOrderedIds(outcome.session.questionOrder);
           applyServerAttemptSnapshot({
+            attemptId: outcome.session.attemptId,
             expiresAt: outcome.session.expiresAt,
+            serverTime: outcome.session.serverTime,
+            orderedQuestionIds: orderedIds,
             responses: outcome.session.responses,
             paletteStatus: outcome.session.paletteStatus,
           });
@@ -175,10 +296,12 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
           setAttemptSession(null);
           setAuthRequired(true);
           setDemoUnavailableDb(false);
+          setSyncStatus('unauthenticated');
         } else if (outcome.kind === 'service_unavailable') {
           setAttemptSession(null);
           setAuthRequired(false);
           setDemoUnavailableDb(true);
+          setSyncStatus('idle');
         } else {
           setSubmitError(outcome.message);
         }
@@ -192,12 +315,42 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isHydrated, isSubmitted, paper.id, attemptEpoch, applyServerAttemptSnapshot]);
+  }, [
+    isHydrated,
+    isSubmitted,
+    paper.id,
+    attemptEpoch,
+    applyServerAttemptSnapshot,
+    resolveOrderedIds,
+  ]);
 
   // 2. Synchronize responses monotonically on meaningful changes & 15s heartbeat
   const flushSyncToServer = useCallback(
     async (forceHeartbeat = false) => {
-      if (!attemptSession || isSubmitted || isSubmitting || syncInFlightRef.current) return;
+      if (
+        !attemptSession ||
+        isSubmitted ||
+        isDeadlineElapsed ||
+        isSubmitting ||
+        tabConflictLocked ||
+        syncStatus === 'unauthenticated' ||
+        syncStatus === 'expired'
+      ) {
+        return;
+      }
+
+      if (syncInFlightRef.current) {
+        pendingResyncRef.current = true;
+        return;
+      }
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setSyncStatus('offline');
+        setSyncNotice(
+          'You are offline. Answers are saved locally and will sync automatically when reconnected.'
+        );
+        return;
+      }
 
       const snapshot: ResponseSnapshot = {
         responses: { ...responses },
@@ -209,6 +362,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
       }
 
       syncInFlightRef.current = true;
+      setSyncStatus('saving');
       const runPromise = (async () => {
         try {
           const outcome = await syncAttemptSession({
@@ -223,17 +377,43 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
             syncVersionRef.current = outcome.lastSyncVersion;
             lastAcknowledgedSnapshotRef.current = snapshot;
             lastSyncedFingerprintRef.current = fingerprint;
+            syncServerClock(outcome.syncedAt, outcome.expiresAt);
+            setSyncStatus('saved');
             setSyncNotice(null);
-          } else if (outcome.kind === 'conflict') {
+          } else if (outcome.kind === 'unauthenticated') {
+            setSyncStatus('unauthenticated');
+            setAuthRequired(true);
             setSyncNotice(
-              'Session conflict: this attempt was updated from another tab or window. Reload to resume safely.'
+              'Your student login session expired. Sign in again to continue syncing; recent answers remain saved in this browser.'
             );
+          } else if (outcome.kind === 'conflict') {
+            setTabConflictLocked(true);
+            setSyncStatus('conflict');
+            setSyncNotice(
+              'Session conflict: this attempt was updated or submitted from another tab. Reload to resume safely.'
+            );
+            broadcastAttemptEvent({
+              type: 'ATTEMPT_CONFLICT',
+              attemptId: attemptSession.attemptId,
+            });
           } else if (outcome.kind === 'expired') {
+            setSyncStatus('expired');
             setSyncNotice('Authoritative exam time expired. Finalizing submission...');
             finalSubmitRef.current('expiry');
+          } else {
+            setSyncStatus('error');
+            setSyncNotice(
+              'Could not sync recent changes with the server. Answers are saved locally; retrying...'
+            );
           }
         } catch {
-          // Retain local buffer & prior lastAcknowledgedSnapshot on transient network blip
+          const offlineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+          setSyncStatus(offlineNow ? 'offline' : 'error');
+          setSyncNotice(
+            offlineNow
+              ? 'Connection lost. Answers are saved locally and will sync automatically when online.'
+              : 'Temporary network error while saving responses. Your answers remain saved locally.'
+          );
         } finally {
           syncInFlightRef.current = false;
           inFlightSyncPromiseRef.current = null;
@@ -242,12 +422,75 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
 
       inFlightSyncPromiseRef.current = runPromise;
       await runPromise;
+
+      if (pendingResyncRef.current) {
+        pendingResyncRef.current = false;
+        void flushSyncToServerRef.current(false);
+      }
     },
-    [attemptSession, isSubmitted, isSubmitting, responses, paletteStatus]
+    [
+      attemptSession,
+      isSubmitted,
+      isDeadlineElapsed,
+      isSubmitting,
+      tabConflictLocked,
+      syncStatus,
+      responses,
+      paletteStatus,
+      syncServerClock,
+      broadcastAttemptEvent,
+    ]
   );
 
+  // Automatic clock/response sync and expiry finalization retry on network reconnect
   useEffect(() => {
-    if (!attemptSession || isSubmitted || isSubmitting) return;
+    if (typeof window === 'undefined' || !attemptSession || isSubmitted) return;
+
+    const handleOnline = () => {
+      if (isDeadlineElapsed) {
+        if (!submitInFlightRef.current) {
+          finalSubmitRef.current('expiry');
+        }
+        return;
+      }
+      if (!tabConflictLocked && syncStatus !== 'unauthenticated') {
+        void flushSyncToServer(true);
+      }
+    };
+    const handleOffline = () => {
+      setSyncStatus('offline');
+      setSyncNotice(
+        isDeadlineElapsed
+          ? 'Exam time elapsed while offline. Waiting for connection to finalize submission...'
+          : 'You are offline. Answers are saved locally and will sync automatically when reconnected.'
+      );
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [
+    attemptSession,
+    isSubmitted,
+    isDeadlineElapsed,
+    tabConflictLocked,
+    syncStatus,
+    flushSyncToServer,
+  ]);
+
+  useEffect(() => {
+    if (
+      !attemptSession ||
+      isSubmitted ||
+      isDeadlineElapsed ||
+      isSubmitting ||
+      tabConflictLocked
+    ) {
+      return;
+    }
     const timeoutId = setTimeout(() => {
       void flushSyncToServer(false);
     }, 800);
@@ -258,35 +501,83 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
         debounceTimerRef.current = null;
       }
     };
-  }, [attemptSession, isSubmitted, isSubmitting, responses, paletteStatus, flushSyncToServer]);
+  }, [
+    attemptSession,
+    isSubmitted,
+    isDeadlineElapsed,
+    isSubmitting,
+    tabConflictLocked,
+    responses,
+    paletteStatus,
+    flushSyncToServer,
+  ]);
 
   useEffect(() => {
-    if (!attemptSession || isSubmitted || isSubmitting) return;
+    if (
+      !attemptSession ||
+      isSubmitted ||
+      isDeadlineElapsed ||
+      isSubmitting ||
+      tabConflictLocked
+    ) {
+      return;
+    }
     const intervalId = setInterval(() => {
       void flushSyncToServer(true);
     }, 15000);
     return () => clearInterval(intervalId);
-  }, [attemptSession, isSubmitted, isSubmitting, flushSyncToServer]);
+  }, [
+    attemptSession,
+    isSubmitted,
+    isDeadlineElapsed,
+    isSubmitting,
+    tabConflictLocked,
+    flushSyncToServer,
+  ]);
 
-  // 3. Final submission trigger via POST /api/attempts/[attemptId]/submit
+  // 3. Final submission trigger via POST /api/attempts/[attemptId]/submit (idempotent & single-flight guarded)
   const handleFinalSubmit = async (trigger: 'manual' | 'expiry' = 'manual') => {
+    if (submitInFlightRef.current || isSubmitted) return;
+    submitInFlightRef.current = true;
+    const effectiveTrigger: 'manual' | 'expiry' =
+      isDeadlineElapsed ? 'expiry' : trigger;
+
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
 
-    lastSubmitTriggerRef.current = trigger;
+    lastSubmitTriggerRef.current = effectiveTrigger;
     setIsSubmitModalOpen(false);
     setIsSubmitting(true);
     setSubmitError(null);
 
-    const idempotencyKey = getOrCreateSubmitIdempotencyKey();
+    const idempotencyKey = getOrCreateSubmitIdempotencyKey(attemptSession?.attemptId ?? null);
 
     try {
       if (attemptSession) {
+        if (effectiveTrigger === 'expiry') {
+          const offlineDiff = extractUnsyncedResponseDiff(
+            responses,
+            lastAcknowledgedSnapshotRef.current.responses
+          );
+          if (Object.keys(offlineDiff).length > 0) {
+            if (typeof window !== 'undefined') {
+              persistReconciliationRecord(
+                attemptSession.attemptId,
+                offlineDiff,
+                window.localStorage
+              );
+            }
+            setReconciliationDiff(offlineDiff);
+          } else {
+            setReconciliationDiff(null);
+          }
+        }
+
         const currentFingerprint = JSON.stringify({ responses, paletteStatus });
         const outcome =
-          trigger === 'expiry'
+          effectiveTrigger === 'expiry'
             ? await executeExpirySubmitFlow({
                 attemptId: attemptSession.attemptId,
                 sessionToken: attemptSession.activeSessionToken,
@@ -318,16 +609,47 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
               });
 
         if (outcome.kind === 'evaluated') {
+          if (typeof window !== 'undefined') {
+            clearPersistedAttemptIdempotencyKey(attemptSession.attemptId, window.localStorage);
+          }
+          broadcastAttemptEvent({
+            type: 'ATTEMPT_SUBMITTED',
+            attemptId: attemptSession.attemptId,
+          });
           setServerResult(outcome.review);
           submitExam();
-        } else {
-          setSubmitError(outcome.message);
+          return;
         }
+
+        if (outcome.kind === 'unauthenticated') {
+          setSyncStatus('unauthenticated');
+          setAuthRequired(true);
+          setSubmitError(
+            'Your session expired before submission completed. Sign in again without closing this tab and click Retry Submit.'
+          );
+          submitInFlightRef.current = false;
+          return;
+        }
+
+        if (outcome.kind === 'conflict') {
+          setTabConflictLocked(true);
+          setSyncStatus('conflict');
+          setSubmitError(
+            outcome.message ||
+              'This attempt was already submitted or modified in another tab. Check My Results or reload.'
+          );
+          submitInFlightRef.current = false;
+          return;
+        }
+
+        setSubmitError(outcome.message);
+        submitInFlightRef.current = false;
         return;
       }
 
       if (authRequired) {
         setSubmitError('Please sign in to start and submit an official exam attempt.');
+        submitInFlightRef.current = false;
         return;
       }
 
@@ -344,19 +666,23 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
           submitExam();
         } else {
           setSubmitError(demoOutcome.message);
+          submitInFlightRef.current = false;
         }
         return;
       }
 
       setSubmitError('Exam attempt session has not been initialized yet. Please retry.');
+      submitInFlightRef.current = false;
     } catch {
       setSubmitError('Network error while submitting test. Your responses are saved locally; please retry.');
+      submitInFlightRef.current = false;
     } finally {
       setIsSubmitting(false);
     }
   };
 
   useEffect(() => {
+    flushSyncToServerRef.current = flushSyncToServer;
     finalSubmitRef.current = handleFinalSubmit;
   });
 
@@ -365,19 +691,29 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
+    const activeAttemptId = attemptSession?.attemptId;
+    if (activeAttemptId && typeof window !== 'undefined') {
+      clearPersistedAttemptIdempotencyKey(activeAttemptId, window.localStorage);
+      clearReconciliationRecord(activeAttemptId, window.localStorage);
+    }
+    setReconciliationDiff(null);
     submitIdempotencyKeyRef.current = null;
+    submitInFlightRef.current = false;
+    pendingResyncRef.current = false;
     syncVersionRef.current = 0;
     lastSyncedFingerprintRef.current = '';
     lastAcknowledgedSnapshotRef.current = { responses: {}, paletteStatus: {} };
     inFlightSyncPromiseRef.current = null;
     lastSubmitTriggerRef.current = 'manual';
     setAttemptSession(null);
+    setTabConflictLocked(false);
+    setSyncStatus('idle');
     setSyncNotice(null);
     setServerResult(null);
     setSubmitError(null);
     resetExam();
     setAttemptEpoch((prev) => prev + 1);
-  }, [resetExam]);
+  }, [attemptSession, resetExam]);
 
   const currentReview = useMemo(
     () => serverResult?.answerKey.find((item) => item.questionId === currentQuestion?.id) ?? null,
@@ -518,20 +854,45 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
             </div>
 
             {/* Actions */}
+            {reconciliationDiff && Object.keys(reconciliationDiff).length > 0 && (
+              <div
+                role="status"
+                className="rounded-xl border border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/30 p-3.5 text-left text-xs sm:text-sm text-amber-950 dark:text-amber-100"
+              >
+                <p className="font-semibold">
+                  Offline unsynced changes excluded at exam deadline ({Object.keys(reconciliationDiff).length})
+                </p>
+                <p className="mt-1 text-amber-900 dark:text-amber-200">
+                  Official evaluation used only answers acknowledged by the server before time expired.
+                  Your unacknowledged browser selections remain saved locally for reconciliation.
+                </p>
+              </div>
+            )}
+
             <div className="flex flex-col sm:flex-row items-center gap-3 pt-4">
               <button
                 type="button"
                 onClick={() => setReviewMode(true)}
-                className="w-full sm:flex-1 inline-flex items-center justify-center space-x-2 px-5 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm transition-colors shadow-xs"
+                className="w-full sm:flex-1 inline-flex items-center justify-center space-x-2 px-5 py-3 min-h-[44px] rounded-xl bg-blue-700 hover:bg-blue-800 text-white font-semibold text-sm transition-colors shadow-xs"
               >
                 <BookOpen className="w-4 h-4" />
                 <span>Review Explanations</span>
               </button>
 
+              {!isDemoUnpersisted && (
+                <Link
+                  href={`/results/${serverResult.attemptId}`}
+                  className="w-full sm:flex-1 inline-flex items-center justify-center space-x-2 px-5 py-3 min-h-[44px] rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-semibold text-sm transition-colors shadow-xs"
+                >
+                  <Trophy className="w-4 h-4" />
+                  <span>View Official Result</span>
+                </Link>
+              )}
+
               <button
                 type="button"
-              onClick={handleRestartExam}
-                className="w-full sm:flex-1 inline-flex items-center justify-center space-x-2 px-5 py-3 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold text-sm transition-colors"
+                onClick={handleRestartExam}
+                className="w-full sm:flex-1 inline-flex items-center justify-center space-x-2 px-5 py-3 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold text-sm transition-colors"
               >
                 <RotateCcw className="w-4 h-4" />
                 <span>Retake Test</span>
@@ -562,34 +923,94 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
         classLevel={paper.target_class}
         secondsRemaining={secondsRemaining}
         onSubmitClick={() => setIsSubmitModalOpen(true)}
-        isSubmitted={isSubmitted}
+        isSubmitted={isSubmitted || isDeadlineElapsed || tabConflictLocked}
       />
 
       {submitError && (
-        <div className="bg-rose-600 text-white px-4 py-2.5 text-center text-sm font-medium flex flex-wrap items-center justify-center gap-3">
+        <div
+          role="alert"
+          className="bg-rose-700 text-white px-4 py-2.5 text-center text-sm font-medium flex flex-wrap items-center justify-center gap-3"
+        >
           <span>{submitError}</span>
-          <button
-            type="button"
-            onClick={() => void handleFinalSubmit(lastSubmitTriggerRef.current)}
-            className="px-3 py-1 rounded-lg bg-white text-rose-700 font-semibold text-xs hover:bg-rose-50"
-          >
-            Retry Submit
-          </button>
+          {syncStatus === 'unauthenticated' ? (
+            <Link
+              href="/login?reason=session_expired"
+              className="px-3 py-1 rounded-lg bg-white text-rose-800 font-semibold text-xs hover:bg-rose-50"
+            >
+              Sign In Again
+            </Link>
+          ) : syncStatus === 'conflict' ? (
+            <Link
+              href="/results"
+              className="px-3 py-1 rounded-lg bg-white text-rose-800 font-semibold text-xs hover:bg-rose-50"
+            >
+              View Results
+            </Link>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleFinalSubmit(lastSubmitTriggerRef.current)}
+              className="px-3 py-1 rounded-lg bg-white text-rose-800 font-semibold text-xs hover:bg-rose-50"
+            >
+              Retry Submit
+            </button>
+          )}
         </div>
       )}
 
-      {(syncNotice || authRequired) && (
-        <div className="bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 px-4 py-2 text-center text-xs sm:text-sm font-medium border-b border-amber-200 dark:border-amber-800/60">
-          {syncNotice ??
-            'Sign-in required to persist and officially evaluate exam attempts. Practice responses remain saved locally in this tab.'}
+      {(syncNotice || authRequired || (attemptSession && syncStatus !== 'idle' && !isSubmitted)) && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`px-4 py-2 text-center text-xs sm:text-sm font-medium border-b flex flex-wrap items-center justify-center gap-3 ${
+            syncStatus === 'conflict' || syncStatus === 'unauthenticated' || syncStatus === 'offline' || syncStatus === 'error'
+              ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-950 dark:text-amber-100 border-amber-300 dark:border-amber-800/60'
+              : 'bg-slate-100 dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800'
+          }`}
+        >
+          <span>
+            {syncNotice ??
+              (authRequired
+                ? 'Sign-in required to persist and officially evaluate exam attempts. Practice responses remain saved locally in this tab.'
+                : syncStatus === 'saving'
+                  ? 'Saving answers to server...'
+                  : 'All answers saved to server')}
+          </span>
+          {syncStatus === 'error' && (
+            <button
+              type="button"
+              onClick={() => void flushSyncToServer(false)}
+              className="px-2.5 py-1 rounded-md bg-amber-900 text-white text-xs font-semibold hover:bg-amber-950"
+            >
+              Retry Sync
+            </button>
+          )}
+          {syncStatus === 'unauthenticated' && (
+            <Link
+              href="/login?reason=session_expired"
+              className="px-2.5 py-1 rounded-md bg-blue-700 text-white text-xs font-semibold hover:bg-blue-800"
+            >
+              Sign In Again
+            </Link>
+          )}
+          {syncStatus === 'conflict' && (
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-2.5 py-1 rounded-md bg-blue-700 text-white text-xs font-semibold hover:bg-blue-800"
+            >
+              Reload Session
+            </button>
+          )}
         </div>
       )}
 
       {/* Review Banner if in review mode */}
       {reviewMode && (
-        <div className="bg-blue-600 text-white px-4 py-2.5 text-center text-sm font-medium flex items-center justify-center space-x-2">
+        <div className="bg-blue-700 text-white px-4 py-2.5 text-center text-sm font-medium flex items-center justify-center space-x-2">
           <span>Review Mode: Viewing detailed solutions and explanations.</span>
           <button
+            type="button"
             onClick={() => setReviewMode(false)}
             className="underline font-bold hover:text-blue-100 ml-2"
           >
@@ -614,6 +1035,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
             totalQuestions={questions.length}
             currentResponse={responses[currentQuestion.id]}
             paletteStatus={paletteStatus[currentQuestion.id]}
+            readOnly={isSubmitted || isDeadlineElapsed || tabConflictLocked}
             onSelectOption={selectOption}
             onClearResponse={clearResponse}
             onToggleMarkForReview={toggleMarkForReview}
@@ -678,6 +1100,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
       {/* Confirmation Submit Modal */}
       <SubmitModal
         isOpen={isSubmitModalOpen}
+        isSubmitting={isSubmitting}
         onClose={() => setIsSubmitModalOpen(false)}
         onConfirm={() => void handleFinalSubmit('manual')}
         stats={stats}
