@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { getAttemptStorageKey } from '@/lib/cbtAttemptClient';
 import {
   buildInitialCBTPalette,
+  clampSyncedExpiresAtMs,
   computeRemainingSecondsFromServerAnchor,
   computeServerClockOffsetMs,
   mergeAttemptRecoveryState,
@@ -50,6 +51,7 @@ export function useCBT({
   const [responses, setResponses] = useState<Record<string, OptionChoice>>({});
   const [paletteStatus, setPaletteStatus] = useState<Record<string, PaletteStatus>>(initialPalette);
   const [secondsRemaining, setSecondsRemaining] = useState<number>(durationMinutes * 60);
+  const [isDeadlineElapsed, setIsDeadlineElapsed] = useState<boolean>(false);
   const [isSubmitted, setIsSubmitted] = useState<boolean>(false);
 
   const autoSubmitCalledRef = useRef(false);
@@ -177,7 +179,7 @@ export function useCBT({
       if (!autoSubmitCalledRef.current) {
         autoSubmitCalledRef.current = true;
         setSecondsRemaining(0);
-        setIsSubmitted(true);
+        setIsDeadlineElapsed(true);
         if (onAutoSubmit) {
           onAutoSubmit();
         }
@@ -279,7 +281,7 @@ export function useCBT({
   // Option selection
   const selectOption = useCallback(
     (questionId: string, option: OptionChoice) => {
-      if (isSubmitted) return;
+      if (isSubmitted || isDeadlineElapsed) return;
 
       setResponses((prev) => ({
         ...prev,
@@ -291,13 +293,13 @@ export function useCBT({
         [questionId]: 'answered',
       }));
     },
-    [isSubmitted]
+    [isSubmitted, isDeadlineElapsed]
   );
 
   // Clear current response
   const clearResponse = useCallback(
     (questionId: string) => {
-      if (isSubmitted) return;
+      if (isSubmitted || isDeadlineElapsed) return;
 
       setResponses((prev) => {
         const next = { ...prev };
@@ -310,13 +312,13 @@ export function useCBT({
         [questionId]: 'unanswered',
       }));
     },
-    [isSubmitted]
+    [isSubmitted, isDeadlineElapsed]
   );
 
   // Toggle Marked for Review
   const toggleMarkForReview = useCallback(
     (questionId: string) => {
-      if (isSubmitted) return;
+      if (isSubmitted || isDeadlineElapsed) return;
 
       setPaletteStatus((prev) => {
         const current = prev[questionId];
@@ -332,7 +334,7 @@ export function useCBT({
         };
       });
     },
-    [isSubmitted, responses]
+    [isSubmitted, isDeadlineElapsed, responses]
   );
 
   // Submit action
@@ -351,20 +353,26 @@ export function useCBT({
     setResponses({});
     setPaletteStatus(initialPalette);
     setSecondsRemaining(durationMinutes * 60);
+    setIsDeadlineElapsed(false);
     setIsSubmitted(false);
   }, [storageKey, initialPalette, durationMinutes]);
 
   const syncServerClock = useCallback((serverTimeIso: string, expiresAtIso: string) => {
-    const expiresAtMs = Date.parse(expiresAtIso);
-    if (!Number.isFinite(expiresAtMs)) return;
+    const clampedExpiresAtMs = clampSyncedExpiresAtMs(
+      serverAnchorRef.current?.expiresAtMs,
+      expiresAtIso
+    );
+    if (!Number.isFinite(clampedExpiresAtMs)) return;
     const serverOffsetMs = computeServerClockOffsetMs(
       serverTimeIso,
       Date.now(),
       serverAnchorRef.current?.serverOffsetMs ?? 0
     );
 
-    serverAnchorRef.current = { expiresAtMs, serverOffsetMs };
-    setSecondsRemaining(computeRemainingSecondsFromServerAnchor(expiresAtMs, serverOffsetMs));
+    serverAnchorRef.current = { expiresAtMs: clampedExpiresAtMs, serverOffsetMs };
+    setSecondsRemaining(
+      computeRemainingSecondsFromServerAnchor(clampedExpiresAtMs, serverOffsetMs)
+    );
   }, []);
 
   const applyServerAttemptSnapshot = useCallback(
@@ -449,6 +457,7 @@ export function useCBT({
     responses,
     paletteStatus,
     secondsRemaining,
+    isDeadlineElapsed,
     isSubmitted,
     stats,
     selectOption,

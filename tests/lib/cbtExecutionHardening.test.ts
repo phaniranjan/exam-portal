@@ -200,4 +200,176 @@ describe('Phase 3.2.4 CBT client transport & server-time hardening (TDD)', () =>
     expect(resumedAtt2.responses).toEqual({ 'q-3': 'A', 'q-1': 'C' });
     expect(resumedAtt2.currentQuestionIndex).toBe(1);
   });
+
+  it('clamps synced expiresAt so reconnect clock correction recalculates remaining time without extending the deadline', async () => {
+    const {
+      clampSyncedExpiresAtMs,
+      computeRemainingSecondsFromServerAnchor,
+      computeServerClockOffsetMs,
+    } = await import('@/lib/cbtExecutionHelpers');
+
+    const initialExpiresIso = '2026-12-13T12:30:00.000Z';
+    const initialExpiresMs = Date.parse(initialExpiresIso);
+    expect(clampSyncedExpiresAtMs(null, initialExpiresIso)).toBe(initialExpiresMs);
+
+    // Server cannot extend deadline beyond already anchored expiresAtMs on client reconnect
+    expect(clampSyncedExpiresAtMs(initialExpiresMs, '2026-12-13T12:35:00.000Z')).toBe(
+      initialExpiresMs
+    );
+    // Earlier authoritative closure is respected
+    expect(clampSyncedExpiresAtMs(initialExpiresMs, '2026-12-13T12:28:00.000Z')).toBe(
+      Date.parse('2026-12-13T12:28:00.000Z')
+    );
+
+    // Client clock drifted +45s faster while offline; reconnect sync recalculates true remaining time
+    const serverTimeAtReconnect = '2026-12-13T12:20:00.000Z';
+    const skewedClientNowMs = Date.parse('2026-12-13T12:20:45.000Z');
+    const recalculatedOffsetMs = computeServerClockOffsetMs(
+      serverTimeAtReconnect,
+      skewedClientNowMs,
+      0
+    );
+    const clampedExpiresMs = clampSyncedExpiresAtMs(initialExpiresMs, '2026-12-13T12:31:00.000Z');
+    const remaining = computeRemainingSecondsFromServerAnchor(
+      clampedExpiresMs,
+      recalculatedOffsetMs,
+      skewedClientNowMs
+    );
+
+    expect(clampedExpiresMs).toBe(initialExpiresMs);
+    expect(remaining).toBe(600);
+  });
+
+  it('submits only server-acknowledged answers on offline expiry and preserves unsynced diff for reconciliation', async () => {
+    const {
+      extractUnsyncedResponseDiff,
+      persistReconciliationRecord,
+      readReconciliationRecord,
+      clearReconciliationRecord,
+    } = await import('@/lib/cbtExecutionHelpers');
+
+    const acknowledged = { 'q-1': 'A', 'q-3': 'D' } as const;
+    const localOfflineEdits = { 'q-1': 'C', 'q-2': 'B', 'q-3': 'D' } as const;
+
+    const diff = extractUnsyncedResponseDiff(localOfflineEdits, acknowledged);
+    expect(diff).toEqual({
+      'q-1': { localSelected: 'C', syncedSelected: 'A' },
+      'q-2': { localSelected: 'B', syncedSelected: null },
+    });
+
+    const store = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    };
+
+    persistReconciliationRecord('att-offline-1', diff, fakeStorage);
+    const saved = readReconciliationRecord('att-offline-1', fakeStorage);
+    expect(saved?.attemptId).toBe('att-offline-1');
+    expect(saved?.unsyncedDiff).toEqual(diff);
+
+    const submittedPayloads: Array<Record<string, unknown>> = [];
+    const mockFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      submittedPayloads.push(JSON.parse(String(init?.body ?? '{}')));
+      return new Response(
+        JSON.stringify({
+          attemptId: 'att-offline-1',
+          paperId: 'paper-1',
+          score: 3,
+          maxScore: 9,
+          correctCount: 1,
+          incorrectCount: 0,
+          unansweredCount: 2,
+          percentage: 33.33,
+          timeTakenSeconds: 1800,
+          answerKey: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const outcome = await executeExpirySubmitFlow({
+      attemptId: 'att-offline-1',
+      sessionToken: 'tok-offline',
+      idempotencyKey: 'idem-offline-1',
+      getLastAcknowledgedSnapshot: () => ({
+        responses: { ...acknowledged },
+        paletteStatus: { 'q-1': 'answered', 'q-3': 'answered' },
+      }),
+      fetchImpl: mockFetch as unknown as typeof fetch,
+    });
+
+    expect(outcome.kind).toBe('evaluated');
+    expect(submittedPayloads[0]?.responses).toEqual({ 'q-1': 'A', 'q-3': 'D' });
+    // Unsynced local diff remains preserved for reconciliation until explicitly cleared
+    expect(readReconciliationRecord('att-offline-1', fakeStorage)?.unsyncedDiff).toEqual(diff);
+    clearReconciliationRecord('att-offline-1', fakeStorage);
+    expect(readReconciliationRecord('att-offline-1', fakeStorage)).toBeNull();
+  });
+
+  it('retrieves existing evaluation when retrying with same Idempotency-Key after a network timeout', async () => {
+    const { submitAttemptSession } = await import('@/lib/cbtAttemptClient');
+    const seenKeys: string[] = [];
+    let callCount = 0;
+
+    const flakyFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      callCount++;
+      const headers = new Headers(init?.headers);
+      seenKeys.push(headers.get('Idempotency-Key') ?? '');
+      if (callCount === 1) {
+        throw new Error('Request timed out after server already persisted evaluation');
+      }
+      return new Response(
+        JSON.stringify({
+          attemptId: 'att-timeout-1',
+          paperId: 'paper-1',
+          score: 6,
+          maxScore: 9,
+          correctCount: 2,
+          incorrectCount: 0,
+          unansweredCount: 1,
+          percentage: 66.67,
+          timeTakenSeconds: 420,
+          answerKey: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    await expect(
+      submitAttemptSession(
+        {
+          attemptId: 'att-timeout-1',
+          sessionToken: 'tok-timeout',
+          idempotencyKey: 'idem-retry-123',
+          responses: { 'q-1': 'A', 'q-2': 'B' },
+          paletteStatus: { 'q-1': 'answered', 'q-2': 'answered' },
+        },
+        flakyFetch as unknown as typeof fetch
+      )
+    ).rejects.toThrow(/timed out/i);
+
+    const retryOutcome = await submitAttemptSession(
+      {
+        attemptId: 'att-timeout-1',
+        sessionToken: 'tok-timeout',
+        idempotencyKey: 'idem-retry-123',
+        responses: { 'q-1': 'A', 'q-2': 'B' },
+        paletteStatus: { 'q-1': 'answered', 'q-2': 'answered' },
+      },
+      flakyFetch as unknown as typeof fetch
+    );
+
+    expect(seenKeys).toEqual(['idem-retry-123', 'idem-retry-123']);
+    expect(retryOutcome.kind).toBe('evaluated');
+    if (retryOutcome.kind === 'evaluated') {
+      expect(retryOutcome.review.attemptId).toBe('att-timeout-1');
+      expect(retryOutcome.review.score).toBe(6);
+    }
+  });
 });

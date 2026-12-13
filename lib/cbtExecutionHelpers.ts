@@ -170,3 +170,123 @@ export function mergeAttemptRecoveryState(params: {
     recoveredLocalEdits: localRecovery !== null,
   };
 }
+
+/**
+ * Parses an incoming authoritative `expiresAt` timestamp while preventing
+ * client-side deadline extension beyond a previously anchored deadline.
+ */
+export function clampSyncedExpiresAtMs(
+  previousExpiresAtMs: number | null | undefined,
+  incomingExpiresAtIso: string
+): number {
+  const parsedIncoming = Date.parse(incomingExpiresAtIso);
+  const hasPrevious =
+    typeof previousExpiresAtMs === 'number' && Number.isFinite(previousExpiresAtMs);
+
+  if (!Number.isFinite(parsedIncoming)) {
+    return hasPrevious ? previousExpiresAtMs : Number.NaN;
+  }
+
+  return hasPrevious ? Math.min(previousExpiresAtMs, parsedIncoming) : parsedIncoming;
+}
+
+export interface UnsyncedResponseDiffEntry {
+  localSelected: CBTOptionChoice | null;
+  syncedSelected: CBTOptionChoice | null;
+}
+
+export interface AttemptReconciliationRecord {
+  attemptId: string;
+  recordedAt: string;
+  unsyncedDiff: Record<string, UnsyncedResponseDiffEntry>;
+}
+
+const RECONCILIATION_STORAGE_PREFIX = 'cbt_reconciliation_';
+
+export function getAttemptReconciliationKey(attemptId: string): string {
+  return `${RECONCILIATION_STORAGE_PREFIX}${attemptId}`;
+}
+
+/**
+ * Extracts per-question answer differences between local browser state and the
+ * last server-acknowledged snapshot so offline changes excluded at expiry can
+ * be surfaced and preserved for reconciliation.
+ */
+export function extractUnsyncedResponseDiff(
+  localResponses: Record<string, string>,
+  acknowledgedResponses: Record<string, string>
+): Record<string, UnsyncedResponseDiffEntry> {
+  const sanitizedLocal = sanitizeCBTResponses(localResponses);
+  const sanitizedAck = sanitizeCBTResponses(acknowledgedResponses);
+  const allQuestionIds = new Set([
+    ...Object.keys(sanitizedLocal),
+    ...Object.keys(sanitizedAck),
+  ]);
+
+  const diff: Record<string, UnsyncedResponseDiffEntry> = {};
+  for (const qId of allQuestionIds) {
+    const localSelected = sanitizedLocal[qId] ?? null;
+    const syncedSelected = sanitizedAck[qId] ?? null;
+    if (localSelected !== syncedSelected) {
+      diff[qId] = { localSelected, syncedSelected };
+    }
+  }
+  return diff;
+}
+
+export function persistReconciliationRecord(
+  attemptId: string,
+  unsyncedDiff: Record<string, UnsyncedResponseDiffEntry>,
+  storage?: StorageLike | null,
+  nowIso = new Date().toISOString()
+): void {
+  if (!storage || !attemptId || Object.keys(unsyncedDiff).length === 0) return;
+  try {
+    const payload: AttemptReconciliationRecord = {
+      attemptId,
+      recordedAt: nowIso,
+      unsyncedDiff,
+    };
+    storage.setItem(getAttemptReconciliationKey(attemptId), JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota / SSR errors cleanly
+  }
+}
+
+export function readReconciliationRecord(
+  attemptId: string,
+  storage?: StorageLike | null
+): AttemptReconciliationRecord | null {
+  if (!storage || !attemptId) return null;
+  try {
+    const raw = storage.getItem(getAttemptReconciliationKey(attemptId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AttemptReconciliationRecord>;
+    if (
+      parsed.attemptId !== attemptId ||
+      !parsed.unsyncedDiff ||
+      typeof parsed.unsyncedDiff !== 'object'
+    ) {
+      return null;
+    }
+    return {
+      attemptId,
+      recordedAt: typeof parsed.recordedAt === 'string' ? parsed.recordedAt : '',
+      unsyncedDiff: parsed.unsyncedDiff,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearReconciliationRecord(
+  attemptId: string,
+  storage?: Pick<StorageLike, 'removeItem'> | null
+): void {
+  if (!storage?.removeItem || !attemptId) return;
+  try {
+    storage.removeItem(getAttemptReconciliationKey(attemptId));
+  } catch {
+    // Ignore storage cleanup errors cleanly
+  }
+}

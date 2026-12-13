@@ -15,7 +15,13 @@ import {
   type ClientAttemptSession,
   type ResponseSnapshot,
 } from '@/lib/cbtAttemptClient';
-import { resolveOrderedQuestionIds } from '@/lib/cbtExecutionHelpers';
+import {
+  clearReconciliationRecord,
+  extractUnsyncedResponseDiff,
+  persistReconciliationRecord,
+  resolveOrderedQuestionIds,
+  type UnsyncedResponseDiffEntry,
+} from '@/lib/cbtExecutionHelpers';
 import TimerHeader from '@/components/exam/TimerHeader';
 import QuestionCard from '@/components/exam/QuestionCard';
 import QuestionPalette from '@/components/exam/QuestionPalette';
@@ -81,6 +87,10 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     'idle' | 'saving' | 'saved' | 'offline' | 'error' | 'conflict' | 'expired' | 'unauthenticated'
   >('idle');
   const [tabConflictLocked, setTabConflictLocked] = useState(false);
+  const [reconciliationDiff, setReconciliationDiff] = useState<Record<
+    string,
+    UnsyncedResponseDiffEntry
+  > | null>(null);
   const [attemptEpoch, setAttemptEpoch] = useState(0);
   const submitIdempotencyKeyRef = useRef<string | null>(null);
   const submitInFlightRef = useRef<boolean>(false);
@@ -155,6 +165,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     responses,
     paletteStatus,
     secondsRemaining,
+    isDeadlineElapsed,
     isSubmitted,
     stats,
     selectOption,
@@ -319,6 +330,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
       if (
         !attemptSession ||
         isSubmitted ||
+        isDeadlineElapsed ||
         isSubmitting ||
         tabConflictLocked ||
         syncStatus === 'unauthenticated' ||
@@ -419,6 +431,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     [
       attemptSession,
       isSubmitted,
+      isDeadlineElapsed,
       isSubmitting,
       tabConflictLocked,
       syncStatus,
@@ -429,19 +442,27 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     ]
   );
 
-  // Automatic retry on browser network reconnect
+  // Automatic clock/response sync and expiry finalization retry on network reconnect
   useEffect(() => {
     if (typeof window === 'undefined' || !attemptSession || isSubmitted) return;
 
     const handleOnline = () => {
-      if (syncStatus === 'offline' || syncStatus === 'error') {
-        void flushSyncToServer(false);
+      if (isDeadlineElapsed) {
+        if (!submitInFlightRef.current) {
+          finalSubmitRef.current('expiry');
+        }
+        return;
+      }
+      if (!tabConflictLocked && syncStatus !== 'unauthenticated') {
+        void flushSyncToServer(true);
       }
     };
     const handleOffline = () => {
       setSyncStatus('offline');
       setSyncNotice(
-        'You are offline. Answers are saved locally and will sync automatically when reconnected.'
+        isDeadlineElapsed
+          ? 'Exam time elapsed while offline. Waiting for connection to finalize submission...'
+          : 'You are offline. Answers are saved locally and will sync automatically when reconnected.'
       );
     };
 
@@ -451,10 +472,25 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, [attemptSession, isSubmitted, syncStatus, flushSyncToServer]);
+  }, [
+    attemptSession,
+    isSubmitted,
+    isDeadlineElapsed,
+    tabConflictLocked,
+    syncStatus,
+    flushSyncToServer,
+  ]);
 
   useEffect(() => {
-    if (!attemptSession || isSubmitted || isSubmitting || tabConflictLocked) return;
+    if (
+      !attemptSession ||
+      isSubmitted ||
+      isDeadlineElapsed ||
+      isSubmitting ||
+      tabConflictLocked
+    ) {
+      return;
+    }
     const timeoutId = setTimeout(() => {
       void flushSyncToServer(false);
     }, 800);
@@ -468,6 +504,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
   }, [
     attemptSession,
     isSubmitted,
+    isDeadlineElapsed,
     isSubmitting,
     tabConflictLocked,
     responses,
@@ -476,24 +513,41 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
   ]);
 
   useEffect(() => {
-    if (!attemptSession || isSubmitted || isSubmitting || tabConflictLocked) return;
+    if (
+      !attemptSession ||
+      isSubmitted ||
+      isDeadlineElapsed ||
+      isSubmitting ||
+      tabConflictLocked
+    ) {
+      return;
+    }
     const intervalId = setInterval(() => {
       void flushSyncToServer(true);
     }, 15000);
     return () => clearInterval(intervalId);
-  }, [attemptSession, isSubmitted, isSubmitting, tabConflictLocked, flushSyncToServer]);
+  }, [
+    attemptSession,
+    isSubmitted,
+    isDeadlineElapsed,
+    isSubmitting,
+    tabConflictLocked,
+    flushSyncToServer,
+  ]);
 
   // 3. Final submission trigger via POST /api/attempts/[attemptId]/submit (idempotent & single-flight guarded)
   const handleFinalSubmit = async (trigger: 'manual' | 'expiry' = 'manual') => {
     if (submitInFlightRef.current || isSubmitted) return;
     submitInFlightRef.current = true;
+    const effectiveTrigger: 'manual' | 'expiry' =
+      isDeadlineElapsed ? 'expiry' : trigger;
 
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
 
-    lastSubmitTriggerRef.current = trigger;
+    lastSubmitTriggerRef.current = effectiveTrigger;
     setIsSubmitModalOpen(false);
     setIsSubmitting(true);
     setSubmitError(null);
@@ -502,9 +556,28 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
 
     try {
       if (attemptSession) {
+        if (effectiveTrigger === 'expiry') {
+          const offlineDiff = extractUnsyncedResponseDiff(
+            responses,
+            lastAcknowledgedSnapshotRef.current.responses
+          );
+          if (Object.keys(offlineDiff).length > 0) {
+            if (typeof window !== 'undefined') {
+              persistReconciliationRecord(
+                attemptSession.attemptId,
+                offlineDiff,
+                window.localStorage
+              );
+            }
+            setReconciliationDiff(offlineDiff);
+          } else {
+            setReconciliationDiff(null);
+          }
+        }
+
         const currentFingerprint = JSON.stringify({ responses, paletteStatus });
         const outcome =
-          trigger === 'expiry'
+          effectiveTrigger === 'expiry'
             ? await executeExpirySubmitFlow({
                 attemptId: attemptSession.attemptId,
                 sessionToken: attemptSession.activeSessionToken,
@@ -621,7 +694,9 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
     const activeAttemptId = attemptSession?.attemptId;
     if (activeAttemptId && typeof window !== 'undefined') {
       clearPersistedAttemptIdempotencyKey(activeAttemptId, window.localStorage);
+      clearReconciliationRecord(activeAttemptId, window.localStorage);
     }
+    setReconciliationDiff(null);
     submitIdempotencyKeyRef.current = null;
     submitInFlightRef.current = false;
     pendingResyncRef.current = false;
@@ -779,6 +854,21 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
             </div>
 
             {/* Actions */}
+            {reconciliationDiff && Object.keys(reconciliationDiff).length > 0 && (
+              <div
+                role="status"
+                className="rounded-xl border border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/30 p-3.5 text-left text-xs sm:text-sm text-amber-950 dark:text-amber-100"
+              >
+                <p className="font-semibold">
+                  Offline unsynced changes excluded at exam deadline ({Object.keys(reconciliationDiff).length})
+                </p>
+                <p className="mt-1 text-amber-900 dark:text-amber-200">
+                  Official evaluation used only answers acknowledged by the server before time expired.
+                  Your unacknowledged browser selections remain saved locally for reconciliation.
+                </p>
+              </div>
+            )}
+
             <div className="flex flex-col sm:flex-row items-center gap-3 pt-4">
               <button
                 type="button"
@@ -833,7 +923,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
         classLevel={paper.target_class}
         secondsRemaining={secondsRemaining}
         onSubmitClick={() => setIsSubmitModalOpen(true)}
-        isSubmitted={isSubmitted || tabConflictLocked}
+        isSubmitted={isSubmitted || isDeadlineElapsed || tabConflictLocked}
       />
 
       {submitError && (
@@ -945,7 +1035,7 @@ export const TestExamClient: React.FC<TestExamClientProps> = ({
             totalQuestions={questions.length}
             currentResponse={responses[currentQuestion.id]}
             paletteStatus={paletteStatus[currentQuestion.id]}
-            readOnly={isSubmitted || tabConflictLocked}
+            readOnly={isSubmitted || isDeadlineElapsed || tabConflictLocked}
             onSelectOption={selectOption}
             onClearResponse={clearResponse}
             onToggleMarkForReview={toggleMarkForReview}
