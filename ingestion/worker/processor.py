@@ -128,11 +128,12 @@ class _JobLeaseSession:
         self.status: Any = None
         self.error_message: str | None = None
         self.cleanup_timed_out = False
+        self._closed = False
         self._in_flight_call_thread: threading.Thread | None = None
         self._sched_thread: threading.Thread | None = None
 
     def start(self) -> None:
-        if self._sched_thread is not None:
+        if self._closed or self._sched_thread is not None:
             return
         self._sched_thread = threading.Thread(
             target=self._run_loop,
@@ -168,8 +169,13 @@ class _JobLeaseSession:
 
         try:
             with self._state_lock:
-                if self.aborted or (
-                    self._in_flight_call_thread is not None and self._in_flight_call_thread.is_alive()
+                if (
+                    self.aborted
+                    or self._closed
+                    or (
+                        self._in_flight_call_thread is not None
+                        and self._in_flight_call_thread.is_alive()
+                    )
                 ):
                     return False
 
@@ -250,14 +256,7 @@ class _JobLeaseSession:
             if not self._invoke_heartbeat_once():
                 break
 
-    def verify_and_stop_before_complete(self) -> bool:
-        """Stop periodic beats cleanly, ensure zero dangling threads, and verify lease before complete_job."""
-        self.close()
-        if self.aborted or self.cleanup_timed_out:
-            return False
-        return self._invoke_heartbeat_once()
-
-    def close(self) -> None:
+    def _stop_scheduler_and_pending_beats(self) -> None:
         self._stop_event.set()
         cleanup_budget = max(0.5, self._timeout + 0.5)
         if self._sched_thread is not None:
@@ -292,6 +291,22 @@ class _JobLeaseSession:
                 )
             else:
                 self._in_flight_call_thread = None
+
+    def verify_and_stop_before_complete(self) -> bool:
+        """Stop periodic beats cleanly, run a bounded final heartbeat check, and join all threads before returning."""
+        self._stop_scheduler_and_pending_beats()
+        if self._closed or self.aborted or self.cleanup_timed_out:
+            self.close()
+            return False
+        try:
+            ok = self._invoke_heartbeat_once()
+        finally:
+            self.close()
+        return bool(ok and not self.aborted and not self.cleanup_timed_out)
+
+    def close(self) -> None:
+        self._closed = True
+        self._stop_scheduler_and_pending_beats()
 
 
 class IngestionWorkerProcessor:

@@ -1047,3 +1047,169 @@ def test_postgres_repository_configures_connect_and_statement_timeouts(monkeypat
         "set_config('lock_timeout'" in sql and params == ("4500ms", "4500ms")
         for sql, params in executed
     )
+
+
+def test_stalled_final_heartbeat_in_verify_keeps_scheduler_stopped_and_joins_cleanly() -> None:
+    import threading
+    from worker.processor import _JobLeaseSession
+
+    scheduler_alive_during_final_beat: List[bool] = []
+    first_beat_done = threading.Event()
+    final_beat_entered = threading.Event()
+    release_final_beat = threading.Event()
+    call_counter = 0
+
+    class FinalStallDb(FakeDb):
+        def heartbeat_job(self, job_id: str, worker_id: str, lease_seconds: int = 300) -> Dict[str, Any]:
+            nonlocal call_counter
+            call_counter += 1
+            if call_counter == 1:
+                first_beat_done.set()
+            if call_counter >= 2:
+                scheduler_alive_during_final_beat.append(
+                    any(
+                        t.name.startswith("heartbeat-sched-") and t.is_alive()
+                        for t in threading.enumerate()
+                    )
+                )
+                final_beat_entered.set()
+                release_final_beat.wait(timeout=2.0)
+            return {"ok": True, "status": "PROCESSING"}
+
+    # Subcase A: Final beat stalls past heartbeat_timeout, then finishes within cleanup budget
+    db_a = FinalStallDb(None)
+    session_a = _JobLeaseSession(
+        db=db_a,
+        job_id="job-final-a",
+        worker_id="worker-1",
+        lease_seconds=300,
+        heartbeat_interval_seconds=0.01,
+        heartbeat_timeout_seconds=0.03,
+    )
+    session_a.start()
+    try:
+        # Wait deterministically until at least 1 periodic beat ran, then verify_and_stop enters final beat
+        def _release_on_abort() -> None:
+            assert final_beat_entered.wait(timeout=2.0)
+            assert session_a.abort_event.wait(timeout=2.0)
+            release_final_beat.set()
+
+        releaser = threading.Thread(target=_release_on_abort, daemon=True)
+        releaser.start()
+        assert first_beat_done.wait(timeout=2.0)
+
+        ok = session_a.verify_and_stop_before_complete()
+        releaser.join(timeout=2.0)
+    finally:
+        release_final_beat.set()
+        session_a.close()
+
+    assert ok is False
+    assert session_a.aborted is True
+    assert session_a.reason == "heartbeat_timeout"
+    assert session_a.cleanup_timed_out is False
+    assert scheduler_alive_during_final_beat == [False]
+    assert _active_heartbeat_threads() == []
+
+    # Subsequent calls after close must not spawn new threads
+    assert session_a._invoke_heartbeat_once() is False
+    assert _active_heartbeat_threads() == []
+
+    # Subcase B: Final beat remains blocked past cleanup budget -> verify_and_stop marks cleanup_timed_out immediately
+    call_counter = 0
+    final_beat_entered.clear()
+    release_final_beat.clear()
+    db_b = FinalStallDb(None)
+    session_b = _JobLeaseSession(
+        db=db_b,
+        job_id="job-final-b",
+        worker_id="worker-1",
+        lease_seconds=300,
+        heartbeat_interval_seconds=0.01,
+        heartbeat_timeout_seconds=0.03,
+    )
+    # Keep scheduler stopped cleanly and trigger verify_and_stop directly while final beat stays blocked
+    call_counter = 1
+    try:
+        ok_b = session_b.verify_and_stop_before_complete()
+        # Right when verify_and_stop_before_complete returns (even before outer close()), cleanup_timed_out MUST be recorded
+        assert ok_b is False
+        assert session_b.aborted is True
+        assert session_b.cleanup_timed_out is True
+    finally:
+        release_final_beat.set()
+        session_b.close()
+
+    assert _active_heartbeat_threads() == []
+
+    # End-to-end processor integration: stalled final beat prevents complete_job and records HEARTBEAT_TIMEOUT
+    pdf_bytes = b"%PDF-1.7\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+    e2e_first_beat = threading.Event()
+    e2e_beat_entered = threading.Event()
+    e2e_release = threading.Event()
+
+    class EndToEndFinalStallDb(FakeDb):
+        def __init__(self, payload: Dict[str, Any]) -> None:
+            super().__init__(payload)
+            self.beats = 0
+
+        def heartbeat_job(self, job_id: str, worker_id: str, lease_seconds: int = 300) -> Dict[str, Any]:
+            self.beats += 1
+            if self.beats == 1:
+                e2e_first_beat.set()
+            if self.beats >= 2:
+                e2e_beat_entered.set()
+                e2e_release.wait(timeout=2.0)
+            return {"ok": True, "status": "PROCESSING"}
+
+    e2e_db = EndToEndFinalStallDb(
+        {
+            "job": {"id": "job-final-e2e", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-final-e2e",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/final-e2e.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+
+    class WaitPeriodicBeatExtractor:
+        def extract_page(self, **_kwargs: Any) -> Any:
+            from worker.schemas import PageExtractionResult
+
+            assert e2e_first_beat.wait(timeout=2.0)
+            return PageExtractionResult(pdf_kind="SCANNED", questions=[])
+
+    proc = IngestionWorkerProcessor(
+        db=e2e_db,
+        storage=FakeStorage(pdf_bytes),
+        extractor=WaitPeriodicBeatExtractor(),
+        heartbeat_interval_seconds=0.01,
+        heartbeat_timeout_seconds=0.03,
+        count_pages_fn=lambda _raw: 1,
+        render_page_fn=lambda _raw, _page, _dpi: Image.new("RGB", (200, 200), color="white"),
+    )
+
+    def _release_e2e_on_abort() -> None:
+        assert e2e_beat_entered.wait(timeout=2.0)
+        abort_ev = proc.current_lease_abort_event
+        assert abort_ev is not None
+        assert abort_ev.wait(timeout=2.0)
+        e2e_release.set()
+
+    t_e2e = threading.Thread(target=_release_e2e_on_abort, daemon=True)
+    t_e2e.start()
+    try:
+        res_e2e = proc.process_next_job()
+        t_e2e.join(timeout=2.0)
+    finally:
+        e2e_release.set()
+
+    assert res_e2e is not None
+    assert e2e_db.completed_calls == []
+    assert e2e_db.failed_calls[0]["error_code"] == "HEARTBEAT_TIMEOUT"
+    assert _active_heartbeat_threads() == []
