@@ -190,7 +190,69 @@ BEGIN
   EXCEPTION WHEN SQLSTATE 'P0409' THEN NULL;
   END;
 
-  -- 4. Evaluate session atomically + verify idempotent replay + key mismatch conflict
+  -- 4a. Finalization RPC rejects incomplete, duplicate, or unknown evaluation item coverage (P0400)
+  BEGIN
+    PERFORM * FROM public.finalize_practice_session_evaluation_tx(
+      v_sess_id, v_stu_a, 'tok-020-a', 'idem-incomplete', 'hash-incomplete',
+      'USER_SUBMITTED', jsonb_build_object(v_first_q::text, 'D'),
+      0, 0, 6, 0, 0, 0, 1, 1,
+      jsonb_build_array(
+        jsonb_build_object(
+          'question_id', v_first_q,
+          'answer_key_id', (SELECT id FROM public.question_answer_keys WHERE question_id = v_first_q AND is_current = true),
+          'answer_key_revision', 1, 'selected_option', 'D', 'status', 'incorrect', 'is_correct', false, 'marks_awarded', 0, 'max_marks', 3
+        )
+      )
+    );
+    RAISE EXCEPTION 'Expected P0400 for incomplete evaluation items payload (1 of 2)';
+  EXCEPTION WHEN SQLSTATE 'P0400' THEN NULL;
+  END;
+
+  BEGIN
+    PERFORM * FROM public.finalize_practice_session_evaluation_tx(
+      v_sess_id, v_stu_a, 'tok-020-a', 'idem-dup', 'hash-dup',
+      'USER_SUBMITTED', jsonb_build_object(v_first_q::text, 'D'),
+      0, 0, 6, 0, 0, 0, 1, 1,
+      jsonb_build_array(
+        jsonb_build_object(
+          'question_id', v_first_q,
+          'answer_key_id', (SELECT id FROM public.question_answer_keys WHERE question_id = v_first_q AND is_current = true),
+          'answer_key_revision', 1, 'selected_option', 'D', 'status', 'incorrect', 'is_correct', false, 'marks_awarded', 0, 'max_marks', 3
+        ),
+        jsonb_build_object(
+          'question_id', v_first_q,
+          'answer_key_id', (SELECT id FROM public.question_answer_keys WHERE question_id = v_first_q AND is_current = true),
+          'answer_key_revision', 1, 'selected_option', 'D', 'status', 'incorrect', 'is_correct', false, 'marks_awarded', 0, 'max_marks', 3
+        )
+      )
+    );
+    RAISE EXCEPTION 'Expected P0400 for duplicate question_id in evaluation items payload';
+  EXCEPTION WHEN SQLSTATE 'P0400' THEN NULL;
+  END;
+
+  BEGIN
+    PERFORM * FROM public.finalize_practice_session_evaluation_tx(
+      v_sess_id, v_stu_a, 'tok-020-a', 'idem-unknown', 'hash-unknown',
+      'USER_SUBMITTED', jsonb_build_object(v_first_q::text, 'D'),
+      0, 0, 6, 0, 0, 0, 1, 1,
+      jsonb_build_array(
+        jsonb_build_object(
+          'question_id', v_first_q,
+          'answer_key_id', (SELECT id FROM public.question_answer_keys WHERE question_id = v_first_q AND is_current = true),
+          'answer_key_revision', 1, 'selected_option', 'D', 'status', 'incorrect', 'is_correct', false, 'marks_awarded', 0, 'max_marks', 3
+        ),
+        jsonb_build_object(
+          'question_id', '00000000-0000-0000-0000-000000009999'::uuid,
+          'answer_key_id', (SELECT id FROM public.question_answer_keys WHERE question_id = v_second_q AND is_current = true),
+          'answer_key_revision', 1, 'selected_option', NULL, 'status', 'unanswered', 'is_correct', false, 'marks_awarded', 0, 'max_marks', 3
+        )
+      )
+    );
+    RAISE EXCEPTION 'Expected P0400 for unknown question_id in evaluation items payload';
+  EXCEPTION WHEN SQLSTATE 'P0400' THEN NULL;
+  END;
+
+  -- 4b. Evaluate session atomically + verify idempotent replay + key mismatch conflict
   SELECT * INTO v_fin FROM public.finalize_practice_session_evaluation_tx(
     v_sess_id,
     v_stu_a,

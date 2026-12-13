@@ -413,4 +413,128 @@ describe('Phase 3.3.3.3 StudentPracticeSessionService (TDD)', () => {
       service.getSessionBundle(makeStudent(), 'missing-id')
     ).rejects.toThrow(PracticeSessionNotFoundError);
   });
+
+  it('auto-finalizes an expired active session without a session token even when app clock lags behind DB clock', async () => {
+    const laggingAppClock = Date.parse('2026-12-13T18:09:58.000Z');
+    const expiredSess: PracticeSessionRecord = {
+      id: 'sess-stale',
+      userId: 'stu-1',
+      examId: 'exam-aissee',
+      examSlug: 'aissee',
+      examName: 'AISSEE',
+      targetClass: 6,
+      subjectId: 'subj-math',
+      subjectSlug: 'mathematics',
+      subjectName: 'Mathematics',
+      status: 'IN_PROGRESS',
+      submissionReason: null,
+      questionCount: 1,
+      durationMinutes: 10,
+      startedAt: '2026-12-13T18:00:00.000Z',
+      expiresAt: '2026-12-13T18:10:00.000Z',
+      submittedAt: null,
+      evaluatedAt: null,
+      activeSessionToken: 'tok-stale',
+      questionOrder: ['q-1'],
+      questionOptionOrders: { 'q-1': ['A', 'B', 'C', 'D'] },
+      responses: { 'q-1': 'A' },
+      lastSyncVersion: 1,
+      submitIdempotencyKey: null,
+      submitRequestHash: null,
+      totalScore: 0,
+      rawScore: 0,
+      maxScore: 3,
+      percentage: 0,
+      accuracy: 0,
+      correctCount: 0,
+      incorrectCount: 0,
+      unansweredCount: 0,
+      items: [
+        {
+          questionId: 'q-1',
+          questionVersionId: 'q-1-v1',
+          position: 1,
+          selectedOption: null,
+          answerKeyId: null,
+          answerKeyRevision: null,
+          status: null,
+          isCorrect: null,
+          marksAwarded: 0,
+          maxMarks: 3,
+        },
+      ],
+    };
+
+    const freshSess: PracticeSessionRecord = {
+      ...expiredSess,
+      id: 'sess-fresh',
+      startedAt: '2026-12-13T18:10:01.000Z',
+      expiresAt: '2026-12-13T18:20:01.000Z',
+      activeSessionToken: 'tok-fresh',
+      responses: {},
+      lastSyncVersion: 0,
+    };
+
+    const sessions = new Map<string, PracticeSessionRecord>([['sess-stale', expiredSess]]);
+    const startSpy = vi.fn(async () => {
+      if (sessions.get('sess-stale')?.status === 'IN_PROGRESS') {
+        throw new PracticeSessionExpiredError(
+          'Practice session "sess-stale" has expired at 18:10:00 (db_now=18:10:01)',
+          'sess-stale'
+        );
+      }
+      sessions.set(freshSess.id, freshSess);
+      return { resumed: false, session: freshSess };
+    });
+
+    const finalizeSpy = vi.fn(async (params) => {
+      const finalized: PracticeSessionRecord = {
+        ...expiredSess,
+        status: 'EVALUATED',
+        submissionReason: params.submissionReason,
+        submittedAt: '2026-12-13T18:10:01.000Z',
+        evaluatedAt: '2026-12-13T18:10:01.000Z',
+        totalScore: params.totalScore,
+        rawScore: params.rawScore,
+        maxScore: params.maxScore,
+        percentage: params.percentage,
+        accuracy: params.accuracy,
+        correctCount: params.correctCount,
+        incorrectCount: params.incorrectCount,
+        unansweredCount: params.unansweredCount,
+        items: params.items,
+      };
+      sessions.set('sess-stale', finalized);
+      return { outcome: 'EVALUATED' as const, session: finalized };
+    });
+
+    const repo: PracticeSessionRepository = {
+      startOrResumeSessionTx: startSpy,
+      getSessionByIdForOwner: async (id) => sessions.get(id) ?? null,
+      loadPinnedPublicQuestions: async () => [makeBankQuestion('q-1', 'A', 3)],
+      loadPinnedAnswerKeysForEvaluation: async () => [makeBankQuestion('q-1', 'A', 3)],
+      syncResponsesTx: vi.fn(),
+      finalizeEvaluationTx: finalizeSpy,
+    };
+
+    const service = new StudentPracticeSessionService(repo, () => new Date(laggingAppClock));
+    const started = await service.startOrResumeSession(makeStudent(), {
+      examSlug: 'aissee',
+      subjectId: 'subj-math',
+      questionCount: 1,
+    });
+
+    expect(startSpy).toHaveBeenCalledTimes(2);
+    expect(finalizeSpy).toHaveBeenCalledTimes(1);
+    expect(finalizeSpy.mock.calls[0]![0]).toMatchObject({
+      sessionId: 'sess-stale',
+      submissionReason: 'TIME_EXPIRED',
+      sessionToken: undefined,
+      idempotencyKey: 'auto-expire-sess-stale',
+      responses: { 'q-1': 'A' },
+      totalScore: 3,
+    });
+    expect(started.sessionId).toBe('sess-fresh');
+    expect(started.resumed).toBe(false);
+  });
 });

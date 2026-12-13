@@ -754,6 +754,12 @@ DECLARE
   v_idem_key TEXT := NULLIF(btrim(p_idempotency_key), '');
   v_req_hash TEXT := NULLIF(btrim(p_request_hash), '');
   v_effective_responses JSONB;
+  v_pinned_count INT;
+  v_payload_count INT;
+  v_distinct_payload_count INT;
+  v_null_q_count INT;
+  v_unknown_q_count INT;
+  v_updated_count INT;
 BEGIN
   IF v_idem_key IS NULL OR v_req_hash IS NULL THEN
     RAISE EXCEPTION 'idempotencyKey and requestHash are required' USING ERRCODE = 'P0400';
@@ -823,6 +829,66 @@ BEGIN
     v_effective_responses := COALESCE(v_sess.responses, '{}'::jsonb);
   END IF;
 
+  -- Validate complete, duplicate-free, pinned-only evaluation item coverage
+  IF jsonb_typeof(p_evaluated_items) IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION 'p_evaluated_items must be a JSON array' USING ERRCODE = 'P0400';
+  END IF;
+
+  SELECT COUNT(*)::INT INTO v_pinned_count
+  FROM public.student_practice_session_items spsi
+  WHERE spsi.session_id = p_session_id;
+
+  WITH payload AS (
+    SELECT x.question_id
+    FROM jsonb_to_recordset(p_evaluated_items) AS x(
+      question_id UUID,
+      answer_key_id UUID,
+      answer_key_revision INT,
+      selected_option VARCHAR(10),
+      status TEXT,
+      is_correct BOOLEAN,
+      marks_awarded NUMERIC,
+      max_marks NUMERIC
+    )
+  )
+  SELECT
+    COUNT(*)::INT,
+    COUNT(DISTINCT p.question_id)::INT,
+    COUNT(*) FILTER (WHERE p.question_id IS NULL)::INT,
+    COUNT(*) FILTER (
+      WHERE p.question_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1
+        FROM public.student_practice_session_items spsi
+        WHERE spsi.session_id = p_session_id
+          AND spsi.question_id = p.question_id
+      )
+    )::INT
+  INTO
+    v_payload_count,
+    v_distinct_payload_count,
+    v_null_q_count,
+    v_unknown_q_count
+  FROM payload p;
+
+  IF v_null_q_count > 0 THEN
+    RAISE EXCEPTION 'Evaluation payload contains item(s) without question_id' USING ERRCODE = 'P0400';
+  END IF;
+
+  IF v_payload_count <> v_distinct_payload_count THEN
+    RAISE EXCEPTION 'Evaluation payload contains duplicate question_id entries' USING ERRCODE = 'P0400';
+  END IF;
+
+  IF v_unknown_q_count > 0 THEN
+    RAISE EXCEPTION 'Evaluation payload references unknown question(s) not pinned to this practice session'
+      USING ERRCODE = 'P0400';
+  END IF;
+
+  IF v_distinct_payload_count <> v_pinned_count THEN
+    RAISE EXCEPTION 'Evaluation payload must cover all % pinned session questions (got %)',
+      v_pinned_count, v_distinct_payload_count
+      USING ERRCODE = 'P0400';
+  END IF;
+
   v_eval_now := GREATEST(clock_timestamp(), v_db_now);
 
   UPDATE public.student_practice_session_items spsi
@@ -834,7 +900,7 @@ BEGIN
     is_correct = x.is_correct,
     marks_awarded = x.marks_awarded,
     max_marks = x.max_marks
-  FROM jsonb_to_recordset(COALESCE(p_evaluated_items, '[]'::jsonb)) AS x(
+  FROM jsonb_to_recordset(p_evaluated_items) AS x(
     question_id UUID,
     answer_key_id UUID,
     answer_key_revision INT,
@@ -846,6 +912,13 @@ BEGIN
   )
   WHERE spsi.session_id = p_session_id
     AND spsi.question_id = x.question_id;
+
+  GET DIAGNOSTICS v_updated_count = ROW_COUNT;
+  IF v_updated_count <> v_pinned_count THEN
+    RAISE EXCEPTION 'Expected to update % practice evaluation items, updated %',
+      v_pinned_count, v_updated_count
+      USING ERRCODE = 'P0400';
+  END IF;
 
   UPDATE public.student_practice_sessions
   SET

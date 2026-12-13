@@ -465,11 +465,11 @@ export class StudentPracticeSessionService {
     try {
       result = await invokeStart();
     } catch (err) {
-      if (err instanceof PracticeSessionExpiredError && intent !== 'resume' && err.expiredSessionId) {
-        await this.submitAndEvaluateSession(student, {
-          sessionId: err.expiredSessionId,
-          idempotencyKey: `auto-expire-${err.expiredSessionId}`,
-        });
+      if (err instanceof PracticeSessionExpiredError && err.expiredSessionId) {
+        await this.finalizeDbConfirmedExpiredSession(student, err.expiredSessionId);
+        if (intent === 'resume') {
+          throw err;
+        }
         result = await invokeStart();
       } else {
         throw err;
@@ -658,6 +658,63 @@ export class StudentPracticeSessionService {
       callerResponses ?? session.responses
     );
 
+    return this.executeFinalization(student, session, {
+      submissionReason,
+      idempotencyKey,
+      sessionToken: input.sessionToken,
+      effectiveResponses,
+      requestHash,
+    });
+  }
+
+  /**
+   * Internal DB-authoritative expiry finalization used when PostgreSQL reports
+   * an expired active session (P0422). Bypasses application clock checks and
+   * student session tokens so PostgreSQL clock_timestamp() remains the sole authority.
+   */
+  private async finalizeDbConfirmedExpiredSession(
+    student: StudentPrincipalDto,
+    expiredSessionId: string
+  ): Promise<void> {
+    const normalizedSessionId = normalizeNonEmptyId(expiredSessionId, 'sessionId');
+    const session = await this.repo.getSessionByIdForOwner(normalizedSessionId, student.id);
+    if (!session || session.status === 'EVALUATED') {
+      return;
+    }
+
+    const persistedResponses = { ...session.responses };
+    const requestHash = computeSubmissionRequestHash(session.id, persistedResponses);
+
+    try {
+      await this.executeFinalization(student, session, {
+        submissionReason: 'TIME_EXPIRED',
+        idempotencyKey: `auto-expire-${session.id}`,
+        sessionToken: undefined,
+        effectiveResponses: persistedResponses,
+        requestHash,
+      });
+    } catch (err) {
+      if (err instanceof PracticeSessionConflictError) {
+        const latest = await this.repo.getSessionByIdForOwner(session.id, student.id);
+        if (latest?.status === 'EVALUATED') {
+          return;
+        }
+      }
+      throw err;
+    }
+  }
+
+  private async executeFinalization(
+    student: StudentPrincipalDto,
+    session: PracticeSessionRecord,
+    params: {
+      submissionReason: PracticeSubmissionReason;
+      idempotencyKey: string;
+      sessionToken?: string;
+      effectiveResponses: Record<string, string>;
+      requestHash: string;
+    }
+  ): Promise<PracticeSessionEvaluatedReviewDto> {
     const pinnedKeys = await this.repo.loadPinnedAnswerKeysForEvaluation(session.id);
     const keyByQuestionId = new Map(pinnedKeys.map((k) => [k.questionId, k]));
 
@@ -687,10 +744,12 @@ export class StudentPracticeSessionService {
         positiveMarks: k.marks,
         negativeMarks: k.negativeMarks,
       })),
-      responses: Object.entries(effectiveResponses).map(([questionId, selectedOptionId]) => ({
-        questionId,
-        selectedOptionId,
-      })),
+      responses: Object.entries(params.effectiveResponses).map(
+        ([questionId, selectedOptionId]) => ({
+          questionId,
+          selectedOptionId,
+        })
+      ),
       config: {
         negativeMarkingEnabled: false,
         scoreFloor: 0,
@@ -719,11 +778,11 @@ export class StudentPracticeSessionService {
     const finalized = await this.repo.finalizeEvaluationTx({
       sessionId: session.id,
       actorUserId: student.id,
-      sessionToken: input.sessionToken,
-      idempotencyKey,
-      requestHash,
-      submissionReason,
-      responses: effectiveResponses,
+      sessionToken: params.sessionToken,
+      idempotencyKey: params.idempotencyKey,
+      requestHash: params.requestHash,
+      submissionReason: params.submissionReason,
+      responses: params.effectiveResponses,
       totalScore: assessmentResult.totalScore,
       rawScore: assessmentResult.rawScore,
       maxScore: assessmentResult.maxScore,
