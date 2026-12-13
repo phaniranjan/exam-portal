@@ -228,6 +228,7 @@ export interface StartedAttemptResponse {
   status: AttemptStatus;
   startedAt: string;
   expiresAt: string;
+  serverTime?: string;
   durationMinutes: number;
   activeSessionToken: string;
   responses: Record<string, string>;
@@ -508,6 +509,7 @@ export class AttemptSubmissionService {
       status: txResult.attempt.status,
       startedAt: txResult.attempt.startedAt!,
       expiresAt: txResult.attempt.expiresAt!,
+      serverTime: this.now().toISOString(),
       durationMinutes: txResult.attempt.durationMinutes,
       activeSessionToken: txResult.attempt.activeSessionToken!,
       responses: txResult.attempt.responses,

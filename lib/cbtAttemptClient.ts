@@ -9,6 +9,7 @@ export interface ClientAttemptSession {
   status: string;
   startedAt: string;
   expiresAt: string;
+  serverTime?: string;
   durationMinutes: number;
   activeSessionToken: string;
   responses: Record<string, string>;
@@ -101,6 +102,56 @@ async function readErrorMessage(res: Response, fallback: string): Promise<string
   return fallback;
 }
 
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export function getAttemptStorageKey(paperId: string, attemptId?: string | null): string {
+  const normalizedAttemptId = attemptId?.trim();
+  if (normalizedAttemptId) {
+    return `cbt_attempt_${paperId}::${normalizedAttemptId}`;
+  }
+  return `cbt_attempt_${paperId}`;
+}
+
+export function getOrPersistAttemptIdempotencyKey(
+  attemptId: string,
+  generateKey: () => string,
+  storage?: StorageLike | null
+): string {
+  const normalizedAttemptId = attemptId.trim();
+  const storageKey = `cbt_submit_key_${normalizedAttemptId}`;
+  if (storage) {
+    try {
+      const existing = storage.getItem(storageKey);
+      if (existing && existing.trim().length > 0) {
+        return existing.trim();
+      }
+      const created = generateKey();
+      storage.setItem(storageKey, created);
+      return created;
+    } catch {
+      // Fallback to in-memory generated key when storage quota/access throws
+    }
+  }
+  return generateKey();
+}
+
+export function clearPersistedAttemptIdempotencyKey(
+  attemptId: string,
+  storage?: StorageLike | null
+): void {
+  const normalizedAttemptId = attemptId.trim();
+  if (!normalizedAttemptId || !storage) return;
+  try {
+    storage.removeItem(`cbt_submit_key_${normalizedAttemptId}`);
+  } catch {
+    // Ignore storage cleanup errors
+  }
+}
+
 export async function startAttemptSession(
   paperId: string,
   fetchImpl: typeof fetch = fetch,
@@ -158,6 +209,7 @@ export async function startAttemptSession(
       status: typeof raw.status === 'string' ? raw.status : 'IN_PROGRESS',
       startedAt: raw.startedAt,
       expiresAt: raw.expiresAt,
+      serverTime: typeof raw.serverTime === 'string' ? raw.serverTime : undefined,
       durationMinutes: Number(raw.durationMinutes ?? 25),
       activeSessionToken: raw.activeSessionToken,
       responses: toStringRecord(raw.responses),

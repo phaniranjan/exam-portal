@@ -1,44 +1,49 @@
 'use client';
 
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { getAttemptStorageKey } from '@/lib/cbtAttemptClient';
+import {
+  buildInitialCBTPalette,
+  computeRemainingSecondsFromServerAnchor,
+  computeServerClockOffsetMs,
+  mergeAttemptRecoveryState,
+  type CBTAttemptRecoveryPayload,
+  type CBTOptionChoice,
+  type CBTPaletteStatus,
+} from '@/lib/cbtExecutionHelpers';
 
-export type PaletteStatus = 'not_visited' | 'unanswered' | 'answered' | 'marked_for_review';
-export type OptionChoice = 'A' | 'B' | 'C' | 'D';
+export type PaletteStatus = CBTPaletteStatus;
+export type OptionChoice = CBTOptionChoice;
 
-interface CBTStoragePayload {
-  paperId: string;
-  currentQuestionIndex: number;
-  responses: Record<string, OptionChoice>;
-  paletteStatus: Record<string, PaletteStatus>;
-  secondsRemaining: number;
-  isSubmitted: boolean;
-  savedAt: number;
+interface ServerTimerAnchor {
+  expiresAtMs: number;
+  serverOffsetMs: number;
 }
 
 interface UseCBTOptions {
   paperId: string;
+  attemptId?: string | null;
   questionIds: string[];
   durationMinutes: number;
+  requireServerTimer?: boolean;
   onAutoSubmit?: () => void;
 }
 
 export function useCBT({
   paperId,
+  attemptId = null,
   questionIds,
   durationMinutes,
+  requireServerTimer = false,
   onAutoSubmit,
 }: UseCBTOptions) {
   const totalQuestions = questionIds.length;
-  const storageKey = `cbt_attempt_${paperId}`;
+  const storageKey = getAttemptStorageKey(paperId, attemptId);
 
-  // Initial palette setup: question 0 starts as 'unanswered', others 'not_visited'
-  const initialPalette = useMemo<Record<string, PaletteStatus>>(() => {
-    const statusMap: Record<string, PaletteStatus> = {};
-    questionIds.forEach((id, index) => {
-      statusMap[id] = index === 0 ? 'unanswered' : 'not_visited';
-    });
-    return statusMap;
-  }, [questionIds]);
+  const initialPalette = useMemo<Record<string, PaletteStatus>>(
+    () => buildInitialCBTPalette(questionIds),
+    [questionIds]
+  );
 
   const [isHydrated, setIsHydrated] = useState(false);
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
@@ -48,38 +53,67 @@ export function useCBT({
   const [isSubmitted, setIsSubmitted] = useState<boolean>(false);
 
   const autoSubmitCalledRef = useRef(false);
+  const serverAnchorRef = useRef<ServerTimerAnchor | null>(null);
+  const hasHydratedRef = useRef(false);
+  const questionIdsRef = useRef(questionIds);
 
-  // 1. Hydrate from localStorage on client mount
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    questionIdsRef.current = questionIds;
+  }, [questionIds]);
+
+  const computeRemainingFromAnchor = useCallback((): number | null => {
+    const anchor = serverAnchorRef.current;
+    if (!anchor) return null;
+    return computeRemainingSecondsFromServerAnchor(
+      anchor.expiresAtMs,
+      anchor.serverOffsetMs
+    );
+  }, []);
+
+  // 1. Mark mounted/hydrated cleanly once; restore local buffer ONLY for unanchored demo fallback
+  useEffect(() => {
+    if (typeof window === 'undefined' || hasHydratedRef.current) return;
+    hasHydratedRef.current = true;
 
     const timeoutId = setTimeout(() => {
       try {
-        const raw = localStorage.getItem(storageKey);
-        if (raw) {
-          const parsed: CBTStoragePayload = JSON.parse(raw);
-          if (parsed.paperId === paperId) {
-            setCurrentQuestionIndex(
-              parsed.currentQuestionIndex >= 0 && parsed.currentQuestionIndex < totalQuestions
-                ? parsed.currentQuestionIndex
-                : 0
-            );
-            setResponses(parsed.responses || {});
+        if (!requireServerTimer) {
+          const raw = localStorage.getItem(storageKey);
+          if (raw) {
+            const parsed: CBTAttemptRecoveryPayload = JSON.parse(raw);
+            if (
+              parsed.paperId === paperId &&
+              !parsed.isSubmitted
+            ) {
+              const idx =
+                parsed.currentQuestionIndex >= 0 && parsed.currentQuestionIndex < totalQuestions
+                  ? parsed.currentQuestionIndex
+                  : 0;
+              setCurrentQuestionIndex(idx);
+              setResponses(parsed.responses || {});
 
-            // Merge loaded status with default in case question list evolved
-            const mergedStatus: Record<string, PaletteStatus> = { ...initialPalette, ...(parsed.paletteStatus || {}) };
-            // Ensure current question is at least 'unanswered' if it was 'not_visited'
-            const currentId = questionIds[parsed.currentQuestionIndex || 0];
-            if (currentId && mergedStatus[currentId] === 'not_visited') {
-              mergedStatus[currentId] = 'unanswered';
+              const mergedStatus: Record<string, PaletteStatus> = {
+                ...initialPalette,
+                ...(parsed.paletteStatus || {}),
+              };
+              const currentId = questionIds[idx];
+              if (currentId && mergedStatus[currentId] === 'not_visited') {
+                mergedStatus[currentId] = 'unanswered';
+              }
+              setPaletteStatus(mergedStatus);
+
+              if (!serverAnchorRef.current) {
+                const elapsedSeconds = Math.max(
+                  0,
+                  Math.floor((Date.now() - parsed.savedAt) / 1000)
+                );
+                const updatedRemaining = Math.max(
+                  0,
+                  (parsed.secondsRemaining ?? durationMinutes * 60) - elapsedSeconds
+                );
+                setSecondsRemaining(updatedRemaining);
+              }
             }
-            setPaletteStatus(mergedStatus);
-
-            // Calculate elapsed wall-clock time
-            const elapsedSeconds = Math.max(0, Math.floor((Date.now() - parsed.savedAt) / 1000));
-            const updatedRemaining = Math.max(0, (parsed.secondsRemaining ?? durationMinutes * 60) - elapsedSeconds);
-            setSecondsRemaining(updatedRemaining);
-            setIsSubmitted(Boolean(parsed.isSubmitted));
           }
         }
       } catch (err) {
@@ -90,15 +124,26 @@ export function useCBT({
     }, 0);
 
     return () => clearTimeout(timeoutId);
-  }, [storageKey, paperId, totalQuestions, durationMinutes, initialPalette, questionIds]);
+  }, [
+    storageKey,
+    paperId,
+    attemptId,
+    requireServerTimer,
+    totalQuestions,
+    durationMinutes,
+    initialPalette,
+    questionIds,
+  ]);
 
-  // 2. Persist state back to localStorage whenever it changes
+  // 2. Persist state back to attempt-scoped localStorage whenever it changes
   useEffect(() => {
     if (!isHydrated || typeof window === 'undefined') return;
+    if (requireServerTimer && !attemptId && !serverAnchorRef.current) return;
 
     try {
-      const payload: CBTStoragePayload = {
+      const payload: CBTAttemptRecoveryPayload = {
         paperId,
+        attemptId,
         currentQuestionIndex,
         responses,
         paletteStatus,
@@ -110,42 +155,96 @@ export function useCBT({
     } catch (err) {
       console.error('[useCBT] Failed to save state to localStorage:', err);
     }
-  }, [isHydrated, storageKey, paperId, currentQuestionIndex, responses, paletteStatus, secondsRemaining, isSubmitted]);
+  }, [
+    isHydrated,
+    requireServerTimer,
+    attemptId,
+    storageKey,
+    paperId,
+    currentQuestionIndex,
+    responses,
+    paletteStatus,
+    secondsRemaining,
+    isSubmitted,
+  ]);
 
-  // 3. Countdown timer
+  // 3. Server-anchored countdown timer (recalculates from expiresAt + serverClockOffset on every tick & focus)
   useEffect(() => {
     if (!isHydrated || isSubmitted) return;
+    if (requireServerTimer && !serverAnchorRef.current) return;
 
-    if (secondsRemaining <= 0) {
+    const triggerExpiry = () => {
       if (!autoSubmitCalledRef.current) {
         autoSubmitCalledRef.current = true;
+        setSecondsRemaining(0);
         setIsSubmitted(true);
         if (onAutoSubmit) {
           onAutoSubmit();
         }
       }
-      return;
-    }
+    };
 
-    const timer = setInterval(() => {
+    const tick = () => {
+      const anchoredRemaining = computeRemainingFromAnchor();
+      if (anchoredRemaining !== null) {
+        setSecondsRemaining(anchoredRemaining);
+        if (anchoredRemaining <= 0) {
+          triggerExpiry();
+        }
+        return;
+      }
+
       setSecondsRemaining((prev) => {
         if (prev <= 1) {
-          clearInterval(timer);
-          if (!autoSubmitCalledRef.current) {
-            autoSubmitCalledRef.current = true;
-            setIsSubmitted(true);
-            if (onAutoSubmit) {
-              onAutoSubmit();
-            }
-          }
+          triggerExpiry();
           return 0;
         }
         return prev - 1;
       });
-    }, 1000);
+    };
 
-    return () => clearInterval(timer);
-  }, [isHydrated, isSubmitted, secondsRemaining, onAutoSubmit]);
+    const initialAnchored = computeRemainingFromAnchor();
+    if (initialAnchored !== null) {
+      if (initialAnchored <= 0) {
+        triggerExpiry();
+        return;
+      }
+    } else if (secondsRemaining <= 0) {
+      triggerExpiry();
+      return;
+    }
+
+    const timer = setInterval(tick, 1000);
+    const onVisibilityOrFocus = () => {
+      const latestAnchored = computeRemainingFromAnchor();
+      if (latestAnchored !== null) {
+        setSecondsRemaining(latestAnchored);
+        if (latestAnchored <= 0) {
+          triggerExpiry();
+        }
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onVisibilityOrFocus);
+      document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    }
+
+    return () => {
+      clearInterval(timer);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onVisibilityOrFocus);
+        document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      }
+    };
+  }, [
+    isHydrated,
+    isSubmitted,
+    requireServerTimer,
+    secondsRemaining,
+    onAutoSubmit,
+    computeRemainingFromAnchor,
+  ]);
 
   // Navigation helpers
   const goToQuestion = useCallback(
@@ -187,14 +286,10 @@ export function useCBT({
         [questionId]: option,
       }));
 
-      setPaletteStatus((prev) => {
-        // If question was marked for review, keep it marked for review or update to answered
-        // Standard CBT: selecting answer marks as 'answered' unless candidate explicitly flags it
-        return {
-          ...prev,
-          [questionId]: 'answered',
-        };
-      });
+      setPaletteStatus((prev) => ({
+        ...prev,
+        [questionId]: 'answered',
+      }));
     },
     [isSubmitted]
   );
@@ -226,7 +321,6 @@ export function useCBT({
       setPaletteStatus((prev) => {
         const current = prev[questionId];
         if (current === 'marked_for_review') {
-          // Revert back to answered if response exists, else unanswered
           return {
             ...prev,
             [questionId]: responses[questionId] ? 'answered' : 'unanswered',
@@ -246,52 +340,69 @@ export function useCBT({
     setIsSubmitted(true);
   }, []);
 
-  // Reset exam (clear progress)
+  // Reset exam (clear progress & server anchor)
   const resetExam = useCallback(() => {
     if (typeof window !== 'undefined') {
       localStorage.removeItem(storageKey);
     }
+    serverAnchorRef.current = null;
+    autoSubmitCalledRef.current = false;
     setCurrentQuestionIndex(0);
     setResponses({});
     setPaletteStatus(initialPalette);
     setSecondsRemaining(durationMinutes * 60);
     setIsSubmitted(false);
-    autoSubmitCalledRef.current = false;
   }, [storageKey, initialPalette, durationMinutes]);
+
+  const syncServerClock = useCallback((serverTimeIso: string, expiresAtIso: string) => {
+    const expiresAtMs = Date.parse(expiresAtIso);
+    if (!Number.isFinite(expiresAtMs)) return;
+    const serverOffsetMs = computeServerClockOffsetMs(
+      serverTimeIso,
+      Date.now(),
+      serverAnchorRef.current?.serverOffsetMs ?? 0
+    );
+
+    serverAnchorRef.current = { expiresAtMs, serverOffsetMs };
+    setSecondsRemaining(computeRemainingSecondsFromServerAnchor(expiresAtMs, serverOffsetMs));
+  }, []);
 
   const applyServerAttemptSnapshot = useCallback(
     (snapshot: {
+      attemptId?: string;
       expiresAt: string;
+      serverTime?: string;
+      orderedQuestionIds?: readonly string[];
       responses?: Record<string, string>;
       paletteStatus?: Record<string, string>;
     }) => {
-      const expiresMs = Date.parse(snapshot.expiresAt);
-      if (Number.isFinite(expiresMs)) {
-        const remaining = Math.max(0, Math.floor((expiresMs - Date.now()) / 1000));
-        setSecondsRemaining(remaining);
+      const expiresAtMs = Date.parse(snapshot.expiresAt);
+      const serverOffsetMs = computeServerClockOffsetMs(snapshot.serverTime, Date.now(), 0);
+
+      if (Number.isFinite(expiresAtMs)) {
+        serverAnchorRef.current = { expiresAtMs, serverOffsetMs };
+        setSecondsRemaining(computeRemainingSecondsFromServerAnchor(expiresAtMs, serverOffsetMs));
       }
 
-      if (snapshot.responses && Object.keys(snapshot.responses).length > 0) {
-        const sanitized: Record<string, OptionChoice> = {};
-        for (const [qId, choice] of Object.entries(snapshot.responses)) {
-          if (choice === 'A' || choice === 'B' || choice === 'C' || choice === 'D') {
-            sanitized[qId] = choice;
-          }
-        }
-        setResponses((prev) => ({
-          ...sanitized,
-          ...prev,
-        }));
-      }
+      const activeIds =
+        snapshot.orderedQuestionIds && snapshot.orderedQuestionIds.length > 0
+          ? snapshot.orderedQuestionIds
+          : questionIdsRef.current;
 
-      if (snapshot.paletteStatus && Object.keys(snapshot.paletteStatus).length > 0) {
-        setPaletteStatus((prev) => ({
-          ...prev,
-          ...(snapshot.paletteStatus as Record<string, PaletteStatus>),
-        }));
-      }
+      const merged = mergeAttemptRecoveryState({
+        paperId,
+        attemptId: snapshot.attemptId,
+        orderedQuestionIds: activeIds,
+        serverResponses: snapshot.responses,
+        serverPaletteStatus: snapshot.paletteStatus,
+        storage: typeof window !== 'undefined' ? window.localStorage : null,
+      });
+
+      setResponses(merged.responses);
+      setPaletteStatus(merged.paletteStatus);
+      setCurrentQuestionIndex(merged.currentQuestionIndex);
     },
-    []
+    [paperId]
   );
 
   // Summary counts for UI & Submit Modal
@@ -348,6 +459,7 @@ export function useCBT({
     goToPrevious,
     submitExam,
     resetExam,
+    syncServerClock,
     applyServerAttemptSnapshot,
   };
 }

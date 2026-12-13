@@ -48,21 +48,24 @@ export const TimerHeader: React.FC<TimerHeaderProps> = ({
         <div className="flex items-center space-x-3 sm:space-x-4 shrink-0">
           {/* Timer Display */}
           <div
+            role="timer"
+            aria-live="off"
+            aria-label={`Time remaining: ${formattedTime}`}
             className={`flex items-center space-x-2 px-3 py-1.5 rounded-lg border font-mono text-sm sm:text-base font-semibold transition-colors ${
               isTimeUp
-                ? 'bg-red-50 text-red-700 border-red-300 dark:bg-red-950/40 dark:text-red-400 dark:border-red-800'
+                ? 'bg-red-50 text-red-900 border-red-300 dark:bg-red-950/40 dark:text-red-300 dark:border-red-800'
                 : isLowTime
-                ? 'bg-amber-50 text-amber-700 border-amber-300 dark:bg-amber-950/40 dark:text-amber-400 dark:border-amber-800 animate-pulse'
-                : 'bg-slate-100 text-slate-800 border-slate-300 dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700'
+                ? 'bg-amber-50 text-amber-900 border-amber-300 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800'
+                : 'bg-slate-100 text-slate-900 border-slate-300 dark:bg-slate-800 dark:text-slate-100 dark:border-slate-700'
             }`}
           >
             {isLowTime || isTimeUp ? (
-              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <AlertTriangle className="w-4 h-4 text-amber-800 dark:text-amber-300 shrink-0" />
             ) : (
-              <Clock className="w-4 h-4 text-slate-600 dark:text-slate-400 shrink-0" />
+              <Clock className="w-4 h-4 text-slate-700 dark:text-slate-300 shrink-0" />
             )}
             <div className="flex flex-col sm:flex-row sm:items-center sm:gap-1.5 leading-none">
-              <span className="text-[10px] sm:text-xs uppercase font-sans text-slate-500 dark:text-slate-400">
+              <span className="text-[10px] sm:text-xs uppercase font-sans text-slate-700 dark:text-slate-300">
                 Time Left:
               </span>
               <span>{formattedTime}</span>
@@ -72,8 +75,9 @@ export const TimerHeader: React.FC<TimerHeaderProps> = ({
           {/* Submit Button */}
           {!isSubmitted && (
             <button
+              type="button"
               onClick={onSubmitClick}
-              className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-semibold text-sm transition-colors shadow-xs focus:outline-hidden focus:ring-2 focus:ring-emerald-500 focus:ring-offset-2"
+              className="inline-flex items-center space-x-1.5 px-4 py-2 min-h-[44px] rounded-lg bg-emerald-700 hover:bg-emerald-800 active:bg-emerald-900 text-white font-semibold text-sm transition-colors shadow-xs focus:outline-hidden focus:ring-2 focus:ring-emerald-600 focus:ring-offset-2"
             >
               <Send className="w-4 h-4" />
               <span>Submit Test</span>

@@ -75,23 +75,25 @@ export const QuestionPalette: React.FC<QuestionPaletteProps> = ({
             const status: PaletteStatus = paletteStatus[q.id] || 'not_visited';
             const isActive = currentIndex === idx;
 
-            let statusClasses = 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-300 hover:bg-slate-300';
+            let statusClasses = 'bg-slate-200 text-slate-900 dark:bg-slate-700 dark:text-slate-100 hover:bg-slate-300';
             if (status === 'answered') {
-              statusClasses = 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-xs';
+              statusClasses = 'bg-emerald-700 text-white hover:bg-emerald-800 shadow-xs';
             } else if (status === 'unanswered') {
-              statusClasses = 'bg-rose-500 text-white hover:bg-rose-600 shadow-xs';
+              statusClasses = 'bg-rose-700 text-white hover:bg-rose-800 shadow-xs';
             } else if (status === 'marked_for_review') {
-              statusClasses = 'bg-purple-600 text-white hover:bg-purple-700 shadow-xs';
+              statusClasses = 'bg-purple-700 text-white hover:bg-purple-800 shadow-xs';
             }
 
             return (
               <button
                 key={q.id}
                 type="button"
+                aria-current={isActive ? 'step' : undefined}
+                aria-label={`Question ${idx + 1}: ${status.replace('_', ' ')}`}
                 onClick={() => onSelectQuestion(idx)}
                 className={`relative h-11 w-full rounded-lg font-bold text-sm flex items-center justify-center transition-all cursor-pointer focus:outline-hidden ${statusClasses} ${
                   isActive
-                    ? 'ring-3 ring-blue-500 ring-offset-2 dark:ring-offset-slate-900 scale-105 z-10'
+                    ? 'ring-3 ring-blue-600 ring-offset-2 dark:ring-offset-slate-900 scale-105 z-10'
                     : ''
                 }`}
                 title={`Question ${idx + 1}: ${status.replace('_', ' ')}`}

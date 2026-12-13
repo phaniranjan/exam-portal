@@ -22,6 +22,7 @@ interface QuestionCardProps {
   totalQuestions: number;
   currentResponse?: OptionChoice;
   paletteStatus?: PaletteStatus;
+  readOnly?: boolean;
   onSelectOption: (questionId: string, option: OptionChoice) => void;
   onClearResponse: (questionId: string) => void;
   onToggleMarkForReview: (questionId: string) => void;
@@ -42,6 +43,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
   totalQuestions,
   currentResponse,
   paletteStatus,
+  readOnly = false,
   onSelectOption,
   onClearResponse,
   onToggleMarkForReview,
@@ -106,11 +108,15 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
               <button
                 key={key}
                 type="button"
+                disabled={readOnly}
+                aria-pressed={isSelected}
                 onClick={() => onSelectOption(question.id, key)}
-                className={`w-full text-left p-4 rounded-xl border-2 transition-all flex items-center space-x-4 cursor-pointer focus:outline-hidden focus:ring-2 focus:ring-blue-500/50 ${
+                className={`w-full text-left p-4 min-h-[44px] rounded-xl border-2 transition-all flex items-center space-x-4 focus:outline-hidden focus:ring-2 focus:ring-blue-600/50 ${
+                  readOnly ? 'cursor-default' : 'cursor-pointer'
+                } ${
                   isSelected
-                    ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-950 dark:text-blue-100 shadow-xs'
-                    : 'border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600 bg-white dark:bg-slate-850 text-slate-800 dark:text-slate-200'
+                    ? 'border-blue-700 bg-blue-50 dark:bg-blue-950/40 text-blue-950 dark:text-blue-100 shadow-xs'
+                    : 'border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600 bg-white dark:bg-slate-850 text-slate-900 dark:text-slate-100'
                 }`}
               >
                 {/* Option Letter Circle */}
@@ -145,22 +151,23 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
         <div className="flex items-center space-x-2 sm:space-x-3">
           <button
             type="button"
+            disabled={readOnly}
             onClick={() => onToggleMarkForReview(question.id)}
-            className={`inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-lg text-sm font-medium border transition-colors ${
+            className={`inline-flex items-center space-x-1.5 px-3.5 py-2 min-h-[44px] rounded-lg text-sm font-medium border transition-colors disabled:opacity-50 ${
               isMarked
-                ? 'bg-purple-100 text-purple-800 border-purple-300 dark:bg-purple-950/60 dark:text-purple-300 dark:border-purple-700'
-                : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700'
+                ? 'bg-purple-100 text-purple-900 border-purple-300 dark:bg-purple-950/60 dark:text-purple-200 dark:border-purple-700'
+                : 'bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700'
             }`}
           >
-            <Bookmark className={`w-4 h-4 ${isMarked ? 'fill-purple-600 dark:fill-purple-400 text-purple-600 dark:text-purple-400' : ''}`} />
+            <Bookmark className={`w-4 h-4 ${isMarked ? 'fill-purple-700 dark:fill-purple-300 text-purple-700 dark:text-purple-300' : ''}`} />
             <span>{isMarked ? 'Marked for Review' : 'Mark for Review'}</span>
           </button>
 
-          {currentResponse && (
+          {currentResponse && !readOnly && (
             <button
               type="button"
               onClick={() => onClearResponse(question.id)}
-              className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-lg text-sm font-medium text-slate-600 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
+              className="inline-flex items-center space-x-1.5 px-3 py-2 min-h-[44px] rounded-lg text-sm font-medium text-slate-700 dark:text-slate-300 hover:text-red-700 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
             >
               <RotateCcw className="w-4 h-4" />
               <span>Clear Response</span>
@@ -174,35 +181,35 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
             type="button"
             disabled={isFirstQuestion}
             onClick={onPrevious}
-            className={`inline-flex items-center space-x-1 px-4 py-2 rounded-lg text-sm font-medium border transition-colors ${
+            className={`inline-flex items-center space-x-1 px-4 py-2 min-h-[44px] rounded-lg text-sm font-medium border transition-colors ${
               isFirstQuestion
-                ? 'opacity-40 cursor-not-allowed bg-slate-100 dark:bg-slate-800 text-slate-400 border-slate-200 dark:border-slate-700'
-                : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700'
+                ? 'opacity-40 cursor-not-allowed bg-slate-100 dark:bg-slate-800 text-slate-500 border-slate-200 dark:border-slate-700'
+                : 'bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700'
             }`}
           >
             <ChevronLeft className="w-4 h-4" />
             <span>Previous</span>
           </button>
 
-          {isLastQuestion ? (
+          {isLastQuestion && !readOnly ? (
             <button
               type="button"
               onClick={onSubmitClick}
-              className="inline-flex items-center space-x-1.5 px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition-colors shadow-xs"
+              className="inline-flex items-center space-x-1.5 px-5 py-2 min-h-[44px] rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold transition-colors shadow-xs"
             >
               <span>Review & Submit</span>
               <ChevronRight className="w-4 h-4" />
             </button>
-          ) : (
+          ) : !isLastQuestion ? (
             <button
               type="button"
               onClick={onNext}
-              className="inline-flex items-center space-x-1.5 px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors shadow-xs"
+              className="inline-flex items-center space-x-1.5 px-5 py-2 min-h-[44px] rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold transition-colors shadow-xs"
             >
-              <span>Save & Next</span>
+              <span>{readOnly ? 'Next' : 'Save & Next'}</span>
               <ChevronRight className="w-4 h-4" />
             </button>
-          )}
+          ) : null}
         </div>
       </div>
     </div>
