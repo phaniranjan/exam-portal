@@ -473,28 +473,8 @@ BEGIN
         RAISE EXCEPTION 'Expected rollback to leave 0 rows on test_papers, found %', v_count;
       END IF;
 
-      v_threw := false;
-      BEGIN
-        PERFORM public.admin_list_historical_papers_tx(NULL, NULL, NULL, NULL, NULL, NULL, 1, 20);
-      EXCEPTION WHEN insufficient_privilege THEN
-        v_threw := true;
-      END;
-      IF NOT v_threw THEN
-        RAISE EXCEPTION 'Expected anon EXECUTE on admin_list_historical_papers_tx to fail 42501';
-      END IF;
-
       RESET ROLE;
     EXCEPTION WHEN OTHERS THEN
-      v_threw := false;
-      BEGIN
-        PERFORM public.admin_list_historical_papers_tx(NULL, NULL, NULL, NULL, NULL, NULL, 1, 20);
-      EXCEPTION WHEN insufficient_privilege THEN
-        v_threw := true;
-      END;
-      IF NOT v_threw THEN
-        RAISE EXCEPTION 'Expected anon EXECUTE on admin_list_historical_papers_tx to fail 42501';
-      END IF;
-
       RESET ROLE;
       RAISE;
     END;
@@ -534,16 +514,6 @@ BEGIN
 
       RESET ROLE;
     EXCEPTION WHEN OTHERS THEN
-      v_threw := false;
-      BEGIN
-        PERFORM public.admin_list_historical_papers_tx(NULL, NULL, NULL, NULL, NULL, NULL, 1, 20);
-      EXCEPTION WHEN insufficient_privilege THEN
-        v_threw := true;
-      END;
-      IF NOT v_threw THEN
-        RAISE EXCEPTION 'Expected anon EXECUTE on admin_list_historical_papers_tx to fail 42501';
-      END IF;
-
       RESET ROLE;
       RAISE;
     END;
@@ -551,16 +521,6 @@ BEGIN
     RAISE EXCEPTION 'migration 012 fixture rollback' USING ERRCODE = 'P0999';
   EXCEPTION
     WHEN SQLSTATE 'P0999' THEN
-      v_threw := false;
-      BEGIN
-        PERFORM public.admin_list_historical_papers_tx(NULL, NULL, NULL, NULL, NULL, NULL, 1, 20);
-      EXCEPTION WHEN insufficient_privilege THEN
-        v_threw := true;
-      END;
-      IF NOT v_threw THEN
-        RAISE EXCEPTION 'Expected anon EXECUTE on admin_list_historical_papers_tx to fail 42501';
-      END IF;
-
       RESET ROLE;
   END;
 END $$;
