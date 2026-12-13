@@ -16,6 +16,7 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
 } from 'lucide-react';
 import { formatDurationTimer, formatTargetClassLabel } from '@/lib/utils';
 import type { StudentDashboardDto } from '@/src/application/dto/studentDashboard';
@@ -246,6 +247,14 @@ export default function StudentDashboardClient({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+            <Link
+              href="/mocks"
+              className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 text-indigo-800 dark:text-indigo-200 text-xs sm:text-sm font-semibold transition-colors"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>Mock Tests</span>
+            </Link>
+
             <Link
               href="/bookmarks"
               className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 dark:hover:bg-amber-900/70 text-amber-800 dark:text-amber-200 text-xs sm:text-sm font-semibold transition-colors"
