@@ -141,6 +141,13 @@ export interface StartOrResumeAttemptTxInput {
   durationMinutes: number;
 }
 
+export interface ResumeExistingAttemptTxInput {
+  userId: string;
+  paperId: string;
+  paperIdentifier: string;
+  expectedAttemptId: string;
+}
+
 export interface SyncAttemptResponsesTxInput {
   attemptId: string;
   actorUserId: string;
@@ -188,6 +195,9 @@ export interface AttemptSubmissionRepository {
   ): Promise<StoredAttemptRecord | null>;
   startOrResumeAttemptTx(
     input: StartOrResumeAttemptTxInput
+  ): Promise<{ resumed: boolean; attempt: StoredAttemptRecord }>;
+  resumeExistingAttemptTx?(
+    input: ResumeExistingAttemptTxInput
   ): Promise<{ resumed: boolean; attempt: StoredAttemptRecord }>;
   syncAttemptResponsesTx(input: SyncAttemptResponsesTxInput): Promise<SyncResponsesResult>;
   listPaperQuestionsWithCurrentAnswerKeys(
@@ -335,6 +345,11 @@ export class AttemptSubmissionService {
     if (intent !== undefined && intent !== 'start' && intent !== 'resume') {
       throw new InvalidSubmissionInputError('intent must be "start" or "resume".');
     }
+    if (intent === 'resume' && !expectedAttemptId) {
+      throw new InvalidSubmissionInputError(
+        'expectedAttemptId is required when intent is "resume".'
+      );
+    }
 
     const paper = await this.repo.findPublishedPaperByIdentifier(paperIdentifier);
     if (!paper || !paper.isPublished || paper.isStudentVisible === false) {
@@ -361,27 +376,28 @@ export class AttemptSubmissionService {
         throw new AttemptOwnershipError('Attempt does not belong to the authenticated user.');
       }
 
-      if (existing.status === 'IN_PROGRESS' && existing.expiresAt) {
-        const isExpired = currentNow.getTime() >= Date.parse(existing.expiresAt);
-        if (isExpired) {
-          await this.submitAndEvaluateAttempt({
-            attemptId: existing.id,
-            actorUserId,
-            sessionToken: existing.activeSessionToken ?? undefined,
-            idempotencyKey: `auto-expiry-${existing.id}`,
-            responses: existing.responses,
-            paletteStatus: existing.paletteStatus,
-          });
-          if (intent === 'resume') {
-            throw new AttemptExpiredError(
-              'Your previous mock attempt reached its server deadline and has been finalized.'
-            );
-          }
-        } else if (intent === 'resume' && expectedAttemptId && existing.id !== expectedAttemptId) {
+      if (
+        existing.status === 'IN_PROGRESS' &&
+        existing.expiresAt &&
+        currentNow.getTime() >= Date.parse(existing.expiresAt)
+      ) {
+        await this.submitAndEvaluateAttempt({
+          attemptId: existing.id,
+          actorUserId,
+          sessionToken: existing.activeSessionToken ?? undefined,
+          idempotencyKey: `auto-expiry-${existing.id}`,
+          responses: existing.responses,
+          paletteStatus: existing.paletteStatus,
+        });
+        if (intent === 'resume') {
           throw new AttemptExpiredError(
-            'The requested mock attempt is no longer active and cannot be resumed.'
+            'Your previous mock attempt reached its server deadline and has been finalized.'
           );
         }
+      } else if (intent === 'resume' && existing.id !== expectedAttemptId) {
+        throw new AttemptExpiredError(
+          'The requested mock attempt is no longer active and cannot be resumed.'
+        );
       }
     } else if (intent === 'resume') {
       throw new AttemptExpiredError(
@@ -389,7 +405,16 @@ export class AttemptSubmissionService {
       );
     }
 
-    const invokeStartOrResumeTx = async () => {
+    const executeStartOrResumeTx = async () => {
+      if (intent === 'resume' && this.repo.resumeExistingAttemptTx) {
+        return this.repo.resumeExistingAttemptTx({
+          userId: actorUserId,
+          paperId: paper.id,
+          paperIdentifier,
+          expectedAttemptId: expectedAttemptId!,
+        });
+      }
+
       const attemptId = this.generateId();
       const sessionToken = this.generateId();
       const created = createAttempt({
@@ -416,9 +441,40 @@ export class AttemptSubmissionService {
       });
     };
 
-    let txResult = await invokeStartOrResumeTx();
+    let txResult: { resumed: boolean; attempt: StoredAttemptRecord };
+    try {
+      txResult = await executeStartOrResumeTx();
+    } catch (err) {
+      if (!(err instanceof AttemptExpiredError)) {
+        throw err;
+      }
 
-    // Guard against expiry occurring while waiting on advisory lock inside startOrResumeAttemptTx
+      // DB clock crossed expires_at after lock acquisition or active attempt changed concurrently.
+      const latestActive = await this.repo.findActiveAttemptForUserPaper(actorUserId, paper.id);
+      const isMatchingExpiredActive =
+        latestActive &&
+        latestActive.status === 'IN_PROGRESS' &&
+        (intent !== 'resume' || latestActive.id === expectedAttemptId);
+
+      if (isMatchingExpiredActive) {
+        await this.submitAndEvaluateAttempt({
+          attemptId: latestActive.id,
+          actorUserId,
+          sessionToken: latestActive.activeSessionToken ?? undefined,
+          idempotencyKey: `auto-expiry-${latestActive.id}`,
+          responses: latestActive.responses,
+          paletteStatus: latestActive.paletteStatus,
+        });
+      }
+
+      if (intent === 'resume') {
+        throw err;
+      }
+
+      txResult = await executeStartOrResumeTx();
+    }
+
+    // Defense-in-depth for unit mocks without DB-side clock/resume enforcement
     if (
       txResult.resumed &&
       txResult.attempt.expiresAt &&
@@ -437,7 +493,13 @@ export class AttemptSubmissionService {
           'Your previous mock attempt reached its server deadline and has been finalized.'
         );
       }
-      txResult = await invokeStartOrResumeTx();
+      txResult = await executeStartOrResumeTx();
+    }
+
+    if (intent === 'resume' && (!txResult.resumed || txResult.attempt.id !== expectedAttemptId)) {
+      throw new AttemptExpiredError(
+        'The requested mock attempt is no longer active and cannot be resumed.'
+      );
     }
 
     return {

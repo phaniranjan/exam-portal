@@ -3,6 +3,7 @@ vi.mock('server-only', () => ({}));
 
 import {
   AttemptSubmissionService,
+  InvalidSubmissionInputError,
   PaperNotFoundError,
   type AttemptSubmissionRepository,
   type StoredAttemptRecord,
@@ -30,6 +31,7 @@ function createStartRaceWorld(initialNowIso = '2026-12-13T12:00:00.000Z') {
 
   const attempts = new Map<string, StoredAttemptRecord>();
   const finalizeCalls: string[] = [];
+  let forceDbExpiryOnce = false;
 
   const repo: AttemptSubmissionRepository = {
     async findPublishedPaperByIdentifier(identifier) {
@@ -53,6 +55,10 @@ function createStartRaceWorld(initialNowIso = '2026-12-13T12:00:00.000Z') {
       return null;
     },
     async startOrResumeAttemptTx(input) {
+      if (forceDbExpiryOnce) {
+        forceDbExpiryOnce = false;
+        throw new AttemptExpiredError('Attempt expired at DB lock check');
+      }
       const existing = Array.from(attempts.values()).find(
         (a) =>
           a.userId === input.userId &&
@@ -97,6 +103,22 @@ function createStartRaceWorld(initialNowIso = '2026-12-13T12:00:00.000Z') {
       };
       attempts.set(created.id, created);
       return { attempt: { ...created }, resumed: false };
+    },
+    async resumeExistingAttemptTx(input) {
+      if (forceDbExpiryOnce) {
+        forceDbExpiryOnce = false;
+        throw new AttemptExpiredError('Attempt expired at DB lock check');
+      }
+      const existing = Array.from(attempts.values()).find(
+        (a) =>
+          a.userId === input.userId &&
+          a.paperId === input.paperId &&
+          a.status === 'IN_PROGRESS'
+      );
+      if (!existing || existing.id !== input.expectedAttemptId) {
+        throw new AttemptExpiredError('Requested attempt is no longer active');
+      }
+      return { attempt: { ...existing }, resumed: true };
     },
     async syncAttemptResponsesTx() {
       throw new Error('unused');
@@ -160,6 +182,9 @@ function createStartRaceWorld(initialNowIso = '2026-12-13T12:00:00.000Z') {
     finalizeCalls,
     setNow: (iso: string) => {
       nowIso = iso;
+    },
+    triggerNextTxExpiry: () => {
+      forceDbExpiryOnce = true;
     },
     service: new AttemptSubmissionService(repo, {
       now: () => new Date(nowIso),
@@ -264,5 +289,72 @@ describe('Phase 3.2.3 Mock Start/Resume edge cases (TDD)', () => {
         paperIdentifier: 'mock-paper-1',
       })
     ).rejects.toBeInstanceOf(PaperNotFoundError);
+  });
+
+  it('requires expectedAttemptId for resume, rejects mismatches without mutating unrelated active attempts, and handles post-lock DB expiry', async () => {
+    const world = createStartRaceWorld('2026-12-13T12:00:00.000Z');
+    const active = await world.service.startOrResumeAttempt({
+      actorUserId: 'stu-1',
+      actorTargetClass: 6,
+      paperIdentifier: 'mock-paper-1',
+      intent: 'start',
+    });
+
+    await expect(
+      world.service.startOrResumeAttempt({
+        actorUserId: 'stu-1',
+        actorTargetClass: 6,
+        paperIdentifier: 'mock-paper-1',
+        intent: 'resume',
+      })
+    ).rejects.toBeInstanceOf(InvalidSubmissionInputError);
+
+    await expect(
+      world.service.startOrResumeAttempt({
+        actorUserId: 'stu-1',
+        actorTargetClass: 6,
+        paperIdentifier: 'mock-paper-1',
+        intent: 'resume',
+        expectedAttemptId: 'stale-other-attempt-id',
+      })
+    ).rejects.toBeInstanceOf(AttemptExpiredError);
+
+    expect(world.attempts.get(active.attemptId)?.status).toBe('IN_PROGRESS');
+    expect(world.attempts.size).toBe(1);
+
+    // Simulated post-lock DB expiry during lock wait: resume rejects 422 and finalizes; start finalizes & opens fresh attempt
+    world.setNow('2026-12-13T14:30:05.000Z');
+    world.triggerNextTxExpiry();
+    await expect(
+      world.service.startOrResumeAttempt({
+        actorUserId: 'stu-1',
+        actorTargetClass: 6,
+        paperIdentifier: 'mock-paper-1',
+        intent: 'resume',
+        expectedAttemptId: active.attemptId,
+      })
+    ).rejects.toBeInstanceOf(AttemptExpiredError);
+    expect(world.attempts.get(active.attemptId)?.status).toBe('EVALUATED');
+    expect(world.attempts.size).toBe(1);
+
+    const active2 = await world.service.startOrResumeAttempt({
+      actorUserId: 'stu-1',
+      actorTargetClass: 6,
+      paperIdentifier: 'mock-paper-1',
+      intent: 'start',
+    });
+    expect(active2.attemptId).not.toBe(active.attemptId);
+
+    world.setNow('2026-12-13T17:10:00.000Z');
+    world.triggerNextTxExpiry();
+    const active3 = await world.service.startOrResumeAttempt({
+      actorUserId: 'stu-1',
+      actorTargetClass: 6,
+      paperIdentifier: 'mock-paper-1',
+      intent: 'start',
+    });
+    expect(world.attempts.get(active2.attemptId)?.status).toBe('EVALUATED');
+    expect(active3.resumed).toBe(false);
+    expect(active3.attemptId).not.toBe(active2.attemptId);
   });
 });

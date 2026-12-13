@@ -66,6 +66,13 @@ export async function POST(req: NextRequest) {
         ? body.expectedAttemptId.trim()
         : undefined;
 
+    if (intent === 'resume' && !expectedAttemptId) {
+      return NextResponse.json(
+        { error: 'expectedAttemptId is required when intent is "resume".' },
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+
     const service = createSubmissionServiceForUser(actor.student.id);
     const started = await service.startOrResumeAttempt({
       actorUserId: actor.student.id,

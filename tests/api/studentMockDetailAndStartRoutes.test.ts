@@ -437,6 +437,37 @@ describe('Phase 3.2.3 GET /api/student/mocks/[paperId] & POST /api/attempts (TDD
     expect(json2.questionOrder).toEqual(json1.questionOrder);
     expect(json2.questionOptionOrders).toEqual(json1.questionOptionOrders);
 
+    // Resume requires expectedAttemptId (400) and rejects mismatched expectedAttemptId (422)
+    const resumeMissingExpected = await startAttempt(
+      new NextRequest('http://localhost:3000/api/attempts', {
+        method: 'POST',
+        headers: {
+          cookie: `${STUDENT_SESSION_COOKIE}=${world.rawToken}`,
+          origin: 'http://localhost:3000',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ paperId: mockId, intent: 'resume' }),
+      })
+    );
+    expect(resumeMissingExpected.status).toBe(400);
+
+    const resumeMismatch = await startAttempt(
+      new NextRequest('http://localhost:3000/api/attempts', {
+        method: 'POST',
+        headers: {
+          cookie: `${STUDENT_SESSION_COOKIE}=${world.rawToken}`,
+          origin: 'http://localhost:3000',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          paperId: mockId,
+          intent: 'resume',
+          expectedAttemptId: 'stale-attempt-id',
+        }),
+      })
+    );
+    expect(resumeMismatch.status).toBe(422);
+
     // Expired attempt resume returns 422
     world.setNow('2026-12-13T14:35:00.000Z');
     const expiredResume = await startAttempt(
