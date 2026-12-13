@@ -104,7 +104,9 @@ jobs:
             -f supabase/migrations/010_admin_question_lifecycle_foundation.sql \
             -f tests/db/migration_010_postgres_integration.sql \
             -f supabase/migrations/011_question_authoring_and_versioning.sql \
-            -f tests/db/migration_011_postgres_integration.sql
+            -f tests/db/migration_011_postgres_integration.sql \
+            -f supabase/migrations/012_historical_paper_management.sql \
+            -f tests/db/migration_012_postgres_integration.sql
           bash tests/db/test_migration_007_session_rotation_race.sh
 
           set +e
@@ -174,6 +176,14 @@ jobs:
             exit 1
           fi
 
+          psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+            -c "INSERT INTO public.profiles (id, account_type, auth_provider, external_subject_id, display_name, account_status) VALUES ('44444444-4444-4444-4444-444444440010', 'staff', 'supabase_auth', 'sub-guard-010', 'Guard Staff', 'active') ON CONFLICT (id) DO NOTHING; INSERT INTO public.admin_audit_logs (actor_user_id, actor_role, action, target_type, target_id, metadata_json) VALUES ('44444444-4444-4444-4444-444444440010', 'admin', 'HISTORICAL_PAPER_CREATED', 'test_paper', 'guard-012', '{}'::jsonb);"
+          if psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+            -f supabase/rollbacks/012_historical_paper_management_rollback.sql; then
+            echo "Rollback 012 should have refused because historical paper audit data exists"
+            exit 1
+          fi
+
           psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 \
             -c "CREATE DATABASE exam_portal_lifecycle_guard_test;"
           psql -h 127.0.0.1 -U postgres -d exam_portal_lifecycle_guard_test -v ON_ERROR_STOP=1 \
@@ -223,4 +233,7 @@ jobs:
             -f supabase/migrations/010_admin_question_lifecycle_foundation.sql \
             -f supabase/migrations/011_question_authoring_and_versioning.sql \
             -f supabase/rollbacks/011_question_authoring_and_versioning_rollback.sql \
-            -f supabase/migrations/011_question_authoring_and_versioning.sql
+            -f supabase/migrations/011_question_authoring_and_versioning.sql \
+            -f supabase/migrations/012_historical_paper_management.sql \
+            -f supabase/rollbacks/012_historical_paper_management_rollback.sql \
+            -f supabase/migrations/012_historical_paper_management.sql

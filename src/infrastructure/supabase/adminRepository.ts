@@ -21,6 +21,13 @@ import {
   type CreateSubjectInput,
 } from '@/src/application/services/adminFoundationService';
 import {
+  AdminHistoricalPaperService,
+  type AdminHistoricalPaperRepository,
+  type CreateHistoricalPaperPersistenceInput,
+  type LinkQuestionToPaperPersistenceInput,
+  type UpdateHistoricalPaperPersistenceInput,
+} from '@/src/application/services/adminHistoricalPaperService';
+import {
   AdminConflictError,
   AdminNotFoundError,
   FourEyesViolationError,
@@ -31,11 +38,18 @@ import {
   type AdminExamSectionSummary,
   type AdminExamSummary,
   type AdminSubjectSummary,
+  type HistoricalPaperQuestionProvenance,
+  type HistoricalPaperRecord,
+  type OriginProvenanceType,
+  type PaperLanguageCode,
+  type PaperLifecycleStatus,
+  type PaperOrigin,
   type QuestionDifficulty,
   type QuestionLifecycleStatus,
   type QuestionOriginSource,
   type QuestionVersionRecord,
   type StaffRole,
+  type TransitionHistoricalPaperResult,
   type TransitionLifecycleResult,
 } from '@/src/domain/admin';
 
@@ -79,6 +93,42 @@ const QUESTION_VERSION_COLUMNS = [
 const AUDIT_LOG_COLUMNS = 'id, actor_user_id, actor_role, action, target_type, target_id, created_at';
 const QUESTION_ANSWER_KEY_COLUMNS =
   'id, question_id, question_version_id, revision_number, is_current, correct_option, marks, negative_marks, explanation';
+const HISTORICAL_PAPER_COLUMNS = [
+  'id',
+  'exam_id',
+  'target_class',
+  'title',
+  'year',
+  'session_label',
+  'paper_set_code',
+  'language_code',
+  'official_source',
+  'official_source_url',
+  'provenance_notes',
+  'source_checksum_sha256',
+  'origin_provenance_type',
+  'paper_origin',
+  'duration_minutes',
+  'total_marks',
+  'sections',
+  'lifecycle_status',
+  'is_published',
+  'prepared_by',
+  'reviewed_by',
+  'approved_by',
+  'published_by',
+  'archived_by',
+  'review_notes',
+  'submitted_for_review_at',
+  'approved_at',
+  'published_at',
+  'archived_at',
+  'created_at',
+  'updated_at',
+].join(', ');
+const SAFE_PAPER_QUESTION_COLUMNS = 'id, paper_id, question_number, section, question_text, created_at';
+const SAFE_PAPER_VERSION_PROVENANCE_COLUMNS =
+  'id, question_id, version_number, section_name, question_text, origin_source, origin_year, lifecycle_status';
 
 function mapAdminDbError(err: { code?: string; message?: string }): Error {
   const code = err.code ?? '';
@@ -733,6 +783,292 @@ export class SupabaseAdminAuthoringRepository implements AdminAuthoringRepositor
   }
 }
 
+async function hydrateHistoricalPaperRows(
+  client: ReturnType<typeof createPrivilegedServiceRoleClient>,
+  rows: readonly Record<string, unknown>[]
+): Promise<HistoricalPaperRecord[]> {
+  if (rows.length === 0) return [];
+  const paperIds = rows.map((r) => String(r.id));
+  const [{ data: examsData }, { data: questionRefs }] = await Promise.all([
+    client.from('exams').select('id, slug, name'),
+    client.from('questions').select('paper_id').in('paper_id', paperIds),
+  ]);
+
+  const examById = new Map<string, { slug: string; name: string }>();
+  for (const e of (examsData ?? []) as unknown as Array<Record<string, unknown>>) {
+    examById.set(String(e.id), { slug: String(e.slug), name: String(e.name) });
+  }
+
+  const countByPaperId = new Map<string, number>();
+  for (const q of (questionRefs ?? []) as unknown as Array<Record<string, unknown>>) {
+    if (!q.paper_id) continue;
+    const pid = String(q.paper_id);
+    countByPaperId.set(pid, (countByPaperId.get(pid) ?? 0) + 1);
+  }
+
+  return rows.map((row) => {
+    const id = String(row.id);
+    const examId = String(row.exam_id);
+    const exam = examById.get(examId);
+    return {
+      id,
+      examId,
+      examSlug: exam?.slug ?? null,
+      examName: exam?.name ?? null,
+      targetClass: Number(row.target_class) === 9 ? 9 : 6,
+      title: String(row.title),
+      year: Number(row.year),
+      sessionLabel: row.session_label ? String(row.session_label) : null,
+      paperSetCode: row.paper_set_code ? String(row.paper_set_code) : null,
+      languageCode: String(row.language_code ?? 'en') as PaperLanguageCode,
+      officialSource: row.official_source ? String(row.official_source) : null,
+      officialSourceUrl: row.official_source_url ? String(row.official_source_url) : null,
+      provenanceNotes: row.provenance_notes ? String(row.provenance_notes) : null,
+      sourceChecksumSha256: row.source_checksum_sha256 ? String(row.source_checksum_sha256) : null,
+      originProvenanceType: String(row.origin_provenance_type ?? 'OFFICIAL_ARCHIVE') as OriginProvenanceType,
+      paperOrigin: String(row.paper_origin ?? 'HISTORICAL_OFFICIAL') as PaperOrigin,
+      durationMinutes: Number(row.duration_minutes),
+      totalMarks: Number(row.total_marks),
+      sections: Array.isArray(row.sections) ? row.sections.map(String) : [],
+      lifecycleStatus: String(row.lifecycle_status ?? 'draft') as PaperLifecycleStatus,
+      isPublished: Boolean(row.is_published),
+      preparedBy: row.prepared_by ? String(row.prepared_by) : null,
+      reviewedBy: row.reviewed_by ? String(row.reviewed_by) : null,
+      approvedBy: row.approved_by ? String(row.approved_by) : null,
+      publishedBy: row.published_by ? String(row.published_by) : null,
+      archivedBy: row.archived_by ? String(row.archived_by) : null,
+      reviewNotes: row.review_notes ? String(row.review_notes) : null,
+      submittedForReviewAt: row.submitted_for_review_at ? String(row.submitted_for_review_at) : null,
+      approvedAt: row.approved_at ? String(row.approved_at) : null,
+      publishedAt: row.published_at ? String(row.published_at) : null,
+      archivedAt: row.archived_at ? String(row.archived_at) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      questionCount: countByPaperId.get(id) ?? 0,
+    };
+  });
+}
+
+export class SupabaseAdminHistoricalPaperRepository implements AdminHistoricalPaperRepository {
+  private readonly normalizedActorUserId: string;
+  private readonly foundationRepo: SupabaseAdminFoundationRepository;
+
+  constructor(actorUserId: string) {
+    const trimmed = actorUserId?.trim() ?? '';
+    if (!trimmed) {
+      throw new Error('Authenticated actorUserId is required for admin historical paper repository.');
+    }
+    this.normalizedActorUserId = trimmed;
+    this.foundationRepo = new SupabaseAdminFoundationRepository(trimmed);
+  }
+
+  private getClient(reason: string) {
+    return createPrivilegedServiceRoleClient({
+      authorizedBy: 'rbac_admin',
+      reason,
+      actorId: this.normalizedActorUserId,
+    });
+  }
+
+  findExamById(examId: string): Promise<AdminExamSummary | null> {
+    return this.foundationRepo.findExamById(examId);
+  }
+
+  async listHistoricalPapers(): Promise<readonly HistoricalPaperRecord[]> {
+    const client = this.getClient('List historical examination papers for admin management');
+    const { data, error } = await client
+      .from('test_papers')
+      .select(HISTORICAL_PAPER_COLUMNS)
+      .order('year', { ascending: false });
+    if (error) throw mapAdminDbError(error);
+    return hydrateHistoricalPaperRows(
+      client,
+      (data ?? []) as unknown as Array<Record<string, unknown>>
+    );
+  }
+
+  async findHistoricalPaperById(paperId: string): Promise<HistoricalPaperRecord | null> {
+    const client = this.getClient('Load single historical paper metadata');
+    const { data, error } = await client
+      .from('test_papers')
+      .select(HISTORICAL_PAPER_COLUMNS)
+      .eq('id', paperId)
+      .maybeSingle();
+    if (error) throw mapAdminDbError(error);
+    if (!data) return null;
+    const hydrated = await hydrateHistoricalPaperRows(client, [
+      data as unknown as Record<string, unknown>,
+    ]);
+    return hydrated[0] ?? null;
+  }
+
+  async listPaperQuestionProvenance(
+    paperId: string
+  ): Promise<readonly HistoricalPaperQuestionProvenance[]> {
+    const client = this.getClient(
+      'List safe question provenance linked to historical paper without answer keys'
+    );
+    const { data: qData, error: qErr } = await client
+      .from('questions')
+      .select(SAFE_PAPER_QUESTION_COLUMNS)
+      .eq('paper_id', paperId)
+      .order('question_number', { ascending: true });
+    if (qErr) throw mapAdminDbError(qErr);
+    const questions = (qData ?? []) as unknown as Array<Record<string, unknown>>;
+    if (questions.length === 0) return [];
+
+    const questionIds = questions.map((q) => String(q.id));
+    const { data: vData, error: vErr } = await client
+      .from('question_versions')
+      .select(SAFE_PAPER_VERSION_PROVENANCE_COLUMNS)
+      .in('question_id', questionIds)
+      .order('version_number', { ascending: false });
+    if (vErr) throw mapAdminDbError(vErr);
+
+    const latestVersionByQ = new Map<string, Record<string, unknown>>();
+    for (const v of (vData ?? []) as unknown as Array<Record<string, unknown>>) {
+      const qid = String(v.question_id);
+      if (!latestVersionByQ.has(qid)) {
+        latestVersionByQ.set(qid, v);
+      }
+    }
+
+    return questions.map((q) => {
+      const qid = String(q.id);
+      const latest = latestVersionByQ.get(qid);
+      return {
+        questionId: qid,
+        latestVersionId: latest ? String(latest.id) : qid,
+        questionNumber: Number(q.question_number),
+        sectionName: String(latest?.section_name ?? q.section ?? 'General'),
+        questionText: String(latest?.question_text ?? q.question_text ?? ''),
+        originSource: String(latest?.origin_source ?? 'SEED_IMPORT') as QuestionOriginSource,
+        originYear:
+          latest && latest.origin_year !== null && latest.origin_year !== undefined
+            ? Number(latest.origin_year)
+            : null,
+        lifecycleStatus: String(
+          latest?.lifecycle_status ?? 'draft'
+        ) as QuestionLifecycleStatus,
+        versionNumber: latest ? Number(latest.version_number ?? 1) : 1,
+      };
+    });
+  }
+
+  async createHistoricalPaperWithAudit(
+    input: CreateHistoricalPaperPersistenceInput
+  ): Promise<HistoricalPaperRecord> {
+    const client = this.getClient('Atomically create historical paper and admin audit log');
+    const { data, error } = await client.rpc('admin_create_historical_paper_tx', {
+      p_actor_user_id: input.actorUserId,
+      p_actor_role: input.actorRole,
+      p_exam_id: input.examId,
+      p_target_class: input.targetClass,
+      p_title: input.title,
+      p_year: input.year,
+      p_session_label: input.sessionLabel,
+      p_paper_set_code: input.paperSetCode,
+      p_language_code: input.languageCode,
+      p_official_source: input.officialSource,
+      p_official_source_url: input.officialSourceUrl,
+      p_provenance_notes: input.provenanceNotes,
+      p_source_checksum_sha256: input.sourceChecksumSha256,
+      p_duration_minutes: input.durationMinutes,
+      p_total_marks: input.totalMarks,
+      p_sections: input.sections,
+    });
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(error ?? { message: 'Failed to create historical paper atomically' });
+    }
+    const hydrated = await hydrateHistoricalPaperRows(client, [row]);
+    return hydrated[0]!;
+  }
+
+  async updateHistoricalPaperWithAudit(
+    input: UpdateHistoricalPaperPersistenceInput
+  ): Promise<HistoricalPaperRecord> {
+    const client = this.getClient('Atomically update historical paper metadata and admin audit log');
+    const { data, error } = await client.rpc('admin_update_historical_paper_tx', {
+      p_actor_user_id: input.actorUserId,
+      p_actor_role: input.actorRole,
+      p_paper_id: input.paperId,
+      p_expected_updated_at: input.expectedUpdatedAt,
+      p_exam_id: input.examId,
+      p_target_class: input.targetClass,
+      p_title: input.title,
+      p_year: input.year,
+      p_session_label: input.sessionLabel,
+      p_paper_set_code: input.paperSetCode,
+      p_language_code: input.languageCode,
+      p_official_source: input.officialSource,
+      p_official_source_url: input.officialSourceUrl,
+      p_provenance_notes: input.provenanceNotes,
+      p_source_checksum_sha256: input.sourceChecksumSha256,
+      p_duration_minutes: input.durationMinutes,
+      p_total_marks: input.totalMarks,
+      p_sections: input.sections,
+    });
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(error ?? { message: 'Failed to update historical paper atomically' });
+    }
+    const hydrated = await hydrateHistoricalPaperRows(client, [row]);
+    return hydrated[0]!;
+  }
+
+  async applyHistoricalPaperLifecycleTransitionWithAudit(
+    transition: TransitionHistoricalPaperResult
+  ): Promise<HistoricalPaperRecord> {
+    const client = this.getClient(
+      'Atomically transition historical paper lifecycle and record admin audit log'
+    );
+    const { data, error } = await client.rpc('admin_transition_historical_paper_lifecycle_tx', {
+      p_paper_id: transition.paperId,
+      p_expected_status: transition.previousStatus,
+      p_action: transition.action,
+      p_actor_user_id: this.normalizedActorUserId,
+      p_actor_role: transition.actorRole,
+      p_review_notes: transition.reviewNotes,
+    });
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(
+        error ?? { message: 'Failed to transition historical paper lifecycle atomically' }
+      );
+    }
+    const hydrated = await hydrateHistoricalPaperRows(client, [row]);
+    return hydrated[0]!;
+  }
+
+  async linkQuestionToHistoricalPaperWithAudit(
+    input: LinkQuestionToPaperPersistenceInput
+  ): Promise<HistoricalPaperQuestionProvenance> {
+    const client = this.getClient(
+      'Atomically link standalone bank question to historical paper and record audit log'
+    );
+    const { error } = await client.rpc('admin_link_question_to_historical_paper_tx', {
+      p_actor_user_id: input.actorUserId,
+      p_actor_role: input.actorRole,
+      p_paper_id: input.paperId,
+      p_question_id: input.questionId,
+      p_question_number: input.questionNumber,
+    });
+    if (error) {
+      throw mapAdminDbError(error);
+    }
+
+    const items = await this.listPaperQuestionProvenance(input.paperId);
+    const linked = items.find((item) => item.questionId === input.questionId);
+    if (!linked) {
+      throw new AdminNotFoundError(
+        `Linked question "${input.questionId}" was not found after linking.`
+      );
+    }
+    return linked;
+  }
+}
+
 export function createAdminAuthService(): AdminAuthService {
   return new AdminAuthService(new SupabaseAdminAuthRepository());
 }
@@ -743,4 +1079,12 @@ export function createAdminFoundationService(actorUserId: string): AdminFoundati
 
 export function createAdminAuthoringService(actorUserId: string): AdminAuthoringService {
   return new AdminAuthoringService(new SupabaseAdminAuthoringRepository(actorUserId));
+}
+
+export function createAdminHistoricalPaperService(
+  actorUserId: string
+): AdminHistoricalPaperService {
+  return new AdminHistoricalPaperService(
+    new SupabaseAdminHistoricalPaperRepository(actorUserId)
+  );
 }

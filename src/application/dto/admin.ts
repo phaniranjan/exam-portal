@@ -3,6 +3,8 @@ import type {
   AdminExamSectionSummary,
   AdminExamSummary,
   AdminSubjectSummary,
+  HistoricalPaperQuestionProvenance,
+  HistoricalPaperRecord,
   QuestionBankPagination,
   QuestionLifecycleStatus,
   QuestionVersionRecord,
@@ -60,4 +62,16 @@ export interface AdminQuestionDetailDto {
   readonly principal: AdminPrincipalDto;
   readonly questionId: string;
   readonly versions: readonly AdminQuestionVersionDetailDto[];
+}
+
+export interface AdminHistoricalPaperListDto {
+  readonly principal: AdminPrincipalDto;
+  readonly pagination: QuestionBankPagination;
+  readonly items: readonly HistoricalPaperRecord[];
+}
+
+export interface AdminHistoricalPaperDetailDto {
+  readonly principal: AdminPrincipalDto;
+  readonly paper: HistoricalPaperRecord;
+  readonly questions: readonly HistoricalPaperQuestionProvenance[];
 }
