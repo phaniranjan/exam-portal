@@ -136,15 +136,16 @@ WHERE id = '$OUT_T1'::uuid;
 ALTER TABLE public.student_practice_sessions ENABLE TRIGGER trg_sps_immutable;
 " >/dev/null
 
-# Hold row lock FOR UPDATE for 3s (spanning across expires_at)
-psql_cmd -c "
+ACTIVE_TOK=$(psql_cmd -tAc "SELECT active_session_token FROM public.student_practice_sessions WHERE id = '$OUT_T1'::uuid;" | tail -n 1)
+
+# Hold row lock FOR UPDATE for 2.5s (spanning across expires_at at +1.5s)
+psql_cmd <<SQL > /tmp/m020_sync_locker.log 2>&1 &
 BEGIN;
 SELECT id FROM public.student_practice_sessions WHERE id = '$OUT_T1'::uuid FOR UPDATE;
-SELECT pg_sleep(0.1);
-\\! touch /tmp/m020_sync_lock_ready
+\! touch /tmp/m020_sync_lock_ready
 SELECT pg_sleep(2.5);
 COMMIT;
-" > /tmp/m020_sync_locker.log 2>&1 &
+SQL
 PID_SL=$!
 
 for _ in $(seq 1 50); do
@@ -158,9 +159,7 @@ set +e
 psql_cmd -c "
 SET LOCAL ROLE service_role;
 SELECT * FROM public.sync_practice_session_responses_tx(
-  '$OUT_T1'::uuid, '$STU_RACE_ID'::uuid,
-  (SELECT active_session_token FROM public.student_practice_sessions WHERE id = '$OUT_T1'::uuid),
-  0, jsonb_build_object('$Q_ID', 'B')
+  '$OUT_T1'::uuid, '$STU_RACE_ID'::uuid, '$ACTIVE_TOK', 0, jsonb_build_object('$Q_ID', 'B')
 );
 " > /tmp/m020_sync_waiter.log 2>&1 &
 PID_SW=$!
@@ -246,14 +245,13 @@ INSERT INTO public.student_practice_session_items (session_id, question_id, ques
 VALUES ('$SESS_SUB'::uuid, '$Q_ID'::uuid, '$QV_ID'::uuid, 1, 3);
 " >/dev/null
 
-psql_cmd -c "
+psql_cmd <<SQL > /tmp/m020_sub_locker.log 2>&1 &
 BEGIN;
 SELECT id FROM public.student_practice_sessions WHERE id = '$SESS_SUB'::uuid FOR UPDATE;
-SELECT pg_sleep(0.1);
-\\! touch /tmp/m020_sub_lock_ready
+\! touch /tmp/m020_sub_lock_ready
 SELECT pg_sleep(2.5);
 COMMIT;
-" > /tmp/m020_sub_locker.log 2>&1 &
+SQL
 PID_UBL=$!
 
 for _ in $(seq 1 50); do
