@@ -11,6 +11,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { MathText } from '@/components/exam/MathText';
+import { resolveDisplayedOptionLabel } from '@/lib/optionOrder';
 import { formatDurationTimer, formatTargetClassLabel } from '@/lib/utils';
 import type { StudentResultDetailDto } from '@/src/application/dto/studentResults';
 
@@ -351,6 +352,13 @@ export default function AttemptResultDetailClient({
             <div className="space-y-4">
               {answerReview.map((item) => {
                 const isSkipped = !item.userOption;
+                const displayUserLabel = resolveDisplayedOptionLabel(
+                  item.userOption,
+                  item.displayedOptionOrder
+                );
+                const displayCorrectLabel =
+                  resolveDisplayedOptionLabel(item.correctOption, item.displayedOptionOrder) ??
+                  item.correctOption;
                 return (
                   <article
                     key={item.questionId}
@@ -394,12 +402,12 @@ export default function AttemptResultDetailClient({
                       <span>
                         Your Answer:{' '}
                         <strong className="text-slate-900 dark:text-slate-100">
-                          {item.userOption ?? 'Not Answered'}
+                          {displayUserLabel ?? 'Not Answered'}
                         </strong>
                       </span>
                       <span>
                         Correct Answer:{' '}
-                        <strong className="text-emerald-600">{item.correctOption}</strong>
+                        <strong className="text-emerald-600">{displayCorrectLabel}</strong>
                       </span>
                     </div>
 

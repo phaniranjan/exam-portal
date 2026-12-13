@@ -34,6 +34,22 @@ import {
   type CreateBatchDocumentAndJobInput,
 } from '@/src/application/services/adminIngestionService';
 import {
+  AdminMockService,
+  type AdminMockRepository,
+} from '@/src/application/services/adminMockService';
+import type { AdminMockPaperQuestionItemDto } from '@/src/application/dto/admin';
+import type {
+  GeneratedMockPaperRecord,
+  GeneratedPaperRunRecord,
+  MockBlueprintRecord,
+  MockBlueprintSectionConfig,
+  MockCandidateQuestion,
+  MockGenerationShortfallDiagnostics,
+  MockPaperLifecycleAction,
+  NormalizedMockBlueprintInput,
+  SelectedMockQuestion,
+} from '@/src/domain/admin/mocks';
+import {
   AdminConflictError,
   AdminNotFoundError,
   buildHistoricalPaperPagination,
@@ -1685,4 +1701,637 @@ export function createAdminIngestionService(actorUserId: string): AdminIngestion
     new SupabaseAdminIngestionRepository(actorUserId),
     new SupabaseIngestionStorageAdapter(actorUserId)
   );
+}
+
+const MOCK_BLUEPRINT_COLUMNS =
+  'id, exam_id, target_class, blueprint_version, title, description, status, total_questions, total_marks, duration_minutes, marks_per_question, negative_marks_per_question, negative_marking_enabled, language_code, shuffle_questions, shuffle_options, recent_exclusion_limit, strict_recency_exclusion, allow_cross_pool_override, sections_config_json, topic_distribution_json, difficulty_distribution_json, created_by, updated_by, created_at, updated_at';
+
+const GENERATED_PAPER_RUN_COLUMNS =
+  'id, blueprint_id, blueprint_version, paper_id, exam_id, target_class, status, requested_question_count, selected_question_count, random_seed, shortfall_diagnostics_json, generated_by, created_at';
+
+const GENERATED_MOCK_PAPER_COLUMNS =
+  'id, blueprint_id, blueprint_version, exam_id, title, year, target_class, duration_minutes, total_marks, sections, language_code, shuffle_questions, shuffle_options, negative_marking_enabled, lifecycle_status, is_published, is_student_visible, prepared_by, reviewed_by, approved_by, published_by, review_notes, created_at, updated_at';
+
+function mapBlueprintRow(row: Record<string, unknown>): MockBlueprintRecord {
+  const diffRaw =
+    row.difficulty_distribution_json && typeof row.difficulty_distribution_json === 'object'
+      ? (row.difficulty_distribution_json as Record<string, unknown>)
+      : {};
+  const sectionsRaw = Array.isArray(row.sections_config_json)
+    ? (row.sections_config_json as Array<Record<string, unknown>>)
+    : [];
+  const topicsRaw = Array.isArray(row.topic_distribution_json)
+    ? (row.topic_distribution_json as Array<Record<string, unknown>>)
+    : [];
+
+  return {
+    id: String(row.id),
+    examId: String(row.exam_id),
+    targetClass: Number(row.target_class) === 9 ? 9 : 6,
+    blueprintVersion: Number(row.blueprint_version ?? 1),
+    title: String(row.title),
+    description: row.description ? String(row.description) : null,
+    status: row.status === 'archived' ? 'archived' : 'active',
+    totalQuestions: Number(row.total_questions),
+    totalMarks: Number(row.total_marks),
+    durationMinutes: Number(row.duration_minutes),
+    marksPerQuestion: Number(row.marks_per_question),
+    negativeMarksPerQuestion: Number(row.negative_marks_per_question ?? 0),
+    negativeMarkingEnabled: Boolean(row.negative_marking_enabled),
+    languageCode: String(row.language_code) as PaperLanguageCode,
+    shuffleQuestions: Boolean(row.shuffle_questions),
+    shuffleOptions: Boolean(row.shuffle_options),
+    recentExclusionLimit: Number(row.recent_exclusion_limit ?? 3),
+    strictRecencyExclusion: Boolean(row.strict_recency_exclusion),
+    allowCrossPoolOverride: Boolean(row.allow_cross_pool_override),
+    sectionsConfig: sectionsRaw.map((sec): MockBlueprintSectionConfig => ({
+      sectionId: sec.sectionId ? String(sec.sectionId) : null,
+      sectionName: String(sec.sectionName ?? ''),
+      subjectId: sec.subjectId ? String(sec.subjectId) : null,
+      questionCount: Number(sec.questionCount ?? 0),
+      marksPerQuestion:
+        sec.marksPerQuestion !== undefined ? Number(sec.marksPerQuestion) : undefined,
+      negativeMarksPerQuestion:
+        sec.negativeMarksPerQuestion !== undefined
+          ? Number(sec.negativeMarksPerQuestion)
+          : undefined,
+      topicDistribution: Array.isArray(sec.topicDistribution)
+        ? (sec.topicDistribution as Array<Record<string, unknown>>).map((tp) => ({
+            topicLabel: String(tp.topicLabel ?? ''),
+            questionCount: Number(tp.questionCount ?? 0),
+          }))
+        : [],
+    })),
+    topicDistribution: topicsRaw.map((t) => ({
+      topicLabel: String(t.topicLabel ?? ''),
+      questionCount: Number(t.questionCount ?? 0),
+    })),
+    difficultyDistribution: {
+      easy: Number(diffRaw.easy ?? 0),
+      medium: Number(diffRaw.medium ?? 0),
+      difficult: Number(diffRaw.difficult ?? 0),
+    },
+    createdBy: String(row.created_by),
+    updatedBy: row.updated_by ? String(row.updated_by) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapGeneratedPaperRunRow(row: Record<string, unknown>): GeneratedPaperRunRecord {
+  const diagRaw =
+    row.shortfall_diagnostics_json && typeof row.shortfall_diagnostics_json === 'object'
+      ? (row.shortfall_diagnostics_json as MockGenerationShortfallDiagnostics)
+      : null;
+  return {
+    id: String(row.id),
+    blueprintId: String(row.blueprint_id),
+    blueprintVersion: Number(row.blueprint_version),
+    paperId: row.paper_id ? String(row.paper_id) : null,
+    examId: String(row.exam_id),
+    targetClass: Number(row.target_class) === 9 ? 9 : 6,
+    status: row.status === 'FAILED_SHORTFALL' ? 'FAILED_SHORTFALL' : 'SUCCEEDED',
+    requestedQuestionCount: Number(row.requested_question_count),
+    selectedQuestionCount: Number(row.selected_question_count),
+    randomSeed: String(row.random_seed),
+    shortfallDiagnostics: diagRaw,
+    generatedBy: String(row.generated_by),
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapGeneratedMockPaperRow(
+  row: Record<string, unknown>,
+  examById: Map<string, { slug: string; name: string }>,
+  questionCountByPaperId: Map<string, number>
+): GeneratedMockPaperRecord {
+  const examId = String(row.exam_id);
+  const examMeta = examById.get(examId);
+  return {
+    id: String(row.id),
+    blueprintId: row.blueprint_id ? String(row.blueprint_id) : null,
+    blueprintVersion: row.blueprint_version !== null && row.blueprint_version !== undefined
+      ? Number(row.blueprint_version)
+      : null,
+    examId,
+    examSlug: examMeta?.slug ?? null,
+    examName: examMeta?.name ?? null,
+    title: String(row.title),
+    year: Number(row.year),
+    targetClass: Number(row.target_class) === 9 ? 9 : 6,
+    durationMinutes: Number(row.duration_minutes),
+    totalMarks: Number(row.total_marks),
+    sections: Array.isArray(row.sections) ? row.sections.map(String) : [],
+    languageCode: String(row.language_code ?? 'en') as PaperLanguageCode,
+    shuffleQuestions: Boolean(row.shuffle_questions),
+    shuffleOptions: Boolean(row.shuffle_options),
+    negativeMarkingEnabled: Boolean(row.negative_marking_enabled),
+    lifecycleStatus: String(row.lifecycle_status) as PaperLifecycleStatus,
+    isPublished: Boolean(row.is_published),
+    isStudentVisible: row.is_student_visible === undefined ? true : Boolean(row.is_student_visible),
+    preparedBy: row.prepared_by ? String(row.prepared_by) : null,
+    reviewedBy: row.reviewed_by ? String(row.reviewed_by) : null,
+    approvedBy: row.approved_by ? String(row.approved_by) : null,
+    publishedBy: row.published_by ? String(row.published_by) : null,
+    reviewNotes: row.review_notes ? String(row.review_notes) : null,
+    questionCount: questionCountByPaperId.get(String(row.id)) ?? 0,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at ?? row.created_at),
+  };
+}
+
+export class SupabaseAdminMockRepository implements AdminMockRepository {
+  private readonly normalizedActorUserId: string;
+
+  constructor(actorUserId: string) {
+    const trimmed = actorUserId?.trim() ?? '';
+    if (!trimmed) {
+      throw new Error('Authenticated staff actorUserId is required for AdminMockRepository.');
+    }
+    this.normalizedActorUserId = trimmed;
+  }
+
+  private getClient(reason: string) {
+    return createPrivilegedServiceRoleClient({
+      authorizedBy: 'rbac_admin',
+      reason,
+      actorId: this.normalizedActorUserId,
+    });
+  }
+
+  async findExamById(examId: string): Promise<AdminExamSummary | null> {
+    const client = this.getClient('Validate exam metadata for mock blueprint');
+    const { data, error } = await client
+      .from('exams')
+      .select(EXAM_COLUMNS)
+      .eq('id', examId)
+      .maybeSingle();
+    if (error) throw new Error(`Failed to load exam: ${error.message}`);
+    return data ? mapExamRow(data as unknown as Record<string, unknown>) : null;
+  }
+
+  async listBlueprints(): Promise<readonly MockBlueprintRecord[]> {
+    const client = this.getClient('List mock test blueprints');
+    const { data, error } = await client
+      .from('mock_test_blueprints')
+      .select(MOCK_BLUEPRINT_COLUMNS)
+      .order('updated_at', { ascending: false });
+    if (error) throw new Error(`Failed to list mock blueprints: ${error.message}`);
+    return ((data ?? []) as unknown as Array<Record<string, unknown>>).map(mapBlueprintRow);
+  }
+
+  async findBlueprintById(blueprintId: string): Promise<MockBlueprintRecord | null> {
+    const client = this.getClient('Load mock blueprint by ID');
+    const { data, error } = await client
+      .from('mock_test_blueprints')
+      .select(MOCK_BLUEPRINT_COLUMNS)
+      .eq('id', blueprintId)
+      .maybeSingle();
+    if (error) throw new Error(`Failed to fetch mock blueprint: ${error.message}`);
+    return data ? mapBlueprintRow(data as unknown as Record<string, unknown>) : null;
+  }
+
+  async upsertBlueprintWithAudit(input: {
+    readonly blueprintId?: string | null;
+    readonly actorUserId: string;
+    readonly actorRole: 'admin' | 'content_manager';
+    readonly normalized: NormalizedMockBlueprintInput;
+  }): Promise<MockBlueprintRecord> {
+    const client = this.getClient('Create or update mock blueprint atomically');
+    const { data, error } = await client.rpc('admin_upsert_mock_blueprint_tx', {
+      p_actor_user_id: input.actorUserId,
+      p_actor_role: input.actorRole,
+      p_blueprint_id: input.blueprintId ?? null,
+      p_exam_id: input.normalized.examId,
+      p_target_class: input.normalized.targetClass,
+      p_title: input.normalized.title,
+      p_description: input.normalized.description,
+      p_status: input.normalized.status,
+      p_total_questions: input.normalized.totalQuestions,
+      p_total_marks: input.normalized.totalMarks,
+      p_duration_minutes: input.normalized.durationMinutes,
+      p_marks_per_question: input.normalized.marksPerQuestion,
+      p_negative_marks_per_question: input.normalized.negativeMarksPerQuestion,
+      p_negative_marking_enabled: input.normalized.negativeMarkingEnabled,
+      p_language_code: input.normalized.languageCode,
+      p_shuffle_questions: input.normalized.shuffleQuestions,
+      p_shuffle_options: input.normalized.shuffleOptions,
+      p_recent_exclusion_limit: input.normalized.recentExclusionLimit,
+      p_strict_recency_exclusion: input.normalized.strictRecencyExclusion,
+      p_allow_cross_pool_override: input.normalized.allowCrossPoolOverride,
+      p_sections_config_json: input.normalized.sectionsConfig,
+      p_topic_distribution_json: input.normalized.topicDistribution,
+      p_difficulty_distribution_json: input.normalized.difficultyDistribution,
+    });
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(error ?? { message: 'Failed to save mock blueprint' });
+    }
+    return mapBlueprintRow(row);
+  }
+
+  async listEligibleMockCandidates(params: {
+    readonly examId: string;
+    readonly targetClass: 6 | 9;
+    readonly allowCrossPoolOverride: boolean;
+  }): Promise<readonly MockCandidateQuestion[]> {
+    const client = this.getClient('Load published mock-eligible question versions and key status');
+    let query = client
+      .from('question_versions')
+      .select(
+        'id, question_id, version_number, exam_id, target_class, subject_id, section_id, section_name, topic_label, difficulty, lifecycle_status, is_mock_eligible, question_text, options'
+      )
+      .eq('lifecycle_status', 'published')
+      .eq('is_mock_eligible', true);
+
+    if (!params.allowCrossPoolOverride) {
+      query = query.eq('exam_id', params.examId).eq('target_class', params.targetClass);
+    }
+
+    const { data, error } = await query;
+    if (error) {
+      throw new Error(`Failed to query mock question bank candidates: ${error.message}`);
+    }
+
+    const versionRows = (data ?? []) as unknown as Array<Record<string, unknown>>;
+    if (versionRows.length === 0) return [];
+
+    const versionIds = versionRows.map((r) => String(r.id));
+    const { data: keyRows, error: keyErr } = await client
+      .from('question_answer_keys')
+      .select('question_version_id')
+      .in('question_version_id', versionIds)
+      .eq('is_current', true);
+
+    if (keyErr) {
+      throw new Error(`Failed to verify candidate current answer keys: ${keyErr.message}`);
+    }
+
+    const validVersionIds = new Set(
+      ((keyRows ?? []) as Array<{ question_version_id?: string }>)
+        .map((k) => k.question_version_id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0)
+    );
+
+    return versionRows.map((row) => {
+      const qvId = String(row.id);
+      const rawOptions =
+        row.options && typeof row.options === 'object' && !Array.isArray(row.options)
+          ? (row.options as Record<string, unknown>)
+          : {};
+      const options: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rawOptions)) {
+        if (typeof v === 'string') options[k] = v;
+      }
+
+      return {
+        questionId: String(row.question_id),
+        questionVersionId: qvId,
+        versionNumber: Number(row.version_number ?? 1),
+        examId: String(row.exam_id),
+        targetClass: Number(row.target_class) === 9 ? 9 : 6,
+        subjectId: row.subject_id ? String(row.subject_id) : null,
+        sectionId: row.section_id ? String(row.section_id) : null,
+        sectionName: String(row.section_name ?? ''),
+        topicLabel: row.topic_label ? String(row.topic_label) : null,
+        difficulty: String(row.difficulty) as QuestionDifficulty,
+        lifecycleStatus: String(row.lifecycle_status) as QuestionLifecycleStatus,
+        isMockEligible: Boolean(row.is_mock_eligible),
+        hasApprovedCurrentAnswerKey: validVersionIds.has(qvId),
+        questionText: String(row.question_text ?? ''),
+        options,
+      };
+    });
+  }
+
+  async listRecentUsedQuestionIds(params: {
+    readonly examId: string;
+    readonly targetClass: 6 | 9;
+    readonly limitRecentMocks: number;
+    readonly targetStudentUserId?: string | null;
+  }): Promise<readonly string[]> {
+    if (params.limitRecentMocks <= 0) return [];
+    const client = this.getClient('Inspect recent generated mock logical question_ids for recency avoidance');
+    const excluded = new Set<string>();
+
+    // 1. Exclude logical question_ids used in the student's recent attempts when specified
+    if (params.targetStudentUserId) {
+      const { data: studentAttempts, error: stuErr } = await client
+        .from('user_attempts')
+        .select('id, paper_id')
+        .eq('user_id', params.targetStudentUserId)
+        .order('created_at', { ascending: false })
+        .limit(params.limitRecentMocks);
+
+      if (stuErr) {
+        throw new Error(`Failed to query student recent attempts: ${stuErr.message}`);
+      }
+
+      const paperIds = Array.from(
+        new Set(
+          ((studentAttempts ?? []) as Array<{ paper_id?: string }>)
+            .map((a) => a.paper_id)
+            .filter((id): id is string => typeof id === 'string')
+        )
+      );
+      if (paperIds.length > 0) {
+        const { data: tpqRows } = await client
+          .from('test_paper_questions')
+          .select('question_id')
+          .in('paper_id', paperIds);
+        for (const r of (tpqRows ?? []) as Array<{ question_id?: string }>) {
+          if (r.question_id) excluded.add(r.question_id);
+        }
+        const { data: qRows } = await client
+          .from('questions')
+          .select('id')
+          .in('paper_id', paperIds);
+        for (const r of (qRows ?? []) as Array<{ id?: string }>) {
+          if (r.id) excluded.add(r.id);
+        }
+      }
+      return Array.from(excluded);
+    }
+
+    // 2. Global pool recency across recent generated mocks in the same exam/class
+    const { data: recentMocks, error: mockErr } = await client
+      .from('test_papers')
+      .select('id')
+      .eq('paper_origin', 'GENERATED_MOCK')
+      .eq('exam_id', params.examId)
+      .eq('target_class', params.targetClass)
+      .neq('lifecycle_status', 'archived')
+      .order('created_at', { ascending: false })
+      .limit(params.limitRecentMocks);
+
+    if (mockErr) {
+      throw new Error(`Failed to query recent generated mocks: ${mockErr.message}`);
+    }
+
+    const recentPaperIds = ((recentMocks ?? []) as Array<{ id?: string }>)
+      .map((p) => p.id)
+      .filter((id): id is string => typeof id === 'string');
+    if (recentPaperIds.length === 0) return [];
+
+    const { data: usedRows, error: usedErr } = await client
+      .from('test_paper_questions')
+      .select('question_id')
+      .in('paper_id', recentPaperIds);
+
+    if (usedErr) {
+      throw new Error(`Failed to query recent mock question IDs: ${usedErr.message}`);
+    }
+    for (const r of (usedRows ?? []) as Array<{ question_id?: string }>) {
+      if (r.question_id) excluded.add(r.question_id);
+    }
+    return Array.from(excluded);
+  }
+
+  async createGeneratedMockWithRunAndAudit(input: {
+    readonly actorUserId: string;
+    readonly actorRole: 'admin' | 'content_manager';
+    readonly blueprintId: string;
+    readonly title: string;
+    readonly year: number;
+    readonly seed: string;
+    readonly selectedQuestions: readonly SelectedMockQuestion[];
+    readonly excludedRecentQuestionIds: readonly string[];
+    readonly selectionMetadata: Record<string, unknown>;
+  }): Promise<{
+    readonly paper: GeneratedMockPaperRecord;
+    readonly run: GeneratedPaperRunRecord;
+  }> {
+    const client = this.getClient('Persist generated mock paper, question snapshots, and run audit');
+    const selectedPayload = input.selectedQuestions.map((q) => ({
+      question_id: q.questionId,
+      question_version_id: q.questionVersionId,
+      question_number: q.questionNumber,
+      section_id: q.sectionId,
+      section_name: q.sectionName,
+      subject_id: q.subjectId,
+      topic_label: q.topicLabel,
+      difficulty: q.difficulty,
+      marks: q.marks,
+      negative_marks: q.negativeMarks,
+    }));
+
+    const { data, error } = await client.rpc('admin_create_generated_mock_tx', {
+      p_actor_user_id: input.actorUserId,
+      p_actor_role: input.actorRole,
+      p_blueprint_id: input.blueprintId,
+      p_title: input.title,
+      p_year: input.year,
+      p_random_seed: input.seed,
+      p_selected_items_json: selectedPayload,
+      p_excluded_recent_question_ids: [...input.excludedRecentQuestionIds],
+      p_selection_metadata_json: input.selectionMetadata,
+    });
+
+    if (error || !data || typeof data !== 'object') {
+      throw mapAdminDbError(error ?? { message: 'Failed to create generated mock atomically' });
+    }
+    const payload = data as { paper: Record<string, unknown>; run: Record<string, unknown> };
+    const exams = await this.loadExamLookupMap(client);
+    const countMap = new Map<string, number>([
+      [String(payload.paper.id), input.selectedQuestions.length],
+    ]);
+
+    return {
+      paper: mapGeneratedMockPaperRow(payload.paper, exams, countMap),
+      run: mapGeneratedPaperRunRow(payload.run),
+    };
+  }
+
+  async recordShortfallRunWithAudit(input: {
+    readonly actorUserId: string;
+    readonly actorRole: 'admin' | 'content_manager';
+    readonly blueprintId: string;
+    readonly seed: string;
+    readonly selectedCount: number;
+    readonly diagnostics: MockGenerationShortfallDiagnostics;
+    readonly excludedRecentQuestionIds: readonly string[];
+  }): Promise<GeneratedPaperRunRecord> {
+    const client = this.getClient('Record fail-closed mock generation shortfall diagnostics');
+    const { data, error } = await client.rpc('admin_record_mock_shortfall_run_tx', {
+      p_actor_user_id: input.actorUserId,
+      p_actor_role: input.actorRole,
+      p_blueprint_id: input.blueprintId,
+      p_random_seed: input.seed,
+      p_selected_count: input.selectedCount,
+      p_shortfall_diagnostics_json: input.diagnostics,
+      p_excluded_recent_question_ids: [...input.excludedRecentQuestionIds],
+    });
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(error ?? { message: 'Failed to record mock shortfall run' });
+    }
+    return mapGeneratedPaperRunRow(row);
+  }
+
+  private async loadExamLookupMap(
+    client: ReturnType<typeof this.getClient>
+  ): Promise<Map<string, { slug: string; name: string }>> {
+    const { data } = await client.from('exams').select('id, slug, name');
+    const map = new Map<string, { slug: string; name: string }>();
+    for (const row of (data ?? []) as Array<{ id: string; slug: string; name: string }>) {
+      map.set(String(row.id), { slug: String(row.slug), name: String(row.name) });
+    }
+    return map;
+  }
+
+  async listGeneratedMockPapers(): Promise<readonly GeneratedMockPaperRecord[]> {
+    const client = this.getClient('List generated mock test papers');
+    const [{ data: paperRows, error: pErr }, exams] = await Promise.all([
+      client
+        .from('test_papers')
+        .select(GENERATED_MOCK_PAPER_COLUMNS)
+        .eq('paper_origin', 'GENERATED_MOCK')
+        .order('created_at', { ascending: false }),
+      this.loadExamLookupMap(client),
+    ]);
+    if (pErr) throw new Error(`Failed to list generated mock papers: ${pErr.message}`);
+
+    const rows = (paperRows ?? []) as unknown as Array<Record<string, unknown>>;
+    const paperIds = rows.map((r) => String(r.id));
+    const countMap = new Map<string, number>();
+
+    if (paperIds.length > 0) {
+      const { data: tpqRows } = await client
+        .from('test_paper_questions')
+        .select('paper_id')
+        .in('paper_id', paperIds);
+      for (const r of (tpqRows ?? []) as Array<{ paper_id?: string }>) {
+        if (r.paper_id) {
+          countMap.set(r.paper_id, (countMap.get(r.paper_id) ?? 0) + 1);
+        }
+      }
+    }
+
+    return rows.map((row) => mapGeneratedMockPaperRow(row, exams, countMap));
+  }
+
+  async findGeneratedMockPaperDetail(paperId: string): Promise<{
+    readonly paper: GeneratedMockPaperRecord;
+    readonly run: GeneratedPaperRunRecord | null;
+    readonly questions: readonly AdminMockPaperQuestionItemDto[];
+  } | null> {
+    const client = this.getClient('Load generated mock paper detail and pinned question versions');
+    const [{ data: paperRow, error: pErr }, exams] = await Promise.all([
+      client
+        .from('test_papers')
+        .select(GENERATED_MOCK_PAPER_COLUMNS)
+        .eq('id', paperId)
+        .eq('paper_origin', 'GENERATED_MOCK')
+        .maybeSingle(),
+      this.loadExamLookupMap(client),
+    ]);
+    if (pErr) throw new Error(`Failed to load generated mock paper: ${pErr.message}`);
+    if (!paperRow) return null;
+
+    const [{ data: tpqRows, error: qErr }, { data: runRow }] = await Promise.all([
+      client
+        .from('test_paper_questions')
+        .select(
+          'question_id, question_version_id, question_number, section_name, topic_label, difficulty, marks, negative_marks'
+        )
+        .eq('paper_id', paperId)
+        .order('question_number', { ascending: true }),
+      client
+        .from('generated_paper_runs')
+        .select(GENERATED_PAPER_RUN_COLUMNS)
+        .eq('paper_id', paperId)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+    ]);
+
+    if (qErr) throw new Error(`Failed to load generated mock questions: ${qErr.message}`);
+    const pinnedRows = (tpqRows ?? []) as unknown as Array<Record<string, unknown>>;
+    const qvIds = pinnedRows.map((r) => String(r.question_version_id));
+    const qvById = new Map<string, { versionNumber: number; questionText: string }>();
+
+    if (qvIds.length > 0) {
+      const { data: qvRows } = await client
+        .from('question_versions')
+        .select('id, version_number, question_text')
+        .in('id', qvIds);
+      for (const qv of (qvRows ?? []) as Array<Record<string, unknown>>) {
+        qvById.set(String(qv.id), {
+          versionNumber: Number(qv.version_number ?? 1),
+          questionText: String(qv.question_text ?? ''),
+        });
+      }
+    }
+
+    const countMap = new Map<string, number>([[paperId, pinnedRows.length]]);
+    const questions: AdminMockPaperQuestionItemDto[] = pinnedRows.map((row) => {
+      const qvId = String(row.question_version_id);
+      const qvMeta = qvById.get(qvId);
+      return {
+        questionNumber: Number(row.question_number),
+        questionId: String(row.question_id),
+        questionVersionId: qvId,
+        versionNumber: qvMeta?.versionNumber ?? 1,
+        sectionName: String(row.section_name),
+        topicLabel: row.topic_label ? String(row.topic_label) : null,
+        difficulty: String(row.difficulty),
+        questionText: qvMeta?.questionText ?? '',
+        marks: Number(row.marks),
+        negativeMarks: Number(row.negative_marks ?? 0),
+      };
+    });
+
+    return {
+      paper: mapGeneratedMockPaperRow(paperRow as unknown as Record<string, unknown>, exams, countMap),
+      run: runRow ? mapGeneratedPaperRunRow(runRow as unknown as Record<string, unknown>) : null,
+      questions,
+    };
+  }
+
+  async listGeneratedPaperRuns(limit = 20): Promise<readonly GeneratedPaperRunRecord[]> {
+    const client = this.getClient('List recent mock generation runs');
+    const { data, error } = await client
+      .from('generated_paper_runs')
+      .select(GENERATED_PAPER_RUN_COLUMNS)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (error) throw new Error(`Failed to list mock generation runs: ${error.message}`);
+    return ((data ?? []) as unknown as Array<Record<string, unknown>>).map(
+      mapGeneratedPaperRunRow
+    );
+  }
+
+  async transitionGeneratedMockLifecycleWithAudit(input: {
+    readonly actorUserId: string;
+    readonly actorRole: 'admin' | 'content_manager' | 'reviewer';
+    readonly paperId: string;
+    readonly expectedPreviousStatus: GeneratedMockPaperRecord['lifecycleStatus'];
+    readonly action: MockPaperLifecycleAction;
+    readonly reviewNotes: string | null;
+  }): Promise<GeneratedMockPaperRecord> {
+    const client = this.getClient('Transition generated mock lifecycle atomically');
+    const { data, error } = await client.rpc('admin_transition_generated_mock_lifecycle_tx', {
+      p_actor_user_id: input.actorUserId,
+      p_actor_role: input.actorRole,
+      p_paper_id: input.paperId,
+      p_expected_status: input.expectedPreviousStatus,
+      p_action: input.action,
+      p_review_notes: input.reviewNotes,
+    });
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(error ?? { message: 'Failed to transition generated mock lifecycle' });
+    }
+    const exams = await this.loadExamLookupMap(client);
+    const { count } = await client
+      .from('test_paper_questions')
+      .select('id', { count: 'exact', head: true })
+      .eq('paper_id', input.paperId);
+    const countMap = new Map<string, number>([[input.paperId, count ?? 0]]);
+    return mapGeneratedMockPaperRow(row, exams, countMap);
+  }
+}
+
+export function createAdminMockService(actorUserId: string): AdminMockService {
+  return new AdminMockService(new SupabaseAdminMockRepository(actorUserId));
 }

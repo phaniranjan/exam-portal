@@ -11,6 +11,7 @@ import {
   Layers,
   ScrollText,
   ShieldAlert,
+  Sparkles,
   UploadCloud,
 } from 'lucide-react';
 import AdminNavShell from '@/components/admin/AdminNavShell';
@@ -69,6 +70,13 @@ export default function AdminDashboardClient({
             >
               <ScrollText className="h-4 w-4" />
               <span>Historical Papers</span>
+            </Link>
+            <Link
+              href="/admin/mocks"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Sparkles className="h-4 w-4" />
+              <span>Mock Generator</span>
             </Link>
             <Link
               href="/admin/ingestion"

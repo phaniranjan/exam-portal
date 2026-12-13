@@ -94,6 +94,8 @@ export interface StoredAttemptRecord {
   responses: Record<string, string>;
   paletteStatus: Record<string, string>;
   lastSyncVersion: number;
+  questionOrder?: readonly string[] | null;
+  questionOptionOrders?: Readonly<Record<string, readonly string[]>> | null;
   score: number;
   maxScore: number;
   isSubmitted: boolean;
@@ -215,6 +217,8 @@ export interface StartedAttemptResponse {
   paletteStatus: Record<string, string>;
   lastSyncVersion: number;
   resumed: boolean;
+  questionOrder?: readonly string[] | null;
+  questionOptionOrders?: Readonly<Record<string, readonly string[]>> | null;
 }
 
 export interface SyncAttemptResponsesInput {
@@ -384,6 +388,8 @@ export class AttemptSubmissionService {
       paletteStatus: txResult.attempt.paletteStatus,
       lastSyncVersion: txResult.attempt.lastSyncVersion,
       resumed: txResult.resumed,
+      questionOrder: txResult.attempt.questionOrder ?? null,
+      questionOptionOrders: txResult.attempt.questionOptionOrders ?? null,
     };
   }
 

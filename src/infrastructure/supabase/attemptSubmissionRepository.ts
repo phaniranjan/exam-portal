@@ -54,6 +54,8 @@ const ATTEMPT_COLUMNS = [
   'submit_request_hash',
   'responses',
   'palette_status',
+  'question_order',
+  'question_option_orders',
   'last_sync_version',
   'score',
   'max_score',
@@ -69,6 +71,21 @@ const EVALUATION_COLUMNS =
 
 const EVALUATION_ITEM_COLUMNS =
   'question_id, answer_key_id, answer_key_revision, selected_option, is_correct, marks_awarded';
+
+function parseQuestionOptionOrders(
+  raw: unknown
+): Record<string, string[]> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const result: Record<string, string[]> = {};
+  for (const [qId, seq] of Object.entries(raw as Record<string, unknown>)) {
+    if (Array.isArray(seq)) {
+      result[qId] = seq.map(String);
+    }
+  }
+  return result;
+}
 
 function mapAttemptRow(
   row: Record<string, unknown>,
@@ -107,6 +124,10 @@ function mapAttemptRow(
       !Array.isArray(row.palette_status)
         ? (row.palette_status as Record<string, string>)
         : {},
+    questionOrder: Array.isArray(row.question_order)
+      ? row.question_order.map(String)
+      : null,
+    questionOptionOrders: parseQuestionOptionOrders(row.question_option_orders),
     lastSyncVersion: Number(row.last_sync_version ?? 0),
     score: Number(row.score ?? 0),
     maxScore: Number(row.max_score ?? 0),
@@ -178,6 +199,7 @@ export function createSupabaseAttemptSubmissionRepository(
           .select(PAPER_COLUMNS)
           .eq('id', normalized)
           .eq('is_published', true)
+          .eq('is_student_visible', true)
           .maybeSingle();
 
         if (error) {
@@ -216,6 +238,7 @@ export function createSupabaseAttemptSubmissionRepository(
         .select(PAPER_COLUMNS)
         .eq('exam_id', examRow.id)
         .eq('is_published', true)
+        .eq('is_student_visible', true)
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle();
@@ -323,10 +346,30 @@ export function createSupabaseAttemptSubmissionRepository(
         throw new Error('start_or_resume_attempt_tx returned no row.');
       }
 
+      const startedAttemptId = String(row.attempt_id);
+      let questionOrder: string[] | null = null;
+      let questionOptionOrders: Record<string, string[]> | null = null;
+      try {
+        const { data: presRow } = await client
+          .from('user_attempts')
+          .select('question_order, question_option_orders')
+          .eq('id', startedAttemptId)
+          .maybeSingle();
+        if (presRow && typeof presRow === 'object') {
+          const typedPres = presRow as Record<string, unknown>;
+          if (Array.isArray(typedPres.question_order)) {
+            questionOrder = typedPres.question_order.map(String);
+          }
+          questionOptionOrders = parseQuestionOptionOrders(typedPres.question_option_orders);
+        }
+      } catch {
+        // Optional column fallback for partial test stubs
+      }
+
       return {
         resumed: Boolean(row.resumed),
         attempt: {
-          id: String(row.attempt_id),
+          id: startedAttemptId,
           userId: input.userId,
           paperId: String(row.paper_id),
           durationMinutes: Number(row.duration_minutes),
@@ -350,6 +393,8 @@ export function createSupabaseAttemptSubmissionRepository(
             !Array.isArray(row.palette_status)
               ? (row.palette_status as Record<string, string>)
               : {},
+          questionOrder,
+          questionOptionOrders,
           lastSyncVersion: Number(row.last_sync_version ?? 0),
           score: 0,
           maxScore: 0,
@@ -403,7 +448,74 @@ export function createSupabaseAttemptSubmissionRepository(
 
       const questionRows = (questionsData ?? []) as unknown as Array<Record<string, unknown>>;
       if (questionRows.length === 0) {
-        return [];
+        // Check GENERATED_MOCK / CURATED_CUSTOM pinned test_paper_questions -> question_versions
+        const { data: tpqData, error: tpqError } = await client
+          .from('test_paper_questions')
+          .select('question_id, question_version_id, question_number, section_name, marks, negative_marks')
+          .eq('paper_id', paperId)
+          .order('question_number', { ascending: true });
+
+        if (tpqError) {
+          throw new Error(`Failed to load generated paper question links: ${tpqError.message}`);
+        }
+        const tpqRows = (tpqData ?? []) as unknown as Array<Record<string, unknown>>;
+        if (tpqRows.length === 0) {
+          return [];
+        }
+
+        const versionIds = tpqRows.map((r) => String(r.question_version_id));
+        const [{ data: qvData, error: qvErr }, { data: vKeyData, error: vKeyErr }] =
+          await Promise.all([
+            client
+              .from('question_versions')
+              .select('id, question_id, question_text, options')
+              .in('id', versionIds),
+            client
+              .from('question_answer_keys')
+              .select(ANSWER_KEY_COLUMNS + ', question_version_id')
+              .in('question_version_id', versionIds)
+              .eq('is_current', true),
+          ]);
+
+        if (qvErr) throw new Error(`Failed to load pinned question versions: ${qvErr.message}`);
+        if (vKeyErr) throw new Error(`Failed to load pinned answer keys: ${vKeyErr.message}`);
+
+        const qvMap = new Map<string, Record<string, unknown>>();
+        for (const r of (qvData ?? []) as unknown as Array<Record<string, unknown>>) {
+          qvMap.set(String(r.id), r);
+        }
+        const keyByVersionId = new Map<string, Record<string, unknown>>();
+        for (const k of (vKeyData ?? []) as unknown as Array<Record<string, unknown>>) {
+          if (k.question_version_id) {
+            keyByVersionId.set(String(k.question_version_id), k);
+          }
+        }
+
+        return tpqRows.map((tpq) => {
+          const qId = String(tpq.question_id);
+          const qvId = String(tpq.question_version_id);
+          const qvRow = qvMap.get(qvId);
+          const keyRow = keyByVersionId.get(qvId);
+          if (!qvRow || !keyRow) {
+            throw new Error(
+              `Missing pinned question_version or current answer key for question ${qId} (version ${qvId})`
+            );
+          }
+          return {
+            id: qId,
+            paperId,
+            questionNumber: Number(tpq.question_number),
+            section: String(tpq.section_name),
+            questionText: String(qvRow.question_text),
+            options: normalizeOptionMap(qvRow.options),
+            answerKeyId: String(keyRow.id),
+            answerKeyRevision: Number(keyRow.revision_number),
+            correctOption: String(keyRow.correct_option),
+            marks: Number(tpq.marks ?? keyRow.marks ?? 1),
+            negativeMarks: Number(tpq.negative_marks ?? keyRow.negative_marks ?? 0),
+            explanation: keyRow.explanation ? String(keyRow.explanation) : null,
+          };
+        });
       }
 
       const questionIds = questionRows.map((q) => String(q.id));
@@ -559,6 +671,38 @@ export function createSupabaseAttemptSubmissionRepository(
         questionById.set(String(qRow.id), qRow);
       }
 
+      if (questionById.size === 0) {
+        const { data: tpqData } = await client
+          .from('test_paper_questions')
+          .select('question_id, question_version_id, question_number, section_name')
+          .eq('paper_id', attempt.paperId)
+          .order('question_number', { ascending: true });
+        const tpqRows = (tpqData ?? []) as unknown as Array<Record<string, unknown>>;
+        const versionIds = tpqRows.map((r) => String(r.question_version_id));
+        if (versionIds.length > 0) {
+          const { data: qvRows } = await client
+            .from('question_versions')
+            .select('id, question_text, options')
+            .in('id', versionIds);
+          const qvById = new Map<string, Record<string, unknown>>();
+          for (const qv of (qvRows ?? []) as unknown as Array<Record<string, unknown>>) {
+            qvById.set(String(qv.id), qv);
+          }
+          for (const tpq of tpqRows) {
+            const qv = qvById.get(String(tpq.question_version_id));
+            if (qv) {
+              questionById.set(String(tpq.question_id), {
+                id: tpq.question_id,
+                question_number: tpq.question_number,
+                section: tpq.section_name,
+                question_text: qv.question_text,
+                options: qv.options,
+              });
+            }
+          }
+        }
+      }
+
       const itemRows = (itemsData ?? []) as unknown as Array<Record<string, unknown>>;
       const keyIds = Array.from(
         new Set(itemRows.map((item) => String(item.answer_key_id)).filter((id) => id.length > 0))
@@ -620,6 +764,7 @@ export function createSupabaseAttemptSubmissionRepository(
             );
           }
 
+          const optOrder = attempt.questionOptionOrders?.[questionId];
           return {
             questionId,
             questionNumber: Number(questionRow.question_number),
@@ -630,9 +775,22 @@ export function createSupabaseAttemptSubmissionRepository(
             isCorrect: Boolean(evalItem.is_correct),
             marks: Number(evalItem.marks_awarded ?? 0),
             explanation: pinnedKey.explanation,
+            ...(optOrder && optOrder.length > 0
+              ? {
+                  displayedOptionOrder: [...optOrder],
+                  displayedOptions: normalizeOptionMap(questionRow.options),
+                }
+              : {}),
           };
         })
-        .sort((a, b) => a.questionNumber - b.questionNumber);
+        .sort((a, b) => {
+          if (attempt.questionOrder && attempt.questionOrder.length > 0) {
+            const idxA = attempt.questionOrder.indexOf(a.questionId);
+            const idxB = attempt.questionOrder.indexOf(b.questionId);
+            if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+          }
+          return a.questionNumber - b.questionNumber;
+        });
 
       const startMs = attempt.startedAt ? Date.parse(attempt.startedAt) : 0;
       const submitMs = attempt.submittedAt ? Date.parse(attempt.submittedAt) : 0;

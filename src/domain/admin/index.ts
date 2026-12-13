@@ -31,6 +31,11 @@ export type AdminCapability =
   | 'archive_historical_paper'
   | 'manage_ingestion'
   | 'review_extracted_questions'
+  | 'manage_mock_blueprints'
+  | 'generate_mock_papers'
+  | 'review_mock_papers'
+  | 'publish_mock_papers'
+  | 'archive_mock_papers'
   | 'submit_question_for_review'
   | 'return_question_to_draft'
   | 'review_question_decision'
@@ -204,6 +209,11 @@ const CAPABILITY_ROLE_MATRIX: Record<AdminCapability, readonly StaffRole[]> = {
   archive_historical_paper: ['admin'],
   manage_ingestion: ['admin', 'content_manager'],
   review_extracted_questions: ['admin', 'reviewer'],
+  manage_mock_blueprints: ['admin', 'content_manager'],
+  generate_mock_papers: ['admin', 'content_manager'],
+  review_mock_papers: ['admin', 'reviewer'],
+  publish_mock_papers: ['admin', 'reviewer'],
+  archive_mock_papers: ['admin'],
   submit_question_for_review: ['admin', 'content_manager'],
   return_question_to_draft: ['admin', 'content_manager'],
   review_question_decision: ['admin', 'reviewer'],
