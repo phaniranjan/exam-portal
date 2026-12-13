@@ -28,6 +28,7 @@ echo "=== Phase 3.2.3 Migration 016 Concurrent Publication Revocation & DB-Clock
 CM_ID="f3250000-0000-0000-0000-000000000001"
 REV_ID="f3250000-0000-0000-0000-000000000002"
 STU_ID="f3250000-0000-0000-0000-000000000003"
+ADMIN_ID="f3250000-0000-0000-0000-000000000004"
 EXAM_ID="a0000000-0000-0000-0000-000000000001"
 
 SUBJ_ID=$(psql_cmd -tAc "SELECT id FROM public.subjects WHERE exam_id = '$EXAM_ID' AND target_class = 6 LIMIT 1;")
@@ -38,6 +39,7 @@ INSERT INTO public.profiles (id, account_type, auth_provider, external_subject_i
 VALUES
   ('$CM_ID', 'staff', 'supabase_auth', 'sub-016-race-cm', 'Race CM 016', NULL, 'active'),
   ('$REV_ID', 'staff', 'supabase_auth', 'sub-016-race-rev', 'Race Rev 016', NULL, 'active'),
+  ('$ADMIN_ID', 'staff', 'supabase_auth', 'sub-016-race-admin', 'Race Admin 016', NULL, 'active'),
   ('$STU_ID', 'student', 'local_pin', 'stu-016-race-pin', 'Race Student 016', 6, 'active')
 ON CONFLICT (id) DO NOTHING;
 "
@@ -118,12 +120,13 @@ SELECT id FROM public.admin_transition_generated_mock_lifecycle_tx(
 );
 " >/dev/null
 
-# --- Scenario 1: Concurrent publication/visibility revocation blocks start_or_resume_attempt_tx ---
+# --- Scenario 1: Concurrent publication revocation (admin archive) blocks start_or_resume_attempt_tx ---
 psql_cmd <<SQL >/tmp/m016_revoke_admin.log 2>&1 &
 BEGIN;
-UPDATE public.test_papers
-SET is_student_visible = false
-WHERE id = '$MP_REV'::uuid;
+SET LOCAL ROLE service_role;
+SELECT id FROM public.admin_transition_generated_mock_lifecycle_tx(
+  '$ADMIN_ID'::uuid, 'admin', '$MP_REV'::uuid, 'published', 'archive', 'Revoked concurrently before commit'
+);
 \! touch /tmp/m016_revoke_ready
 SELECT pg_sleep(1.0);
 COMMIT;
