@@ -19,6 +19,10 @@ class WorkerSettings:
     artifacts_bucket: str = "exam-ingestion-artifacts"
     worker_id: str = "py-ingestion-worker-1"
     lease_seconds: int = 300
+    heartbeat_interval_seconds: float | None = None
+    heartbeat_timeout_seconds: float = 10.0
+    db_connect_timeout_seconds: int = 10
+    db_statement_timeout_ms: int = 30000
     poll_interval_seconds: float = 5.0
     backoff_base_seconds: int = 60
     max_pdf_bytes: int = 50 * 1024 * 1024
@@ -59,6 +63,17 @@ class WorkerSettings:
                 f"INGESTION_MAX_PDF_PAGES ({max_pdf_pages}) must be between 1 and {MAX_PDF_PAGES}."
             )
 
+        lease_seconds = int(os.environ.get("INGESTION_LEASE_SECONDS", "300"))
+        raw_hb_interval = os.environ.get("INGESTION_HEARTBEAT_INTERVAL_SECONDS", "").strip()
+        heartbeat_interval_seconds = float(raw_hb_interval) if raw_hb_interval else None
+        heartbeat_timeout_seconds = float(os.environ.get("INGESTION_HEARTBEAT_TIMEOUT_SECONDS", "10.0"))
+        if heartbeat_timeout_seconds <= 0 or heartbeat_timeout_seconds >= lease_seconds:
+            raise ValueError(
+                f"INGESTION_HEARTBEAT_TIMEOUT_SECONDS ({heartbeat_timeout_seconds}) must be > 0 and < lease_seconds ({lease_seconds})."
+            )
+        db_connect_timeout_seconds = int(os.environ.get("INGESTION_DB_CONNECT_TIMEOUT_SECONDS", "10"))
+        db_statement_timeout_ms = int(os.environ.get("INGESTION_DB_STATEMENT_TIMEOUT_MS", "30000"))
+
         return cls(
             database_url=database_url,
             supabase_url=supabase_url.rstrip("/"),
@@ -66,7 +81,11 @@ class WorkerSettings:
             gemini_api_key=gemini_api_key,
             gemini_model=gemini_model,
             worker_id=os.environ.get("INGESTION_WORKER_ID", "py-ingestion-worker-1").strip(),
-            lease_seconds=int(os.environ.get("INGESTION_LEASE_SECONDS", "300")),
+            lease_seconds=lease_seconds,
+            heartbeat_interval_seconds=heartbeat_interval_seconds,
+            heartbeat_timeout_seconds=heartbeat_timeout_seconds,
+            db_connect_timeout_seconds=max(1, db_connect_timeout_seconds),
+            db_statement_timeout_ms=max(100, db_statement_timeout_ms),
             poll_interval_seconds=float(os.environ.get("INGESTION_POLL_INTERVAL_SECONDS", "5.0")),
             backoff_base_seconds=int(os.environ.get("INGESTION_BACKOFF_BASE_SECONDS", "60")),
             max_pdf_pages=max_pdf_pages,

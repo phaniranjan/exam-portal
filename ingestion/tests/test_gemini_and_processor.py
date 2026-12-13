@@ -659,3 +659,391 @@ def test_gemini_response_validation_distinguishes_empty_missing_incomplete_and_i
     assert res_retry is not None
     assert retry_db.failed_calls[0]["retryable"] is True
     assert retry_db.failed_calls[0]["error_code"] == "GEMINI_MISSING_OUTPUT"
+
+
+def _active_heartbeat_threads() -> List[str]:
+    import threading
+
+    return [t.name for t in threading.enumerate() if t.name.startswith("heartbeat-") and t.is_alive()]
+
+
+def test_heartbeat_db_failure_aborts_job_stops_next_page_and_never_completes() -> None:
+    import threading
+    from worker.schemas import PageExtractionResult
+
+    pdf_bytes = b"%PDF-1.7\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+    beat_attempted = threading.Event()
+    beat_failed = threading.Event()
+    rendered_pages: List[int] = []
+
+    class FailingHeartbeatDb(FakeDb):
+        def heartbeat_job(self, job_id: str, worker_id: str, lease_seconds: int = 300) -> Dict[str, Any]:
+            beat_attempted.set()
+            try:
+                raise ConnectionError("PostgreSQL socket closed during heartbeat")
+            finally:
+                beat_failed.set()
+
+    db = FailingHeartbeatDb(
+        {
+            "job": {"id": "job-hb-err", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-hb-err",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/hb-err.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+
+    class CoordinatedExtractor:
+        def extract_page(self, **_kwargs: Any) -> PageExtractionResult:
+            assert beat_attempted.wait(timeout=2.0)
+            assert beat_failed.wait(timeout=2.0)
+            return PageExtractionResult(pdf_kind="SCANNED", questions=[])
+
+    def render_page(_raw: bytes, page_num: int, _dpi: int) -> Image.Image:
+        rendered_pages.append(page_num)
+        return Image.new("RGB", (200, 200), color="white")
+
+    proc = IngestionWorkerProcessor(
+        db=db,
+        storage=FakeStorage(pdf_bytes),
+        extractor=CoordinatedExtractor(),
+        heartbeat_interval_seconds=0.01,
+        heartbeat_timeout_seconds=0.5,
+        count_pages_fn=lambda _raw: 2,
+        render_page_fn=render_page,
+    )
+    res = proc.process_next_job()
+    assert res is not None
+    assert db.completed_calls == []
+    assert rendered_pages == [1]
+    assert db.failed_calls[0]["retryable"] is True
+    assert db.failed_calls[0]["error_code"] == "HEARTBEAT_FAILURE"
+    assert _active_heartbeat_threads() == []
+
+
+def test_heartbeat_timeout_aborts_job_cleanly_without_complete_or_lingering_thread() -> None:
+    import threading
+    from worker.schemas import PageExtractionResult
+
+    pdf_bytes = b"%PDF-1.7\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+    beat_entered = threading.Event()
+    release_stall = threading.Event()
+
+    class StalledHeartbeatDb(FakeDb):
+        def heartbeat_job(self, job_id: str, worker_id: str, lease_seconds: int = 300) -> Dict[str, Any]:
+            beat_entered.set()
+            release_stall.wait(timeout=2.0)
+            return {"ok": True, "status": "PROCESSING"}
+
+    db = StalledHeartbeatDb(
+        {
+            "job": {"id": "job-hb-stall", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-hb-stall",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/hb-stall.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+
+    late_extractor_finished = False
+
+    class BlockingExtractor:
+        def __init__(self, proc_ref: Dict[str, Any]) -> None:
+            self._proc_ref = proc_ref
+
+        def extract_page(self, **_kwargs: Any) -> PageExtractionResult:
+            nonlocal late_extractor_finished
+            assert beat_entered.wait(timeout=2.0)
+            proc_obj = self._proc_ref["proc"]
+            abort_ev = proc_obj.current_lease_abort_event
+            assert abort_ev is not None
+            assert abort_ev.wait(timeout=2.0)
+            # Release stalled DB call once timeout was deterministically detected so cleanup joins cleanly.
+            release_stall.set()
+            late_extractor_finished = True
+            return PageExtractionResult(pdf_kind="SCANNED", questions=[])
+
+    proc_ref: Dict[str, Any] = {}
+    proc = IngestionWorkerProcessor(
+        db=db,
+        storage=FakeStorage(pdf_bytes),
+        extractor=BlockingExtractor(proc_ref),
+        heartbeat_interval_seconds=0.01,
+        heartbeat_timeout_seconds=0.04,
+        count_pages_fn=lambda _raw: 2,
+        render_page_fn=lambda _raw, _page, _dpi: Image.new("RGB", (200, 200), color="white"),
+    )
+    proc_ref["proc"] = proc
+
+    try:
+        res = proc.process_next_job()
+    finally:
+        release_stall.set()
+
+    assert late_extractor_finished is True
+    assert res is not None
+    assert db.completed_calls == []
+    assert db.failed_calls[0]["retryable"] is True
+    assert db.failed_calls[0]["error_code"] == "HEARTBEAT_TIMEOUT"
+    assert _active_heartbeat_threads() == []
+
+
+def test_heartbeat_calls_never_overlap_for_same_job() -> None:
+    import threading
+    from worker.schemas import PageExtractionResult
+
+    pdf_bytes = b"%PDF-1.7\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+    state_lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    calls_count = 0
+    two_beats_seen = threading.Event()
+    beat_release = threading.Event()
+
+    class NonOverlapProbeDb(FakeDb):
+        def heartbeat_job(self, job_id: str, worker_id: str, lease_seconds: int = 300) -> Dict[str, Any]:
+            nonlocal in_flight, max_in_flight, calls_count
+            with state_lock:
+                in_flight += 1
+                calls_count += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                current_call = calls_count
+            try:
+                if current_call == 1:
+                    beat_release.wait(timeout=0.06)
+                if current_call >= 2:
+                    two_beats_seen.set()
+                return {"ok": True, "status": "PROCESSING"}
+            finally:
+                with state_lock:
+                    in_flight -= 1
+
+    db = NonOverlapProbeDb(
+        {
+            "job": {"id": "job-no-overlap", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-no-overlap",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/no-overlap.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+
+    class WaitForBeatsExtractor:
+        def extract_page(self, **_kwargs: Any) -> PageExtractionResult:
+            # Release the first slow beat only after giving scheduler time to attempt another beat
+            beat_release.set()
+            assert two_beats_seen.wait(timeout=2.0)
+            return PageExtractionResult(pdf_kind="SCANNED", questions=[])
+
+    proc = IngestionWorkerProcessor(
+        db=db,
+        storage=FakeStorage(pdf_bytes),
+        extractor=WaitForBeatsExtractor(),
+        heartbeat_interval_seconds=0.01,
+        heartbeat_timeout_seconds=0.5,
+        count_pages_fn=lambda _raw: 1,
+        render_page_fn=lambda _raw, _page, _dpi: Image.new("RGB", (200, 200), color="white"),
+    )
+    res = proc.process_next_job()
+    assert res is not None
+    assert res["job"]["status"] == "EXTRACTED"
+    assert max_in_flight == 1
+    assert calls_count >= 2
+    assert _active_heartbeat_threads() == []
+
+
+def test_lease_loss_during_slow_extraction_stops_processing_and_skips_complete_job() -> None:
+    import threading
+    from worker.schemas import PageExtractionResult
+
+    pdf_bytes = b"%PDF-1.7\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+    extraction_started = threading.Event()
+    lease_stolen = threading.Event()
+    rendered_pages: List[int] = []
+
+    class StealableDb(FakeDb):
+        def heartbeat_job(self, job_id: str, worker_id: str, lease_seconds: int = 300) -> Dict[str, Any]:
+            if extraction_started.is_set():
+                lease_stolen.set()
+                return {"ok": False, "status": "PROCESSING"}
+            return {"ok": True, "status": "PROCESSING"}
+
+    db = StealableDb(
+        {
+            "job": {"id": "job-stolen", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-stolen",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/stolen.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+
+    class SlowStealExtractor:
+        def extract_page(self, **_kwargs: Any) -> PageExtractionResult:
+            extraction_started.set()
+            assert lease_stolen.wait(timeout=2.0)
+            return PageExtractionResult(pdf_kind="SCANNED", questions=[])
+
+    def render_page(_raw: bytes, page_num: int, _dpi: int) -> Image.Image:
+        rendered_pages.append(page_num)
+        return Image.new("RGB", (200, 200), color="white")
+
+    proc = IngestionWorkerProcessor(
+        db=db,
+        storage=FakeStorage(pdf_bytes),
+        extractor=SlowStealExtractor(),
+        heartbeat_interval_seconds=0.01,
+        heartbeat_timeout_seconds=0.5,
+        count_pages_fn=lambda _raw: 2,
+        render_page_fn=render_page,
+    )
+    res = proc.process_next_job()
+    assert res is not None
+    assert res["cancelled"] is True
+    assert res["leaseLost"] is True
+    assert rendered_pages == [1]
+    assert db.completed_calls == []
+    assert db.failed_calls == []
+    assert _active_heartbeat_threads() == []
+
+
+def test_heartbeat_thread_cleanup_on_normal_return_and_exceptions() -> None:
+    from worker.schemas import PageExtractionResult
+
+    pdf_bytes = b"%PDF-1.7\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+
+    # Normal completion
+    db_ok = FakeDb(
+        {
+            "job": {"id": "job-clean-ok", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-clean-ok",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/clean-ok.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+    proc_ok = IngestionWorkerProcessor(
+        db=db_ok,
+        storage=FakeStorage(pdf_bytes),
+        extractor=GeminiPageExtractor(
+            api_key="k",
+            client=FakeInteractionsClient({"pdf_kind": "SCANNED", "questions": []}),
+        ),
+        heartbeat_interval_seconds=0.01,
+        heartbeat_timeout_seconds=0.5,
+        count_pages_fn=lambda _raw: 1,
+        render_page_fn=lambda _raw, _page, _dpi: Image.new("RGB", (200, 200), color="white"),
+    )
+    assert proc_ok.process_next_job() is not None
+    assert _active_heartbeat_threads() == []
+
+    # Exception during extraction
+    class BoomExtractor:
+        def extract_page(self, **_kwargs: Any) -> PageExtractionResult:
+            raise RuntimeError("Unexpected extraction failure")
+
+    db_err = FakeDb(
+        {
+            "job": {"id": "job-clean-err", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-clean-err",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/clean-err.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+    proc_err = IngestionWorkerProcessor(
+        db=db_err,
+        storage=FakeStorage(pdf_bytes),
+        extractor=BoomExtractor(),
+        heartbeat_interval_seconds=0.01,
+        heartbeat_timeout_seconds=0.5,
+        count_pages_fn=lambda _raw: 1,
+        render_page_fn=lambda _raw, _page, _dpi: Image.new("RGB", (200, 200), color="white"),
+    )
+    assert proc_err.process_next_job() is not None
+    assert db_err.completed_calls == []
+    assert len(db_err.failed_calls) == 1
+    assert _active_heartbeat_threads() == []
+
+
+def test_postgres_repository_configures_connect_and_statement_timeouts(monkeypatch: Any) -> None:
+    import sys
+
+    connect_calls: List[Dict[str, Any]] = []
+    executed: List[Any] = []
+
+    class FakeCursor:
+        def __enter__(self) -> "FakeCursor":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            executed.append((sql, params))
+
+        def fetchone(self) -> Any:
+            return ({"ok": True, "status": "PROCESSING"},)
+
+    class FakeConn:
+        def __enter__(self) -> "FakeConn":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def cursor(self) -> FakeCursor:
+            return FakeCursor()
+
+    def fake_connect(dsn: str, **kwargs: Any) -> FakeConn:
+        connect_calls.append({"dsn": dsn, **kwargs})
+        return FakeConn()
+
+    fake_psycopg2 = SimpleNamespace(connect=fake_connect)
+    monkeypatch.setitem(sys.modules, "psycopg2", fake_psycopg2)
+
+    from worker.db import PostgresIngestionRepository
+
+    repo = PostgresIngestionRepository(
+        database_url="postgresql://localhost/test",
+        connect_timeout_seconds=7,
+        heartbeat_timeout_seconds=4.5,
+        statement_timeout_ms=15000,
+    )
+    hb = repo.heartbeat_job("11111111-1111-1111-1111-111111111111", "worker-1", lease_seconds=300)
+    assert hb == {"ok": True, "status": "PROCESSING"}
+    assert connect_calls[0]["connect_timeout"] == 7
+    assert any(
+        "set_config('lock_timeout'" in sql and params == ("4500ms", "4500ms")
+        for sql, params in executed
+    )

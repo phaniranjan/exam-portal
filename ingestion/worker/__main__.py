@@ -43,7 +43,12 @@ def main() -> None:
 
     settings = WorkerSettings.from_env()
     processor = IngestionWorkerProcessor(
-        db=PostgresIngestionRepository(settings.database_url),
+        db=PostgresIngestionRepository(
+            settings.database_url,
+            connect_timeout_seconds=settings.db_connect_timeout_seconds,
+            heartbeat_timeout_seconds=settings.heartbeat_timeout_seconds,
+            statement_timeout_ms=settings.db_statement_timeout_ms,
+        ),
         storage=PrivateSupabaseStorageClient(
             settings.supabase_url, settings.supabase_service_role_key
         ),
@@ -56,6 +61,8 @@ def main() -> None:
         lease_seconds=settings.lease_seconds,
         backoff_base_seconds=settings.backoff_base_seconds,
         max_pdf_pages=settings.max_pdf_pages,
+        heartbeat_interval_seconds=settings.heartbeat_interval_seconds,
+        heartbeat_timeout_seconds=settings.heartbeat_timeout_seconds,
         pdf_dpi=settings.pdf_dpi,
     )
     logger.info(
