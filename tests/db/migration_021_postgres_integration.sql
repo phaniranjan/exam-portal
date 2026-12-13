@@ -188,7 +188,7 @@ BEGIN
   )
   VALUES
     (v_ev_mock, v_att_mock, 1, true, 'INITIAL_SUBMISSION', 'v1', 3, 3, 6, 50, 50, 1, 1, 0, v_shared_ts),
-    (v_ev_leg, v_att_leg, 1, true, 'LEGACY_BACKFILL', 'legacy-001', 6, 6, 6, 100, 100, 2, 0, 0, v_shared_ts - interval '1 hour'),
+    (v_ev_leg, v_att_leg, 1, true, 'INITIAL_SUBMISSION', 'legacy-001-unrecoverable', 6, 6, 6, 100, 100, 2, 0, 0, v_shared_ts - interval '1 hour'),
     (v_ev_c9, v_att_c9, 1, true, 'INITIAL_SUBMISSION', 'v1', 6, 6, 6, 100, 100, 2, 0, 0, v_shared_ts);
 
   INSERT INTO public.attempt_evaluation_items (
