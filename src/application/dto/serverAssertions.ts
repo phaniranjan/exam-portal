@@ -37,6 +37,19 @@ const FORBIDDEN_STUDENT_PAYLOAD_KEYS = new Set([
   ...FORBIDDEN_SESSION_TOKEN_KEYS,
 ]);
 
+const FORBIDDEN_LEARNING_PLAN_KEYS = new Set([
+  ...FORBIDDEN_STUDENT_PAYLOAD_KEYS,
+  'questionId',
+  'question_id',
+  'questionVersionId',
+  'question_version_id',
+  'questionText',
+  'question_text',
+  'options',
+  'aiConfidenceScore',
+  'ai_confidence_score',
+]);
+
 function assertNoForbiddenKeys(
   value: unknown,
   forbiddenKeys: ReadonlySet<string>,
@@ -84,4 +97,12 @@ export function assertNoSessionTokenLeak(value: unknown, currentPath = 'root'): 
  */
 export function assertSafeStudentPayload(value: unknown, currentPath = 'root'): void {
   assertNoForbiddenKeys(value, FORBIDDEN_STUDENT_PAYLOAD_KEYS, currentPath);
+}
+
+/**
+ * Enforces strict secret, answer-key, question-ID, and question-content exclusion
+ * on pre-practice Learning Plan priority payloads.
+ */
+export function assertSafeLearningPlanPayload(value: unknown, currentPath = 'root'): void {
+  assertNoForbiddenKeys(value, FORBIDDEN_LEARNING_PLAN_KEYS, currentPath);
 }
