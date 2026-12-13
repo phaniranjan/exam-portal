@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 DEPRECATED_MODEL_PREFIXES = ("gemini-2.5", "gemini-2.0", "gemini-1.5")
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+MAX_PDF_PAGES = 300
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,7 @@ class WorkerSettings:
     poll_interval_seconds: float = 5.0
     backoff_base_seconds: int = 60
     max_pdf_bytes: int = 50 * 1024 * 1024
+    max_pdf_pages: int = MAX_PDF_PAGES
     pdf_dpi: int = 200
 
     @classmethod
@@ -51,6 +53,12 @@ class WorkerSettings:
                 "(DATABASE_URL/SUPABASE_DB_URL, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, GEMINI_API_KEY)."
             )
 
+        max_pdf_pages = int(os.environ.get("INGESTION_MAX_PDF_PAGES", str(MAX_PDF_PAGES)))
+        if max_pdf_pages < 1 or max_pdf_pages > MAX_PDF_PAGES:
+            raise ValueError(
+                f"INGESTION_MAX_PDF_PAGES ({max_pdf_pages}) must be between 1 and {MAX_PDF_PAGES}."
+            )
+
         return cls(
             database_url=database_url,
             supabase_url=supabase_url.rstrip("/"),
@@ -61,5 +69,6 @@ class WorkerSettings:
             lease_seconds=int(os.environ.get("INGESTION_LEASE_SECONDS", "300")),
             poll_interval_seconds=float(os.environ.get("INGESTION_POLL_INTERVAL_SECONDS", "5.0")),
             backoff_base_seconds=int(os.environ.get("INGESTION_BACKOFF_BASE_SECONDS", "60")),
+            max_pdf_pages=max_pdf_pages,
             pdf_dpi=int(os.environ.get("INGESTION_PDF_DPI", "200")),
         )

@@ -399,4 +399,115 @@ describe('Phase 3.0 AdminIngestionService (TDD)', () => {
     expect(promoted.lifecycleStatus).toBe('draft');
     expect(promoted.originSource).toBe('AI_EXTRACTED');
   });
+
+  it('rejects oversized individual PDFs and aggregate batch bytes upfront before uploading any storage object', async () => {
+    const { AdminIngestionService } = await import(
+      '@/src/application/services/adminIngestionService'
+    );
+    const { AdminPayloadTooLargeError } = await import('@/src/domain/admin');
+    const { INGESTION_MAX_BATCH_PDF_BYTES, INGESTION_MAX_PDF_BYTES } = await import(
+      '@/src/domain/admin/ingestion'
+    );
+
+    const uploadSpy = vi.fn(async () => undefined);
+    const service = new AdminIngestionService(
+      {
+        findExamById: async (id) => (id === aisseeExam.id ? aisseeExam : null),
+        findSubjectById: async () => mathSubject,
+        findExamSectionById: async () => mathSection,
+        findSourceDocumentsByChecksum: async () => [],
+        findSourceDocumentById: async () => null,
+        listIngestionBatches: async () => [],
+        findIngestionBatchDetail: async () => null,
+        createBatchDocumentAndJob: async () => {
+          throw new Error('Should not persist when batch size exceeds limit');
+        },
+        controlIngestionJob: async () => {
+          throw new Error('Unused');
+        },
+        listExtractedDrafts: async () => [],
+        findExtractedDraftById: async () => null,
+        reviewExtractedDraft: async () => {
+          throw new Error('Unused');
+        },
+        promoteApprovedDraftToBank: async () => {
+          throw new Error('Unused');
+        },
+      },
+      {
+        uploadPrivatePdf: uploadSpy,
+        createSignedReadUrl: async () => null,
+      }
+    );
+
+    const cm = makePrincipal({ id: 'staff-cm-1', roles: ['content_manager'] });
+    const smallValid = new TextEncoder().encode('%PDF-1.7\n%small\n%%EOF');
+    const overIndividual = new Uint8Array(INGESTION_MAX_PDF_BYTES + 1);
+    overIndividual.set(smallValid.subarray(0, 8));
+
+    await expect(
+      service.registerPdfUploadBatch(cm, {
+        batchName: 'Single Huge File Batch',
+        documents: [
+          {
+            examId: aisseeExam.id,
+            targetClass: 6,
+            year: 2024,
+            languageCode: 'en',
+            originalFilename: 'valid-first.pdf',
+            mimeType: 'application/pdf',
+            bytes: smallValid,
+            officialSource: 'NTA Official',
+            copyrightVerified: false,
+          },
+          {
+            examId: aisseeExam.id,
+            targetClass: 6,
+            year: 2023,
+            languageCode: 'en',
+            originalFilename: 'too-big.pdf',
+            mimeType: 'application/pdf',
+            bytes: overIndividual,
+            officialSource: 'NTA Official',
+            copyrightVerified: false,
+          },
+        ],
+      })
+    ).rejects.toThrow(AdminPayloadTooLargeError);
+    // Upfront validation prevents uploading the earlier valid document
+    expect(uploadSpy).not.toHaveBeenCalled();
+
+    const chunkDoc = new Uint8Array(Math.floor(INGESTION_MAX_BATCH_PDF_BYTES / 2) + 1);
+    chunkDoc.set(smallValid.subarray(0, 8));
+    await expect(
+      service.registerPdfUploadBatch(cm, {
+        batchName: 'Oversized Aggregate Batch',
+        documents: [
+          {
+            examId: aisseeExam.id,
+            targetClass: 6,
+            year: 2024,
+            languageCode: 'en',
+            originalFilename: 'part1.pdf',
+            mimeType: 'application/pdf',
+            bytes: chunkDoc,
+            officialSource: 'NTA Official',
+            copyrightVerified: false,
+          },
+          {
+            examId: aisseeExam.id,
+            targetClass: 6,
+            year: 2023,
+            languageCode: 'en',
+            originalFilename: 'part2.pdf',
+            mimeType: 'application/pdf',
+            bytes: chunkDoc,
+            officialSource: 'NTA Official',
+            copyrightVerified: false,
+          },
+        ],
+      })
+    ).rejects.toThrow(AdminPayloadTooLargeError);
+    expect(uploadSpy).not.toHaveBeenCalled();
+  });
 });

@@ -72,6 +72,13 @@ export class InvalidAdminInputError extends Error {
   }
 }
 
+export class AdminPayloadTooLargeError extends Error {
+  constructor(message = 'Uploaded payload exceeds maximum allowed size limits.') {
+    super(message);
+    this.name = 'AdminPayloadTooLargeError';
+  }
+}
+
 export class InvalidLifecycleTransitionError extends Error {
   constructor(message: string) {
     super(message);

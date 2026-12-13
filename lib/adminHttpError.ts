@@ -7,6 +7,7 @@ import {
   AdminConflictError,
   AdminForbiddenError,
   AdminNotFoundError,
+  AdminPayloadTooLargeError,
   FourEyesViolationError,
   InvalidAdminInputError,
   InvalidLifecycleTransitionError,
@@ -31,6 +32,9 @@ export function toAdminErrorResponse(err: unknown): NextResponse {
   }
   if (err instanceof AdminConflictError) {
     return NextResponse.json({ error: err.message }, { status: 409 });
+  }
+  if (err instanceof AdminPayloadTooLargeError) {
+    return NextResponse.json({ error: err.message }, { status: 413 });
   }
   if (err instanceof InvalidAdminInputError) {
     return NextResponse.json({ error: err.message }, { status: 400 });

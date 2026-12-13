@@ -427,4 +427,195 @@ describe('Phase 3.0 Admin Ingestion API Routes (TDD)', () => {
     expect(revApproveRes.status).toBe(200);
     expect((await revApproveRes.json()).draft.reviewStatus).toBe('APPROVED');
   });
+
+  it('rejects oversized individual files, aggregate batches, and chunked/forged streams with HTTP 413', async () => {
+    const { POST: createBatch } = await import('@/app/api/admin/ingestion/batches/route');
+    const { AdminPayloadTooLargeError } = await import('@/src/domain/admin');
+    const { INGESTION_MAX_PDF_BYTES, INGESTION_MAX_BATCH_PDF_BYTES } = await import(
+      '@/src/domain/admin/ingestion'
+    );
+
+    expect(new AdminPayloadTooLargeError('too large').name).toBe('AdminPayloadTooLargeError');
+    expect(INGESTION_MAX_BATCH_PDF_BYTES).toBeLessThanOrEqual(100 * 1024 * 1024);
+
+    // 1. Pre-parse Content-Length header exceeding aggregate limit -> immediate 413 without pulling body
+    let bodyReadCalled = false;
+    const hugeStream = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          bodyReadCalled = true;
+          return Promise.resolve();
+        },
+      },
+      new CountQueuingStrategy({ highWaterMark: 0 })
+    );
+    const contentLengthRes = await createBatch(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/batches', {
+        method: 'POST',
+        headers: {
+          origin: 'http://localhost:3000',
+          cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-cm`,
+          'content-type': 'multipart/form-data; boundary=----testbound',
+          'content-length': String(INGESTION_MAX_BATCH_PDF_BYTES + 10 * 1024 * 1024),
+        },
+        body: hugeStream,
+        duplex: 'half',
+      } as unknown as ConstructorParameters<typeof NextRequest>[1])
+    );
+    expect(contentLengthRes.status).toBe(413);
+    expect(bodyReadCalled).toBe(false);
+
+    // 2. Chunked stream without Content-Length exceeding aggregate multipart limit -> aborts before full buffer
+    let emittedChunks = 0;
+    const chunkSize = 2 * 1024 * 1024;
+    const chunkedExceedingStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        emittedChunks += 1;
+        if (emittedChunks > 80) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(chunkSize));
+      },
+    });
+    const chunkedRes = await createBatch(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/batches', {
+        method: 'POST',
+        headers: {
+          origin: 'http://localhost:3000',
+          cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-cm`,
+          'content-type': 'multipart/form-data; boundary=----chunkbound',
+        },
+        body: chunkedExceedingStream,
+        duplex: 'half',
+      } as unknown as ConstructorParameters<typeof NextRequest>[1])
+    );
+    expect(chunkedRes.status).toBe(413);
+    // Aborted promptly once limit crossed rather than reading all 80 chunks (160 MiB)
+    expect(emittedChunks).toBeLessThan(65);
+
+    // 3. Individual file > INGESTION_MAX_PDF_BYTES via base64 JSON -> 413 (even though < batch limit)
+    const oversizedBuf = Buffer.alloc(INGESTION_MAX_PDF_BYTES + 1, 0x41);
+    oversizedBuf.write('%PDF-1.7\n', 0, 'ascii');
+    const oversizedJsonRes = await createBatch(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/batches', {
+        method: 'POST',
+        headers: {
+          origin: 'http://localhost:3000',
+          cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-cm`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          batchName: 'Oversized Single JSON PDF',
+          documents: [
+            {
+              examId: world.exam.id,
+              targetClass: 6,
+              year: 2023,
+              languageCode: 'en',
+              originalFilename: 'huge.pdf',
+              mimeType: 'application/pdf',
+              contentBase64: oversizedBuf.toString('base64'),
+              officialSource: 'NTA Portal',
+              copyrightVerified: true,
+            },
+          ],
+        }),
+      })
+    );
+    expect(oversizedJsonRes.status).toBe(413);
+
+    // 4. Multiple files each <= 50 MiB whose aggregate exceeds 100 MiB via multipart -> 413
+    const form = new FormData();
+    form.set('batchName', 'Oversized Aggregate Multipart');
+    const eachPdf = Buffer.alloc(36 * 1024 * 1024, 0x41);
+    eachPdf.write('%PDF-1.7\n', 0, 'ascii');
+    const manifest = [1, 2, 3].map((idx) => ({
+      examId: world.exam.id,
+      targetClass: 6,
+      year: 2020 + idx,
+      languageCode: 'en',
+      originalFilename: `doc-${idx}.pdf`,
+      officialSource: 'NTA Portal',
+      copyrightVerified: true,
+    }));
+    form.set('manifest', JSON.stringify(manifest));
+    for (let i = 1; i <= 3; i += 1) {
+      form.append('files', new File([eachPdf], `doc-${i}.pdf`, { type: 'application/pdf' }));
+    }
+    const multipartAggregateRes = await createBatch(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/batches', {
+        method: 'POST',
+        headers: {
+          origin: 'http://localhost:3000',
+          cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-cm`,
+        },
+        body: form,
+      })
+    );
+    expect(multipartAggregateRes.status).toBe(413);
+    expect(world.docs).toHaveLength(0);
+
+    // 5. Multipart single file > INGESTION_MAX_PDF_BYTES (even though < batch limit) -> 413
+    const singleBigMultipartForm = new FormData();
+    singleBigMultipartForm.set('batchName', 'Oversized Single Multipart PDF');
+    singleBigMultipartForm.set(
+      'manifest',
+      JSON.stringify([
+        {
+          examId: world.exam.id,
+          targetClass: 6,
+          year: 2024,
+          languageCode: 'en',
+          originalFilename: 'huge-single.pdf',
+          officialSource: 'NTA Portal',
+          copyrightVerified: true,
+        },
+      ])
+    );
+    singleBigMultipartForm.append(
+      'files',
+      new File([oversizedBuf], 'huge-single.pdf', { type: 'application/pdf' })
+    );
+    const singleMultipartRes = await createBatch(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/batches', {
+        method: 'POST',
+        headers: {
+          origin: 'http://localhost:3000',
+          cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-cm`,
+        },
+        body: singleBigMultipartForm,
+      })
+    );
+    expect(singleMultipartRes.status).toBe(413);
+
+    // 6. Forged small Content-Length header on oversized stream cannot bypass streaming limit -> 413
+    let forgedChunks = 0;
+    const forgedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        forgedChunks += 1;
+        if (forgedChunks > 80) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(chunkSize));
+      },
+    });
+    const forgedHeaderRes = await createBatch(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/batches', {
+        method: 'POST',
+        headers: {
+          origin: 'http://localhost:3000',
+          cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-cm`,
+          'content-type': 'multipart/form-data; boundary=----forgedbound',
+          'content-length': '128',
+        },
+        body: forgedStream,
+        duplex: 'half',
+      } as unknown as ConstructorParameters<typeof NextRequest>[1])
+    );
+    expect(forgedHeaderRes.status).toBe(413);
+    expect(forgedChunks).toBeLessThan(65);
+    expect(world.docs).toHaveLength(0);
+  });
 });

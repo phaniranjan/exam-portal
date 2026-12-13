@@ -1,8 +1,32 @@
 import {
+  AdminPayloadTooLargeError,
   InvalidAdminInputError,
   type QuestionDifficulty,
 } from '@/src/domain/admin';
+import {
+  INGESTION_MAX_BATCH_PDF_BYTES,
+  INGESTION_MAX_FILES_PER_BATCH,
+  INGESTION_MAX_JSON_REQUEST_BYTES,
+  INGESTION_MAX_MULTIPART_REQUEST_BYTES,
+  INGESTION_MAX_PDF_BYTES,
+} from '@/src/domain/admin/ingestion';
 import type { RegisterPdfDocumentInput } from '@/src/application/services/adminIngestionService';
+
+export interface IngestionUploadRequestLimits {
+  readonly maxFileBytes: number;
+  readonly maxBatchPdfBytes: number;
+  readonly maxFiles: number;
+  readonly maxMultipartRequestBytes: number;
+  readonly maxJsonRequestBytes: number;
+}
+
+export const DEFAULT_INGESTION_UPLOAD_LIMITS: IngestionUploadRequestLimits = {
+  maxFileBytes: INGESTION_MAX_PDF_BYTES,
+  maxBatchPdfBytes: INGESTION_MAX_BATCH_PDF_BYTES,
+  maxFiles: INGESTION_MAX_FILES_PER_BATCH,
+  maxMultipartRequestBytes: INGESTION_MAX_MULTIPART_REQUEST_BYTES,
+  maxJsonRequestBytes: INGESTION_MAX_JSON_REQUEST_BYTES,
+};
 
 function asRecord(raw: unknown): Record<string, unknown> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -11,22 +35,122 @@ function asRecord(raw: unknown): Record<string, unknown> {
   return raw as Record<string, unknown>;
 }
 
-function decodeBase64Pdf(rawBase64: string): Uint8Array {
+function estimateBase64DecodedByteLength(cleanedBase64: string): number {
+  const trimmed = cleanedBase64.replace(/=+$/, '');
+  return Math.floor((trimmed.length * 3) / 4);
+}
+
+function decodeBase64Pdf(rawBase64: string, maxFileBytes: number): Uint8Array {
   const cleaned = rawBase64.replace(/^data:application\/pdf;base64,/i, '').trim();
   if (!cleaned) {
     throw new InvalidAdminInputError('PDF binary payload is empty.');
   }
-  return new Uint8Array(Buffer.from(cleaned, 'base64'));
+  const estimatedBytes = estimateBase64DecodedByteLength(cleaned);
+  if (estimatedBytes > maxFileBytes) {
+    throw new AdminPayloadTooLargeError(
+      `Uploaded PDF exceeds the ${maxFileBytes}-byte per-file limit.`
+    );
+  }
+  const decoded = new Uint8Array(Buffer.from(cleaned, 'base64'));
+  if (decoded.byteLength === 0) {
+    throw new InvalidAdminInputError('PDF binary payload is empty.');
+  }
+  if (decoded.byteLength > maxFileBytes) {
+    throw new AdminPayloadTooLargeError(
+      `Uploaded PDF (${decoded.byteLength} bytes) exceeds the ${maxFileBytes}-byte per-file limit.`
+    );
+  }
+  return decoded;
 }
 
-export async function parseIngestionBatchUploadRequest(req: Request): Promise<{
+export function assertIngestionUploadContentLengthWithinLimit(
+  req: Request,
+  limits: IngestionUploadRequestLimits = DEFAULT_INGESTION_UPLOAD_LIMITS
+): void {
+  const contentType = (req.headers.get('content-type') ?? '').toLowerCase();
+  const isMultipart = contentType.includes('multipart/form-data');
+  const maxRequestBytes = isMultipart
+    ? limits.maxMultipartRequestBytes
+    : limits.maxJsonRequestBytes;
+
+  const contentLengthHeader = req.headers.get('content-length');
+  if (contentLengthHeader !== null) {
+    const parsedLength = Number(contentLengthHeader.trim());
+    if (Number.isFinite(parsedLength) && parsedLength > maxRequestBytes) {
+      throw new AdminPayloadTooLargeError(
+        `Upload request Content-Length (${parsedLength} bytes) exceeds the ${maxRequestBytes}-byte limit.`
+      );
+    }
+  }
+}
+
+async function readBoundedRequestBuffer(
+  req: Request,
+  maxRequestBytes: number
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (!req.body) {
+    throw new InvalidAdminInputError('Upload request body is missing.');
+  }
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      totalBytes += value.byteLength;
+      if (totalBytes > maxRequestBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new AdminPayloadTooLargeError(
+          `Upload request body exceeds the ${maxRequestBytes}-byte aggregate request limit.`
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const combined = new Uint8Array(new ArrayBuffer(totalBytes));
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
+export async function parseIngestionBatchUploadRequest(
+  req: Request,
+  limits: IngestionUploadRequestLimits = DEFAULT_INGESTION_UPLOAD_LIMITS
+): Promise<{
   readonly batchName: string;
   readonly documents: readonly RegisterPdfDocumentInput[];
 }> {
   const contentType = req.headers.get('content-type') ?? '';
+  const isMultipart = contentType.toLowerCase().includes('multipart/form-data');
+  const maxRequestBytes = isMultipart
+    ? limits.maxMultipartRequestBytes
+    : limits.maxJsonRequestBytes;
 
-  if (contentType.toLowerCase().includes('multipart/form-data')) {
-    const formData = await req.formData();
+  assertIngestionUploadContentLengthWithinLimit(req, limits);
+  const rawRequestBytes = await readBoundedRequestBuffer(req, maxRequestBytes);
+
+  if (isMultipart) {
+    let formData: FormData;
+    try {
+      const boundedResponse = new Response(rawRequestBytes, {
+        headers: { 'content-type': contentType },
+      });
+      formData = await boundedResponse.formData();
+    } catch {
+      throw new InvalidAdminInputError('Invalid multipart/form-data upload payload.');
+    }
+
     const batchName = String(formData.get('batchName') ?? '').trim();
     const manifestRaw = String(formData.get('manifest') ?? '[]');
     let manifest: Array<Record<string, unknown>>;
@@ -44,8 +168,15 @@ export async function parseIngestionBatchUploadRequest(req: Request): Promise<{
         'Multipart upload must pair each uploaded PDF file with its metadata entry.'
       );
     }
+    if (files.length > limits.maxFiles) {
+      throw new InvalidAdminInputError(
+        `Batch must include between 1 and ${limits.maxFiles} PDF documents.`
+      );
+    }
 
     const documents: RegisterPdfDocumentInput[] = [];
+    let aggregatePdfBytes = 0;
+
     for (let i = 0; i < files.length; i += 1) {
       const entry = files[i];
       const meta = asRecord(manifest[i]);
@@ -53,6 +184,18 @@ export async function parseIngestionBatchUploadRequest(req: Request): Promise<{
         throw new InvalidAdminInputError('Expected File upload entry in multipart files.');
       }
       const bytes = new Uint8Array(await entry.arrayBuffer());
+      if (bytes.byteLength > limits.maxFileBytes) {
+        throw new AdminPayloadTooLargeError(
+          `Uploaded PDF "${entry.name || 'document.pdf'}" (${bytes.byteLength} bytes) exceeds the ${limits.maxFileBytes}-byte per-file limit.`
+        );
+      }
+      aggregatePdfBytes += bytes.byteLength;
+      if (aggregatePdfBytes > limits.maxBatchPdfBytes) {
+        throw new AdminPayloadTooLargeError(
+          `Aggregate batch upload size (${aggregatePdfBytes} bytes) exceeds the ${limits.maxBatchPdfBytes}-byte limit.`
+        );
+      }
+
       documents.push({
         examId: typeof meta.examId === 'string' ? meta.examId : '',
         targetClass: Number(meta.targetClass),
@@ -82,7 +225,7 @@ export async function parseIngestionBatchUploadRequest(req: Request): Promise<{
 
   let rawBody: unknown;
   try {
-    rawBody = await req.json();
+    rawBody = JSON.parse(Buffer.from(rawRequestBytes).toString('utf8'));
   } catch {
     throw new InvalidAdminInputError('Invalid JSON request body.');
   }
@@ -93,11 +236,27 @@ export async function parseIngestionBatchUploadRequest(req: Request): Promise<{
   if (rawDocs.length === 0) {
     throw new InvalidAdminInputError('documents array must include at least 1 PDF entry.');
   }
+  if (rawDocs.length > limits.maxFiles) {
+    throw new InvalidAdminInputError(
+      `Batch must include between 1 and ${limits.maxFiles} PDF documents.`
+    );
+  }
 
-  const documents: RegisterPdfDocumentInput[] = rawDocs.map((item) => {
+  const documents: RegisterPdfDocumentInput[] = [];
+  let aggregatePdfBytes = 0;
+
+  for (const item of rawDocs) {
     const doc = asRecord(item);
     const contentBase64 = typeof doc.contentBase64 === 'string' ? doc.contentBase64 : '';
-    return {
+    const bytes = decodeBase64Pdf(contentBase64, limits.maxFileBytes);
+    aggregatePdfBytes += bytes.byteLength;
+    if (aggregatePdfBytes > limits.maxBatchPdfBytes) {
+      throw new AdminPayloadTooLargeError(
+        `Aggregate batch upload size (${aggregatePdfBytes} bytes) exceeds the ${limits.maxBatchPdfBytes}-byte limit.`
+      );
+    }
+
+    documents.push({
       examId: typeof doc.examId === 'string' ? doc.examId : '',
       targetClass: Number(doc.targetClass),
       year: Number(doc.year),
@@ -106,7 +265,7 @@ export async function parseIngestionBatchUploadRequest(req: Request): Promise<{
         typeof doc.historicalPaperId === 'string' ? doc.historicalPaperId : null,
       originalFilename: typeof doc.originalFilename === 'string' ? doc.originalFilename : '',
       mimeType: typeof doc.mimeType === 'string' ? doc.mimeType : 'application/pdf',
-      bytes: decodeBase64Pdf(contentBase64),
+      bytes,
       pdfKind: typeof doc.pdfKind === 'string' ? doc.pdfKind : 'UNKNOWN',
       officialSource: typeof doc.officialSource === 'string' ? doc.officialSource : '',
       officialSourceUrl:
@@ -118,8 +277,8 @@ export async function parseIngestionBatchUploadRequest(req: Request): Promise<{
         doc.duplicateAction === 'RESOLVE_METADATA_CONFLICT'
           ? doc.duplicateAction
           : undefined,
-    };
-  });
+    });
+  }
 
   return { batchName, documents };
 }

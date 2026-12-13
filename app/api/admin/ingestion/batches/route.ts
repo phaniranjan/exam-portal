@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAdminRequest } from '@/lib/adminAuthServer';
 import { toAdminErrorResponse } from '@/lib/adminHttpError';
-import { parseIngestionBatchUploadRequest } from '@/lib/adminIngestionPayload';
+import {
+  assertIngestionUploadContentLengthWithinLimit,
+  parseIngestionBatchUploadRequest,
+} from '@/lib/adminIngestionPayload';
 import { assertSameOriginForCookieMutation } from '@/lib/authServer';
 import { assertSafeStudentPayload } from '@/src/application/dto/serverAssertions';
 import { createAdminIngestionService } from '@/src/infrastructure/supabase/adminRepository';
@@ -24,6 +27,7 @@ export async function POST(req: NextRequest) {
   try {
     assertSameOriginForCookieMutation(req);
     const principal = await authenticateAdminRequest(req, 'manage_ingestion');
+    assertIngestionUploadContentLengthWithinLimit(req);
     const parsed = await parseIngestionBatchUploadRequest(req);
     const created = await createAdminIngestionService(principal.id).registerPdfUploadBatch(
       principal,

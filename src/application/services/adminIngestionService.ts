@@ -8,6 +8,7 @@ import type {
 import {
   AdminConflictError,
   AdminNotFoundError,
+  AdminPayloadTooLargeError,
   assertStaffCapability,
   InvalidAdminInputError,
   pickPrimaryStaffRole,
@@ -21,6 +22,9 @@ import {
 } from '@/src/domain/admin';
 import {
   classifySourceDocumentDuplicate,
+  INGESTION_MAX_BATCH_PDF_BYTES,
+  INGESTION_MAX_FILES_PER_BATCH,
+  INGESTION_MAX_PDF_BYTES,
   isLowConfidenceDraft,
   PRIVATE_INGESTION_ARTIFACTS_BUCKET,
   PRIVATE_SOURCE_PDF_BUCKET,
@@ -208,8 +212,31 @@ export class AdminIngestionService {
     if (batchName.length < 3 || batchName.length > 180) {
       throw new InvalidAdminInputError('batchName must be between 3 and 180 characters.');
     }
-    if (!Array.isArray(input.documents) || input.documents.length === 0 || input.documents.length > 50) {
-      throw new InvalidAdminInputError('Batch must include between 1 and 50 PDF documents.');
+    if (
+      !Array.isArray(input.documents) ||
+      input.documents.length === 0 ||
+      input.documents.length > INGESTION_MAX_FILES_PER_BATCH
+    ) {
+      throw new InvalidAdminInputError(
+        `Batch must include between 1 and ${INGESTION_MAX_FILES_PER_BATCH} PDF documents.`
+      );
+    }
+
+    // Validate individual and aggregate byte sizes before hashing or uploading any storage object.
+    let aggregatePdfBytes = 0;
+    for (const rawDoc of input.documents) {
+      const docByteLength = rawDoc.bytes.byteLength;
+      if (docByteLength > INGESTION_MAX_PDF_BYTES) {
+        throw new AdminPayloadTooLargeError(
+          `PDF file "${rawDoc.originalFilename || 'document.pdf'}" (${docByteLength} bytes) exceeds the ${INGESTION_MAX_PDF_BYTES}-byte per-file limit.`
+        );
+      }
+      aggregatePdfBytes += docByteLength;
+      if (aggregatePdfBytes > INGESTION_MAX_BATCH_PDF_BYTES) {
+        throw new AdminPayloadTooLargeError(
+          `Aggregate batch upload size (${aggregatePdfBytes} bytes) exceeds the ${INGESTION_MAX_BATCH_PDF_BYTES}-byte limit.`
+        );
+      }
     }
 
     const role = pickPrimaryStaffRole(principal, 'manage_ingestion');

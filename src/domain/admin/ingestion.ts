@@ -1,4 +1,5 @@
 import {
+  AdminPayloadTooLargeError,
   assertStaffCapability,
   FourEyesViolationError,
   InvalidAdminInputError,
@@ -11,6 +12,12 @@ import {
 } from '@/src/domain/admin';
 
 export const INGESTION_MAX_PDF_BYTES = 50 * 1024 * 1024;
+export const INGESTION_MAX_BATCH_PDF_BYTES = 100 * 1024 * 1024;
+export const INGESTION_MAX_FILES_PER_BATCH = 50;
+export const INGESTION_MAX_MULTIPART_REQUEST_BYTES =
+  INGESTION_MAX_BATCH_PDF_BYTES + 2 * 1024 * 1024;
+export const INGESTION_MAX_JSON_REQUEST_BYTES =
+  Math.ceil((INGESTION_MAX_BATCH_PDF_BYTES * 4) / 3) + 2 * 1024 * 1024;
 export const ADVISORY_LOW_CONFIDENCE_THRESHOLD = 0.85;
 export const PRIVATE_SOURCE_PDF_BUCKET = 'exam-source-pdfs';
 export const PRIVATE_INGESTION_ARTIFACTS_BUCKET = 'exam-ingestion-artifacts';
@@ -210,9 +217,14 @@ export function validatePdfBinaryHeader(
   if ((mimeType?.trim() ?? '').toLowerCase() !== 'application/pdf') {
     throw new InvalidAdminInputError('Uploaded document MIME type must be application/pdf.');
   }
-  if (bytes.byteLength === 0 || bytes.byteLength > INGESTION_MAX_PDF_BYTES) {
+  if (bytes.byteLength === 0) {
     throw new InvalidAdminInputError(
       `PDF file size must be between 1 byte and ${INGESTION_MAX_PDF_BYTES} bytes.`
+    );
+  }
+  if (bytes.byteLength > INGESTION_MAX_PDF_BYTES) {
+    throw new AdminPayloadTooLargeError(
+      `PDF file "${cleanName || 'document.pdf'}" (${bytes.byteLength} bytes) exceeds the ${INGESTION_MAX_PDF_BYTES}-byte per-file limit.`
     );
   }
   // Check %PDF- magic header (25 50 44 46 2D)

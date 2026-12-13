@@ -162,7 +162,8 @@ def test_worker_processor_extracts_page_and_diagram_as_untrusted_drafts_without_
         storage=storage,
         extractor=extractor,
         worker_id="py-worker-1",
-        render_pages_fn=lambda _raw, _dpi: [Image.new("RGB", (800, 800), color="white")],
+        count_pages_fn=lambda _raw: 1,
+        render_page_fn=lambda _raw, _page, _dpi: Image.new("RGB", (800, 800), color="white"),
     )
 
     result = processor.process_next_job()
@@ -223,9 +224,438 @@ def test_worker_processor_isolates_invalid_pdf_without_retrying_and_backs_off_tr
         storage=FakeStorage(good_pdf),
         extractor=BrokenGemini(),
         backoff_base_seconds=60,
-        render_pages_fn=lambda _raw, _dpi: [Image.new("RGB", (400, 400), color="white")],
+        count_pages_fn=lambda _raw: 1,
+        render_page_fn=lambda _raw, _page, _dpi: Image.new("RGB", (400, 400), color="white"),
     )
     res_retry = transient_proc.process_next_job()
     assert res_retry is not None
     assert transient_db.failed_calls[0]["retryable"] is True
     assert transient_db.failed_calls[0]["backoff_seconds"] == 120
+
+
+def test_worker_rejects_pdf_exceeding_300_pages_before_rendering() -> None:
+    pdf_bytes = b"%PDF-1.7\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+    db = FakeDb(
+        {
+            "job": {"id": "job-301", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-301",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/doc-301.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+    render_calls = 0
+
+    def fail_if_rendered(_raw: bytes, _page: int, _dpi: int) -> Image.Image:
+        nonlocal render_calls
+        render_calls += 1
+        return Image.new("RGB", (100, 100), color="white")
+
+    proc = IngestionWorkerProcessor(
+        db=db,
+        storage=FakeStorage(pdf_bytes),
+        extractor=GeminiPageExtractor(
+            api_key="k",
+            client=FakeInteractionsClient({"pdf_kind": "SCANNED", "questions": []}),
+        ),
+        count_pages_fn=lambda _raw: 301,
+        render_page_fn=fail_if_rendered,
+    )
+    res = proc.process_next_job()
+    assert res is not None
+    assert render_calls == 0
+    assert db.failed_calls[0]["retryable"] is False
+    assert db.failed_calls[0]["error_code"] == "INVALID_PDF"
+    assert "300" in db.failed_calls[0]["error_message"]
+
+
+def test_worker_uses_bounded_pagewise_rendering() -> None:
+    pdf_bytes = b"%PDF-1.7\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+    db = FakeDb(
+        {
+            "job": {"id": "job-bounded", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-bounded",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/bounded.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+    open_images = 0
+    max_open_images = 0
+    rendered_pages: List[int] = []
+
+    class TrackingImage(Image.Image):
+        def __init__(self, inner: Image.Image) -> None:
+            self._inner = inner
+
+        @property
+        def width(self) -> int:
+            return self._inner.width
+
+        @property
+        def height(self) -> int:
+            return self._inner.height
+
+        def save(self, fp: Any, format: str | None = None, **params: Any) -> None:
+            self._inner.save(fp, format=format, **params)
+
+        def crop(self, box: Any = None) -> Image.Image:
+            return self._inner.crop(box)
+
+        def close(self) -> None:
+            nonlocal open_images
+            open_images -= 1
+            self._inner.close()
+
+    def render_one_page(_raw: bytes, page_number: int, _dpi: int) -> Any:
+        nonlocal open_images, max_open_images
+        rendered_pages.append(page_number)
+        open_images += 1
+        max_open_images = max(max_open_images, open_images)
+        return TrackingImage(Image.new("RGB", (200, 200), color="white"))
+
+    proc = IngestionWorkerProcessor(
+        db=db,
+        storage=FakeStorage(pdf_bytes),
+        extractor=GeminiPageExtractor(
+            api_key="k",
+            client=FakeInteractionsClient({"pdf_kind": "SCANNED", "questions": []}),
+        ),
+        count_pages_fn=lambda _raw: 4,
+        render_page_fn=render_one_page,
+    )
+    res = proc.process_next_job()
+    assert res is not None
+    assert rendered_pages == [1, 2, 3, 4]
+    assert max_open_images == 1
+    assert open_images == 0
+    assert db.completed_calls[0]["page_count"] == 4
+
+
+def test_worker_handles_render_failure_and_db_completion_failure_without_crashing() -> None:
+    import pytest
+    from worker.__main__ import run_worker_loop
+
+    pdf_bytes = b"%PDF-1.7\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+
+    # Rendering failure -> handled via fail_job (retryable)
+    render_fail_db = FakeDb(
+        {
+            "job": {"id": "job-render-err", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-render-err",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/render-err.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+
+    def broken_render(_raw: bytes, _page: int, _dpi: int) -> Image.Image:
+        raise RuntimeError("Poppler page rasterizer crashed on page 1")
+
+    proc_render_err = IngestionWorkerProcessor(
+        db=render_fail_db,
+        storage=FakeStorage(pdf_bytes),
+        extractor=GeminiPageExtractor(
+            api_key="k",
+            client=FakeInteractionsClient({"pdf_kind": "SCANNED", "questions": []}),
+        ),
+        count_pages_fn=lambda _raw: 2,
+        render_page_fn=broken_render,
+    )
+    res_render_err = proc_render_err.process_next_job()
+    assert res_render_err is not None
+    assert render_fail_db.failed_calls[0]["retryable"] is True
+    assert "Poppler" in render_fail_db.failed_calls[0]["error_message"]
+
+    # Database completion failure + DB fail_job failure -> does NOT raise out of process_next_job()
+    class BrokenCompletionDb(FakeDb):
+        def complete_job(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+            raise ConnectionError("Postgres connection dropped during complete_job")
+
+        def fail_job(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+            raise ConnectionError("Postgres connection still unreachable during fail_job")
+
+    broken_db = BrokenCompletionDb(
+        {
+            "job": {"id": "job-db-down", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-db-down",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/db-down.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+    proc_db_down = IngestionWorkerProcessor(
+        db=broken_db,
+        storage=FakeStorage(pdf_bytes),
+        extractor=GeminiPageExtractor(
+            api_key="k",
+            client=FakeInteractionsClient({"pdf_kind": "SCANNED", "questions": []}),
+        ),
+        count_pages_fn=lambda _raw: 1,
+        render_page_fn=lambda _raw, _page, _dpi: Image.new("RGB", (200, 200), color="white"),
+    )
+    res_db_down = proc_db_down.process_next_job()
+    assert res_db_down is not None
+    assert res_db_down["ok"] is False
+    assert res_db_down["leaseRecovery"] is True
+
+    # Worker loop survives unexpected exceptions across iterations
+    class FlakyProcessor:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def process_next_job(self) -> Dict[str, Any] | None:
+            self.calls += 1
+            if self.calls == 1:
+                raise OSError("Unexpected socket failure in claim_next_job")
+            return None
+
+    flaky = FlakyProcessor()
+    sleeps: List[float] = []
+    run_worker_loop(
+        processor=flaky,  # type: ignore[arg-type]
+        poll_interval_seconds=0.5,
+        sleep_fn=sleeps.append,
+        max_cycles=2,
+    )
+    assert flaky.calls == 2
+    assert len(sleeps) == 2
+
+    with pytest.raises(KeyboardInterrupt):
+        class InterruptingProcessor:
+            def process_next_job(self) -> Dict[str, Any] | None:
+                raise KeyboardInterrupt()
+
+        run_worker_loop(
+            processor=InterruptingProcessor(),  # type: ignore[arg-type]
+            poll_interval_seconds=0.1,
+            sleep_fn=lambda _s: None,
+        )
+
+
+def test_slow_extraction_renews_lease_and_prevents_other_worker_reclaim() -> None:
+    import threading
+    import time
+
+    pdf_bytes = b"%PDF-1.7\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+
+    class CoordinatedLeaseDb:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self.status = "QUEUED"
+            self.worker_id: str | None = None
+            self.lease_expires_at = 0.0
+            self.heartbeat_count = 0
+            self.reclaimed_events = 0
+            self.completed_by: str | None = None
+
+        def reclaim_expired_leases(self, backoff_base_seconds: int = 60) -> int:
+            with self._lock:
+                if self.status == "PROCESSING" and time.monotonic() >= self.lease_expires_at:
+                    self.status = "QUEUED"
+                    self.worker_id = None
+                    self.reclaimed_events += 1
+                    return 1
+                return 0
+
+        def claim_next_job(self, worker_id: str, lease_seconds: int = 300) -> Dict[str, Any] | None:
+            with self._lock:
+                if self.status != "QUEUED":
+                    return None
+                self.status = "PROCESSING"
+                self.worker_id = worker_id
+                self.lease_expires_at = time.monotonic() + lease_seconds
+                return {
+                    "job": {"id": "job-slow", "attempt_count": 1},
+                    "sourceDocument": {
+                        "id": "doc-slow",
+                        "storage_bucket": "exam-source-pdfs",
+                        "storage_object_path": "aissee/6/2023/slow.pdf",
+                        "sha256_checksum": sha,
+                        "target_class": 6,
+                        "language_code": "en",
+                    },
+                }
+
+        def heartbeat_job(self, job_id: str, worker_id: str, lease_seconds: int = 300) -> Dict[str, Any]:
+            with self._lock:
+                if self.status == "PROCESSING" and self.worker_id == worker_id:
+                    self.lease_expires_at = time.monotonic() + lease_seconds
+                    self.heartbeat_count += 1
+                    return {"ok": True, "status": "PROCESSING"}
+                return {"ok": False, "status": self.status}
+
+        def complete_job(
+            self,
+            job_id: str,
+            worker_id: str,
+            page_count: int,
+            pdf_kind: str,
+            extracted_questions: List[Dict[str, Any]],
+            extraction_summary: Dict[str, Any],
+        ) -> Dict[str, Any]:
+            with self._lock:
+                if self.status != "PROCESSING" or self.worker_id != worker_id:
+                    raise RuntimeError("Lease lost before complete_job")
+                self.status = "EXTRACTED"
+                self.completed_by = worker_id
+                return {"job": {"id": job_id, "status": "EXTRACTED"}, "insertedCount": len(extracted_questions)}
+
+        def fail_job(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+            with self._lock:
+                self.status = "FAILED"
+                return {"job": {"status": "FAILED"}}
+
+    shared_db = CoordinatedLeaseDb()
+    worker2_claimed: List[Any] = []
+
+    class SlowExtractor:
+        def extract_page(self, **_kwargs: Any) -> Any:
+            time.sleep(0.14)
+            shared_db.reclaim_expired_leases()
+            worker2_claimed.append(shared_db.claim_next_job("worker-2", lease_seconds=1))
+            time.sleep(0.14)
+            from worker.schemas import PageExtractionResult
+
+            return PageExtractionResult(pdf_kind="SCANNED", questions=[])
+
+    proc = IngestionWorkerProcessor(
+        db=shared_db,  # type: ignore[arg-type]
+        storage=FakeStorage(pdf_bytes),
+        extractor=SlowExtractor(),
+        worker_id="worker-1",
+        lease_seconds=0.12,  # type: ignore[arg-type]
+        heartbeat_interval_seconds=0.03,
+        count_pages_fn=lambda _raw: 1,
+        render_page_fn=lambda _raw, _page, _dpi: Image.new("RGB", (200, 200), color="white"),
+    )
+
+    res = proc.process_next_job()
+    assert res is not None
+    assert res["job"]["status"] == "EXTRACTED"
+    assert shared_db.completed_by == "worker-1"
+    assert shared_db.reclaimed_events == 0
+    assert shared_db.heartbeat_count >= 3
+    assert worker2_claimed == [None]
+
+
+def test_gemini_response_validation_distinguishes_empty_missing_incomplete_and_invalid_json() -> None:
+    import pytest
+    from worker.gemini_extractor import (
+        GeminiInteractionFailedError,
+        GeminiInvalidStructuredOutputError,
+        GeminiMissingOutputError,
+    )
+
+    # 1. Valid response containing zero questions -> returns empty PageExtractionResult
+    valid_empty = FakeInteractionsClient({"pdf_kind": "SCANNED", "questions": []})
+    extractor_ok = GeminiPageExtractor(api_key="AIzaFakeSecretKey12345", client=valid_empty)
+    empty_res = extractor_ok.extract_page(b"png", 1, "AISSEE", 6, "en")
+    assert empty_res.questions == []
+    assert empty_res.pdf_kind == "SCANNED"
+
+    # 2. Missing output (output_text=None or blank) -> raises GeminiMissingOutputError
+    class MissingOutputClient:
+        def __init__(self, output_text: Any, status: str = "completed") -> None:
+            self.interactions = self
+            self._output_text = output_text
+            self._status = status
+
+        def create(self, **_kwargs: Any) -> Any:
+            return SimpleNamespace(status=self._status, output_text=self._output_text, errors=None)
+
+    for bad_text in (None, "", "   "):
+        ext_missing = GeminiPageExtractor(
+            api_key="AIzaFakeSecretKey12345",
+            client=MissingOutputClient(bad_text),
+        )
+        with pytest.raises(GeminiMissingOutputError) as exc_info:
+            ext_missing.extract_page(b"png", 1, "AISSEE", 6, "en")
+        assert exc_info.value.retryable is True
+        assert exc_info.value.error_code == "GEMINI_MISSING_OUTPUT"
+
+    # 3. Incomplete / unsuccessful interaction -> raises GeminiInteractionFailedError without leaking secrets
+    class FailedInteractionClient:
+        def __init__(self, status: str) -> None:
+            self.interactions = self
+            self._status = status
+
+        def create(self, **_kwargs: Any) -> Any:
+            return SimpleNamespace(
+                status=self._status,
+                output_text='{"pdf_kind":"UNKNOWN","questions":[]}',
+                errors=[SimpleNamespace(code=503, message="Upstream error with token Bearer secret-abc-123 and AIzaSuperSecretKey999")],
+            )
+
+    for status in ("incomplete", "failed", "cancelled"):
+        ext_failed = GeminiPageExtractor(
+            api_key="AIzaFakeSecretKey12345",
+            client=FailedInteractionClient(status),
+        )
+        with pytest.raises(GeminiInteractionFailedError) as exc_info:
+            ext_failed.extract_page(b"png", 2, "AISSEE", 6, "en")
+        msg = str(exc_info.value)
+        assert status in msg
+        assert "AIzaSuperSecretKey999" not in msg
+        assert "secret-abc-123" not in msg
+        assert "[REDACTED]" in msg
+
+    # 4. Invalid structured JSON -> raises GeminiInvalidStructuredOutputError -> retried by processor
+    class InvalidJsonClient:
+        def __init__(self) -> None:
+            self.interactions = self
+
+        def create(self, **_kwargs: Any) -> Any:
+            return SimpleNamespace(status="completed", output_text="{not valid json", errors=None)
+
+    ext_bad_json = GeminiPageExtractor(api_key="k", client=InvalidJsonClient())
+    with pytest.raises(GeminiInvalidStructuredOutputError):
+        ext_bad_json.extract_page(b"png", 1, "AISSEE", 6, "en")
+
+    # End-to-end processor retry path for GeminiMissingOutputError
+    pdf_bytes = b"%PDF-1.7\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+    retry_db = FakeDb(
+        {
+            "job": {"id": "job-gem-missing", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-gem-missing",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/missing.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+    proc_retry = IngestionWorkerProcessor(
+        db=retry_db,
+        storage=FakeStorage(pdf_bytes),
+        extractor=GeminiPageExtractor(api_key="k", client=MissingOutputClient(None)),
+        count_pages_fn=lambda _raw: 1,
+        render_page_fn=lambda _raw, _page, _dpi: Image.new("RGB", (200, 200), color="white"),
+    )
+    res_retry = proc_retry.process_next_job()
+    assert res_retry is not None
+    assert retry_db.failed_calls[0]["retryable"] is True
+    assert retry_db.failed_calls[0]["error_code"] == "GEMINI_MISSING_OUTPUT"

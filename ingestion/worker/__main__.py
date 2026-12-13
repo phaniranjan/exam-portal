@@ -2,18 +2,45 @@ from __future__ import annotations
 
 import logging
 import time
+from typing import Callable
 
 from worker.config import WorkerSettings
-from worker.db import PostgresIngestionRepository
-from worker.gemini_extractor import GeminiPageExtractor
+from worker.gemini_extractor import GeminiPageExtractor, sanitize_error_diagnostic
 from worker.processor import IngestionWorkerProcessor
-from worker.storage import PrivateSupabaseStorageClient
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("exam-portal-ingestion")
 
 
+def run_worker_loop(
+    processor: IngestionWorkerProcessor,
+    poll_interval_seconds: float,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_cycles: int | None = None,
+) -> None:
+    cycles = 0
+    while max_cycles is None or cycles < max_cycles:
+        cycles += 1
+        try:
+            result = processor.process_next_job()
+            if result is None:
+                sleep_fn(poll_interval_seconds)
+            else:
+                logger.info("Processed job cycle: %s", result)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
+            logger.exception(
+                "Unhandled exception in ingestion worker cycle; continuing loop: %s",
+                sanitize_error_diagnostic(str(exc)),
+            )
+            sleep_fn(poll_interval_seconds)
+
+
 def main() -> None:
+    from worker.db import PostgresIngestionRepository
+    from worker.storage import PrivateSupabaseStorageClient
+
     settings = WorkerSettings.from_env()
     processor = IngestionWorkerProcessor(
         db=PostgresIngestionRepository(settings.database_url),
@@ -28,15 +55,16 @@ def main() -> None:
         artifacts_bucket=settings.artifacts_bucket,
         lease_seconds=settings.lease_seconds,
         backoff_base_seconds=settings.backoff_base_seconds,
+        max_pdf_pages=settings.max_pdf_pages,
         pdf_dpi=settings.pdf_dpi,
     )
-    logger.info("Starting ingestion worker %s with model %s", settings.worker_id, settings.gemini_model)
-    while True:
-        result = processor.process_next_job()
-        if result is None:
-            time.sleep(settings.poll_interval_seconds)
-        else:
-            logger.info("Processed job cycle: %s", result)
+    logger.info(
+        "Starting ingestion worker %s with model %s (max_pages=%s)",
+        settings.worker_id,
+        settings.gemini_model,
+        settings.max_pdf_pages,
+    )
+    run_worker_loop(processor, poll_interval_seconds=settings.poll_interval_seconds)
 
 
 if __name__ == "__main__":
