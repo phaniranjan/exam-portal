@@ -96,8 +96,8 @@ BEGIN
       (v_rev_id, 'staff', 'supabase_auth', 'sub-017-rev', 'Rev 017', NULL, 'active')
     ON CONFLICT (id) DO NOTHING;
 
-    INSERT INTO public.exams (id, name, slug, description)
-    VALUES (v_jnvst_exam_id, 'JNVST Test 017', 'jnvst-017', 'Test JNVST exam')
+    INSERT INTO public.exams (id, slug, name, target_classes)
+    VALUES (v_jnvst_exam_id, 'jnvst-017', 'JNVST Test 017', '{6, 9}')
     ON CONFLICT (id) DO NOTHING;
 
     INSERT INTO public.test_papers (
@@ -166,18 +166,20 @@ BEGIN
       evaluation_id, question_id, question_version_id, answer_key_id, answer_key_revision, selected_option, status, is_correct, marks_awarded, max_marks
     )
     VALUES
-      (v_eval_1_rev1, v_q1.id, v_q1.id, v_ak1_id, 1, 'A', 'correct', true, 99, 100),
-      (v_eval_1_rev2, v_q1.id, v_q1.id, v_ak1_id, 1, 'A', 'correct', true, 7, 6),
-      (v_eval_1_rev2, v_q2.id, v_q2.id, v_ak2_id, 1, 'C', 'incorrect', false, -1, 6),
-      (v_eval_2, v_q1.id, v_q1.id, v_ak1_id, 1, 'A', 'correct', true, 6, 6),
-      (v_eval_2, v_q2.id, v_q2.id, v_ak2_id, 1, 'B', 'correct', true, 3, 6),
-      (v_eval_stu_b, v_q1.id, v_q1.id, v_ak1_id, 1, 'A', 'correct', true, 12, 12);
+      (v_eval_1_rev1, v_q1.question_id, v_q1.id, v_ak1_id, 1, 'A', 'correct', true, 99, 100),
+      (v_eval_1_rev2, v_q1.question_id, v_q1.id, v_ak1_id, 1, 'A', 'correct', true, 7, 6),
+      (v_eval_1_rev2, v_q2.question_id, v_q2.id, v_ak2_id, 1, 'C', 'incorrect', false, -1, 6),
+      (v_eval_2, v_q1.question_id, v_q1.id, v_ak1_id, 1, 'A', 'correct', true, 6, 6),
+      (v_eval_2, v_q2.question_id, v_q2.id, v_ak2_id, 1, 'B', 'correct', true, 3, 6),
+      (v_eval_stu_b, v_q1.question_id, v_q1.id, v_ak1_id, 1, 'A', 'correct', true, 12, 12);
 
     -- Historical provenance test: create & publish a brand-new question version v2 on v_q1 with changed marks/answer key!
     -- Summary metrics MUST NOT recalculate old evaluation records.
     SELECT * INTO v_q1_v2 FROM public.admin_author_create_question_version_tx(
-      v_q1.question_id, v_cm_id, 'content_manager', '017 Edited Stem v2',
-      '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 'D', 10, 5, 'New key v2', NULL, 'Numbers', 'hard'
+      v_cm_id, 'content_manager', v_q1.question_id, v_q1.id, 1,
+      v_aissee_exam_id, 6, v_subj6_id, v_sec6_id,
+      'Numbers', 'hard', '017 Edited Stem v2',
+      '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 'D', 10, 5, 'New key v2', NULL, 2026
     );
     PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q1_v2.id, 'draft', 'submit_for_review', v_cm_id, 'content_manager', NULL);
     PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q1_v2.id, 'in_review', 'approve', v_rev_id, 'reviewer', NULL);
