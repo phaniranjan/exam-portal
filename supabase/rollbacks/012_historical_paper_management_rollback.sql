@@ -11,6 +11,7 @@ BEGIN
   IF EXISTS (
     SELECT 1 FROM public.test_papers
     WHERE origin_provenance_type <> 'SEED_IMPORT'
+       OR paper_origin <> 'HISTORICAL_OFFICIAL'
        OR prepared_by IS NOT NULL
        OR approved_by IS NOT NULL
     LIMIT 1

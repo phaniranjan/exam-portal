@@ -21,7 +21,9 @@ describe('Phase 2.9 migration 012 historical paper management & provenance', () 
     const rollbackSql = readFileSync(rollbackPath, 'utf8');
 
     expect(sql).toMatch(/ALTER TABLE public\.test_papers/i);
-    expect(sql).toMatch(/ADD COLUMN IF NOT EXISTS paper_origin TEXT NOT NULL/i);
+    expect(sql).toMatch(/ADD COLUMN IF NOT EXISTS paper_origin TEXT NULL/i);
+    expect(sql).toMatch(/ALTER COLUMN paper_origin DROP DEFAULT/i);
+    expect(sql).toMatch(/ALTER COLUMN paper_origin SET NOT NULL/i);
     expect(sql).toMatch(/ADD COLUMN IF NOT EXISTS session_label TEXT NULL/i);
     expect(sql).toMatch(/ADD COLUMN IF NOT EXISTS paper_set_code TEXT NULL/i);
     expect(sql).toMatch(/ADD COLUMN IF NOT EXISTS language_code TEXT NOT NULL/i);
@@ -32,6 +34,8 @@ describe('Phase 2.9 migration 012 historical paper management & provenance', () 
     expect(sql).toMatch(/uq_test_papers_historical_identity/i);
     expect(sql).toMatch(/uq_test_papers_source_checksum/i);
     expect(sql).toMatch(/guard_test_papers_lifecycle/i);
+    expect(sql).toMatch(/OLD\.paper_origin\s*=\s*'HISTORICAL_OFFICIAL'/i);
+    expect(sql).toMatch(/k\.question_version_id\s*=\s*v_expected_qv_id/i);
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_create_historical_paper_tx/i);
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_update_historical_paper_tx/i);
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_transition_historical_paper_lifecycle_tx/i);

@@ -19,7 +19,7 @@ SET LOCAL statement_timeout = '60s';
 -- 1. Expand public.test_papers with Provenance & Lifecycle Fields
 -- ============================================================================
 ALTER TABLE public.test_papers
-  ADD COLUMN IF NOT EXISTS paper_origin TEXT NOT NULL DEFAULT 'HISTORICAL_OFFICIAL',
+  ADD COLUMN IF NOT EXISTS paper_origin TEXT NULL,
   ADD COLUMN IF NOT EXISTS session_label TEXT NULL,
   ADD COLUMN IF NOT EXISTS paper_set_code TEXT NULL,
   ADD COLUMN IF NOT EXISTS language_code TEXT NOT NULL DEFAULT 'en',
@@ -27,7 +27,7 @@ ALTER TABLE public.test_papers
   ADD COLUMN IF NOT EXISTS official_source_url TEXT NULL,
   ADD COLUMN IF NOT EXISTS provenance_notes TEXT NULL,
   ADD COLUMN IF NOT EXISTS source_checksum_sha256 TEXT NULL,
-  ADD COLUMN IF NOT EXISTS origin_provenance_type TEXT NOT NULL DEFAULT 'OFFICIAL_ARCHIVE',
+  ADD COLUMN IF NOT EXISTS origin_provenance_type TEXT NOT NULL DEFAULT 'ADMIN_CURATED',
   ADD COLUMN IF NOT EXISTS lifecycle_status TEXT NULL,
   ADD COLUMN IF NOT EXISTS prepared_by UUID NULL REFERENCES public.profiles(id) ON DELETE RESTRICT,
   ADD COLUMN IF NOT EXISTS reviewed_by UUID NULL REFERENCES public.profiles(id) ON DELETE RESTRICT,
@@ -44,14 +44,18 @@ ALTER TABLE public.test_papers
 -- Non-destructive backfill for existing seeded / legacy papers before NOT NULL & CHECK constraints
 UPDATE public.test_papers
 SET
+  paper_origin = COALESCE(paper_origin, 'HISTORICAL_OFFICIAL'),
   origin_provenance_type = 'SEED_IMPORT',
   official_source = COALESCE(NULLIF(btrim(official_source), ''), 'System Seed Archive'),
   lifecycle_status = CASE WHEN is_published THEN 'published' ELSE 'draft' END,
   published_at = CASE WHEN is_published THEN COALESCE(published_at, created_at) ELSE NULL END,
   updated_at = COALESCE(updated_at, created_at, now())
-WHERE lifecycle_status IS NULL;
+WHERE lifecycle_status IS NULL OR paper_origin IS NULL;
 
+-- Require explicit paper_origin on every future creation path (never silently default to HISTORICAL_OFFICIAL)
 ALTER TABLE public.test_papers
+  ALTER COLUMN paper_origin DROP DEFAULT,
+  ALTER COLUMN paper_origin SET NOT NULL,
   ALTER COLUMN lifecycle_status SET DEFAULT 'draft',
   ALTER COLUMN lifecycle_status SET NOT NULL;
 
@@ -100,20 +104,23 @@ ALTER TABLE public.test_papers
 ALTER TABLE public.test_papers
   DROP CONSTRAINT IF EXISTS chk_test_papers_published_sync,
   ADD CONSTRAINT chk_test_papers_published_sync CHECK (
-    (lifecycle_status = 'published') = is_published
+    paper_origin <> 'HISTORICAL_OFFICIAL'
+    OR (lifecycle_status = 'published') = is_published
   );
 
 ALTER TABLE public.test_papers
   DROP CONSTRAINT IF EXISTS chk_test_papers_four_eyes,
   ADD CONSTRAINT chk_test_papers_four_eyes CHECK (
-    approved_by IS NULL
+    paper_origin <> 'HISTORICAL_OFFICIAL'
+    OR approved_by IS NULL
     OR (prepared_by IS NOT NULL AND prepared_by IS DISTINCT FROM approved_by)
   );
 
 ALTER TABLE public.test_papers
   DROP CONSTRAINT IF EXISTS chk_test_papers_publication_metadata,
   ADD CONSTRAINT chk_test_papers_publication_metadata CHECK (
-    lifecycle_status NOT IN ('approved', 'published')
+    paper_origin <> 'HISTORICAL_OFFICIAL'
+    OR lifecycle_status NOT IN ('approved', 'published')
     OR (
       official_source IS NOT NULL
       AND btrim(official_source) <> ''
@@ -159,8 +166,11 @@ SET search_path = public, pg_temp
 AS $$
 BEGIN
   IF TG_OP = 'DELETE' THEN
-    RAISE EXCEPTION 'Historical test_papers cannot be deleted directly'
-      USING ERRCODE = '22023';
+    IF OLD.paper_origin = 'HISTORICAL_OFFICIAL' THEN
+      RAISE EXCEPTION 'Historical test_papers cannot be deleted directly'
+        USING ERRCODE = '22023';
+    END IF;
+    RETURN OLD;
   END IF;
 
   IF NEW.id IS DISTINCT FROM OLD.id OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
@@ -168,45 +178,52 @@ BEGIN
       USING ERRCODE = '22023';
   END IF;
 
-  IF OLD.lifecycle_status = 'archived' AND NEW.lifecycle_status IS DISTINCT FROM OLD.lifecycle_status THEN
-    RAISE EXCEPTION 'Archived historical papers are terminal and cannot transition'
+  IF NEW.paper_origin IS DISTINCT FROM OLD.paper_origin THEN
+    RAISE EXCEPTION 'Cannot mutate test_papers paper_origin once created'
       USING ERRCODE = '22023';
   END IF;
 
-  IF OLD.lifecycle_status IN ('approved', 'published', 'archived') THEN
-    IF NEW.exam_id IS DISTINCT FROM OLD.exam_id
-       OR NEW.target_class IS DISTINCT FROM OLD.target_class
-       OR NEW.title IS DISTINCT FROM OLD.title
-       OR NEW.year IS DISTINCT FROM OLD.year
-       OR NEW.duration_minutes IS DISTINCT FROM OLD.duration_minutes
-       OR NEW.total_marks IS DISTINCT FROM OLD.total_marks
-       OR NEW.sections IS DISTINCT FROM OLD.sections
-       OR NEW.paper_origin IS DISTINCT FROM OLD.paper_origin
-       OR NEW.session_label IS DISTINCT FROM OLD.session_label
-       OR NEW.paper_set_code IS DISTINCT FROM OLD.paper_set_code
-       OR NEW.language_code IS DISTINCT FROM OLD.language_code
-       OR NEW.official_source IS DISTINCT FROM OLD.official_source
-       OR NEW.official_source_url IS DISTINCT FROM OLD.official_source_url
-       OR NEW.provenance_notes IS DISTINCT FROM OLD.provenance_notes
-       OR NEW.origin_provenance_type IS DISTINCT FROM OLD.origin_provenance_type
-       OR NEW.prepared_by IS DISTINCT FROM OLD.prepared_by
-       OR NEW.approved_by IS DISTINCT FROM OLD.approved_by
-       OR (OLD.source_checksum_sha256 IS NOT NULL AND NEW.source_checksum_sha256 IS DISTINCT FROM OLD.source_checksum_sha256) THEN
-      RAISE EXCEPTION 'Cannot mutate metadata once historical paper is %', OLD.lifecycle_status
+  -- Restrict historical lifecycle & published-record immutability protections to HISTORICAL_OFFICIAL papers
+  IF OLD.paper_origin = 'HISTORICAL_OFFICIAL' THEN
+    IF OLD.lifecycle_status = 'archived' AND NEW.lifecycle_status IS DISTINCT FROM OLD.lifecycle_status THEN
+      RAISE EXCEPTION 'Archived historical papers are terminal and cannot transition'
         USING ERRCODE = '22023';
     END IF;
-  END IF;
 
-  IF NEW.lifecycle_status IS DISTINCT FROM OLD.lifecycle_status THEN
-    IF NOT (
-      (OLD.lifecycle_status = 'draft' AND NEW.lifecycle_status = 'in_review')
-      OR (OLD.lifecycle_status = 'in_review' AND NEW.lifecycle_status IN ('approved', 'rejected'))
-      OR (OLD.lifecycle_status = 'rejected' AND NEW.lifecycle_status = 'draft')
-      OR (OLD.lifecycle_status = 'approved' AND NEW.lifecycle_status = 'published')
-      OR (OLD.lifecycle_status = 'published' AND NEW.lifecycle_status = 'archived')
-    ) THEN
-      RAISE EXCEPTION 'Disallowed paper lifecycle transition from % to %', OLD.lifecycle_status, NEW.lifecycle_status
-        USING ERRCODE = '22023';
+    IF OLD.lifecycle_status IN ('approved', 'published', 'archived') THEN
+      IF NEW.exam_id IS DISTINCT FROM OLD.exam_id
+         OR NEW.target_class IS DISTINCT FROM OLD.target_class
+         OR NEW.title IS DISTINCT FROM OLD.title
+         OR NEW.year IS DISTINCT FROM OLD.year
+         OR NEW.duration_minutes IS DISTINCT FROM OLD.duration_minutes
+         OR NEW.total_marks IS DISTINCT FROM OLD.total_marks
+         OR NEW.sections IS DISTINCT FROM OLD.sections
+         OR NEW.session_label IS DISTINCT FROM OLD.session_label
+         OR NEW.paper_set_code IS DISTINCT FROM OLD.paper_set_code
+         OR NEW.language_code IS DISTINCT FROM OLD.language_code
+         OR NEW.official_source IS DISTINCT FROM OLD.official_source
+         OR NEW.official_source_url IS DISTINCT FROM OLD.official_source_url
+         OR NEW.provenance_notes IS DISTINCT FROM OLD.provenance_notes
+         OR NEW.origin_provenance_type IS DISTINCT FROM OLD.origin_provenance_type
+         OR NEW.prepared_by IS DISTINCT FROM OLD.prepared_by
+         OR NEW.approved_by IS DISTINCT FROM OLD.approved_by
+         OR (OLD.source_checksum_sha256 IS NOT NULL AND NEW.source_checksum_sha256 IS DISTINCT FROM OLD.source_checksum_sha256) THEN
+        RAISE EXCEPTION 'Cannot mutate metadata once historical paper is %', OLD.lifecycle_status
+          USING ERRCODE = '22023';
+      END IF;
+    END IF;
+
+    IF NEW.lifecycle_status IS DISTINCT FROM OLD.lifecycle_status THEN
+      IF NOT (
+        (OLD.lifecycle_status = 'draft' AND NEW.lifecycle_status = 'in_review')
+        OR (OLD.lifecycle_status = 'in_review' AND NEW.lifecycle_status IN ('approved', 'rejected'))
+        OR (OLD.lifecycle_status = 'rejected' AND NEW.lifecycle_status = 'draft')
+        OR (OLD.lifecycle_status = 'approved' AND NEW.lifecycle_status = 'published')
+        OR (OLD.lifecycle_status = 'published' AND NEW.lifecycle_status = 'archived')
+      ) THEN
+        RAISE EXCEPTION 'Disallowed paper lifecycle transition from % to %', OLD.lifecycle_status, NEW.lifecycle_status
+          USING ERRCODE = '22023';
+      END IF;
     END IF;
   END IF;
 
@@ -442,6 +459,11 @@ BEGIN
     RAISE EXCEPTION 'Historical paper % not found', p_paper_id USING ERRCODE = 'P0002';
   END IF;
 
+  IF v_curr.paper_origin <> 'HISTORICAL_OFFICIAL' THEN
+    RAISE EXCEPTION 'Paper % is % and cannot be edited through historical paper workflows', p_paper_id, v_curr.paper_origin
+      USING ERRCODE = '22023';
+  END IF;
+
   IF v_curr.lifecycle_status NOT IN ('draft', 'rejected') THEN
     RAISE EXCEPTION 'Historical paper in % status cannot be edited directly', v_curr.lifecycle_status
       USING ERRCODE = '22023';
@@ -520,6 +542,9 @@ DECLARE
   v_approved_at TIMESTAMPTZ;
   v_published_at TIMESTAMPTZ;
   v_archived_at TIMESTAMPTZ;
+  v_linked_q RECORD;
+  v_expected_qv_id UUID;
+  v_valid_key_count INT;
 BEGIN
   IF p_actor_role NOT IN ('admin', 'content_manager', 'reviewer') THEN
     RAISE EXCEPTION 'Invalid admin actor_role: %', p_actor_role USING ERRCODE = '22023';
@@ -536,6 +561,11 @@ BEGIN
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Historical paper % not found', p_paper_id USING ERRCODE = 'P0002';
+  END IF;
+
+  IF v_curr.paper_origin <> 'HISTORICAL_OFFICIAL' THEN
+    RAISE EXCEPTION 'Paper % is % and cannot transition through historical paper lifecycle', p_paper_id, v_curr.paper_origin
+      USING ERRCODE = '22023';
   END IF;
 
   IF v_curr.lifecycle_status IS DISTINCT FROM p_expected_status THEN
@@ -662,6 +692,58 @@ BEGIN
             USING ERRCODE = '23514';
         END IF;
       END IF;
+
+      -- Validate answer-key completeness and exact question_version_id integrity for every linked question
+      FOR v_linked_q IN
+        SELECT q.id
+        FROM public.questions q
+        WHERE q.paper_id = p_paper_id
+        ORDER BY q.id
+        FOR SHARE OF q
+      LOOP
+        IF EXISTS (
+          SELECT 1
+          FROM public.question_versions qv
+          WHERE qv.question_id = v_linked_q.id
+        ) THEN
+          SELECT qv.id INTO v_expected_qv_id
+          FROM public.question_versions qv
+          WHERE qv.question_id = v_linked_q.id
+            AND qv.lifecycle_status = 'published'
+          ORDER BY qv.version_number DESC
+          LIMIT 1;
+
+          IF v_expected_qv_id IS NULL THEN
+            RAISE EXCEPTION 'Cannot publish historical paper %: linked question % has no published question version',
+              p_paper_id, v_linked_q.id
+              USING ERRCODE = '22023';
+          END IF;
+
+          SELECT COUNT(*)::INT INTO v_valid_key_count
+          FROM public.question_answer_keys k
+          WHERE k.question_id = v_linked_q.id
+            AND k.question_version_id = v_expected_qv_id
+            AND k.is_current = true;
+
+          IF v_valid_key_count <> 1 THEN
+            RAISE EXCEPTION 'Cannot publish historical paper %: linked question % version % lacks an active current answer key (found %)',
+              p_paper_id, v_linked_q.id, v_expected_qv_id, v_valid_key_count
+              USING ERRCODE = '22023';
+          END IF;
+        ELSE
+          SELECT COUNT(*)::INT INTO v_valid_key_count
+          FROM public.question_answer_keys k
+          WHERE k.question_id = v_linked_q.id
+            AND k.is_current = true;
+
+          IF v_valid_key_count <> 1 THEN
+            RAISE EXCEPTION 'Cannot publish historical paper %: linked question % lacks a current answer key (found %)',
+              p_paper_id, v_linked_q.id, v_valid_key_count
+              USING ERRCODE = '22023';
+          END IF;
+        END IF;
+      END LOOP;
+
       v_next_status := 'published';
       v_is_published := true;
       v_reviewed_by := v_curr.reviewed_by;
@@ -767,6 +849,11 @@ BEGIN
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Historical paper % not found', p_paper_id USING ERRCODE = 'P0002';
+  END IF;
+
+  IF v_paper.paper_origin <> 'HISTORICAL_OFFICIAL' THEN
+    RAISE EXCEPTION 'Paper % is % and cannot be linked through historical paper workflows', p_paper_id, v_paper.paper_origin
+      USING ERRCODE = '22023';
   END IF;
 
   IF v_paper.lifecycle_status NOT IN ('draft', 'rejected') THEN
