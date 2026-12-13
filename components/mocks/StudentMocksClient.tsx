@@ -809,7 +809,7 @@ export default function StudentMocksClient({
                     <div className="flex flex-col sm:flex-row gap-2 pt-1">
                       {mock.attemptState === 'in_progress' ? (
                         <Link
-                          href={`/test/${mock.id}`}
+                          href={`/mocks/${mock.id}`}
                           className="flex-1 inline-flex items-center justify-center space-x-2 px-4 py-2.5 min-h-[44px] rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-sm transition-colors"
                         >
                           <PlayCircle className="w-4 h-4" />
@@ -825,7 +825,7 @@ export default function StudentMocksClient({
                             <span>View Result</span>
                           </Link>
                           <Link
-                            href={`/test/${mock.id}`}
+                            href={`/mocks/${mock.id}`}
                             className="inline-flex items-center justify-center space-x-1.5 px-3.5 py-2.5 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 font-semibold text-sm transition-colors"
                           >
                             <span>Retake Mock</span>
@@ -833,7 +833,7 @@ export default function StudentMocksClient({
                         </>
                       ) : (
                         <Link
-                          href={`/test/${mock.id}`}
+                          href={`/mocks/${mock.id}`}
                           className="flex-1 inline-flex items-center justify-center space-x-2 px-4 py-2.5 min-h-[44px] rounded-xl bg-blue-700 hover:bg-blue-800 text-white font-bold text-sm transition-colors"
                         >
                           <span>Start Mock</span>

@@ -36,7 +36,7 @@ const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const PAPER_COLUMNS =
-  'id, exam_id, title, duration_minutes, total_marks, is_published';
+  'id, exam_id, title, target_class, duration_minutes, total_marks, is_published, is_student_visible, paper_origin';
 
 const ATTEMPT_COLUMNS = [
   'id',
@@ -214,7 +214,14 @@ export function createSupabaseAttemptSubmissionRepository(
             title: String(row.title),
             durationMinutes: Number(row.duration_minutes),
             totalMarks: Number(row.total_marks),
+            targetClass:
+              row.target_class !== null && row.target_class !== undefined
+                ? Number(row.target_class)
+                : null,
             isPublished: Boolean(row.is_published),
+            isStudentVisible:
+              row.is_student_visible === undefined ? true : Boolean(row.is_student_visible),
+            paperOrigin: row.paper_origin ? String(row.paper_origin) : null,
           };
         }
       }
@@ -258,7 +265,14 @@ export function createSupabaseAttemptSubmissionRepository(
         title: String(row.title),
         durationMinutes: Number(row.duration_minutes),
         totalMarks: Number(row.total_marks),
+        targetClass:
+          row.target_class !== null && row.target_class !== undefined
+            ? Number(row.target_class)
+            : null,
         isPublished: Boolean(row.is_published),
+        isStudentVisible:
+          row.is_student_visible === undefined ? true : Boolean(row.is_student_visible),
+        paperOrigin: row.paper_origin ? String(row.paper_origin) : null,
       };
     },
 

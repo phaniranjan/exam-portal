@@ -23,6 +23,7 @@ import type {
   EvaluatedAttemptReview,
   EvaluatedQuestionReview,
 } from '@/src/application/dto/exam';
+import { StudentAuthForbiddenError } from '@/src/application/services/studentAuthService';
 
 export class PaperNotFoundError extends Error {
   constructor(message: string) {
@@ -73,7 +74,10 @@ export interface StoredPaperRecord {
   title: string;
   durationMinutes: number;
   totalMarks: number;
+  targetClass?: number | null;
   isPublished: boolean;
+  isStudentVisible?: boolean;
+  paperOrigin?: string | null;
 }
 
 export interface StoredAttemptRecord {
@@ -202,7 +206,10 @@ export interface AttemptSubmissionDependencies {
 
 export interface StartOrResumeAttemptInput {
   actorUserId: string;
+  actorTargetClass?: 6 | 9 | null;
   paperIdentifier: string;
+  intent?: 'start' | 'resume';
+  expectedAttemptId?: string;
 }
 
 export interface StartedAttemptResponse {
@@ -317,15 +324,33 @@ export class AttemptSubmissionService {
   ): Promise<StartedAttemptResponse> {
     const actorUserId = input.actorUserId?.trim();
     const paperIdentifier = input.paperIdentifier?.trim();
+    const intent = input.intent;
+    const expectedAttemptId = input.expectedAttemptId?.trim() || undefined;
+
     if (!actorUserId || !paperIdentifier) {
       throw new InvalidSubmissionInputError(
         'actorUserId and paperIdentifier are required.'
       );
     }
+    if (intent !== undefined && intent !== 'start' && intent !== 'resume') {
+      throw new InvalidSubmissionInputError('intent must be "start" or "resume".');
+    }
 
     const paper = await this.repo.findPublishedPaperByIdentifier(paperIdentifier);
-    if (!paper || !paper.isPublished) {
+    if (!paper || !paper.isPublished || paper.isStudentVisible === false) {
       throw new PaperNotFoundError(`Published paper "${paperIdentifier}" was not found.`);
+    }
+
+    if (
+      input.actorTargetClass !== undefined &&
+      input.actorTargetClass !== null &&
+      paper.targetClass !== undefined &&
+      paper.targetClass !== null &&
+      paper.targetClass !== input.actorTargetClass
+    ) {
+      throw new StudentAuthForbiddenError(
+        `Students registered for Class ${input.actorTargetClass} cannot access Class ${paper.targetClass} examinations.`
+      );
     }
 
     const currentNow = this.now();
@@ -347,34 +372,73 @@ export class AttemptSubmissionService {
             responses: existing.responses,
             paletteStatus: existing.paletteStatus,
           });
+          if (intent === 'resume') {
+            throw new AttemptExpiredError(
+              'Your previous mock attempt reached its server deadline and has been finalized.'
+            );
+          }
+        } else if (intent === 'resume' && expectedAttemptId && existing.id !== expectedAttemptId) {
+          throw new AttemptExpiredError(
+            'The requested mock attempt is no longer active and cannot be resumed.'
+          );
         }
       }
+    } else if (intent === 'resume') {
+      throw new AttemptExpiredError(
+        'No active mock attempt is available to resume; it may have expired or already been submitted.'
+      );
     }
 
-    const attemptId = this.generateId();
-    const sessionToken = this.generateId();
-    const created = createAttempt({
-      attemptId,
-      userId: actorUserId,
-      paperVersionId: paper.id,
-      durationMinutes: paper.durationMinutes,
-      createdAt: currentNow,
-    });
-    const started = startAttempt({
-      attempt: created,
-      actorUserId,
-      activeSessionToken: sessionToken,
-      startedAt: currentNow,
-    });
+    const invokeStartOrResumeTx = async () => {
+      const attemptId = this.generateId();
+      const sessionToken = this.generateId();
+      const created = createAttempt({
+        attemptId,
+        userId: actorUserId,
+        paperVersionId: paper.id,
+        durationMinutes: paper.durationMinutes,
+        createdAt: this.now(),
+      });
+      const started = startAttempt({
+        attempt: created,
+        actorUserId,
+        activeSessionToken: sessionToken,
+        startedAt: this.now(),
+      });
 
-    const txResult = await this.repo.startOrResumeAttemptTx({
-      userId: actorUserId,
-      paperId: paper.id,
-      paperIdentifier,
-      attemptId: started.attempt.id,
-      activeSessionToken: started.attempt.activeSessionToken!,
-      durationMinutes: paper.durationMinutes,
-    });
+      return this.repo.startOrResumeAttemptTx({
+        userId: actorUserId,
+        paperId: paper.id,
+        paperIdentifier,
+        attemptId: started.attempt.id,
+        activeSessionToken: started.attempt.activeSessionToken!,
+        durationMinutes: paper.durationMinutes,
+      });
+    };
+
+    let txResult = await invokeStartOrResumeTx();
+
+    // Guard against expiry occurring while waiting on advisory lock inside startOrResumeAttemptTx
+    if (
+      txResult.resumed &&
+      txResult.attempt.expiresAt &&
+      this.now().getTime() >= Date.parse(txResult.attempt.expiresAt)
+    ) {
+      await this.submitAndEvaluateAttempt({
+        attemptId: txResult.attempt.id,
+        actorUserId,
+        sessionToken: txResult.attempt.activeSessionToken ?? undefined,
+        idempotencyKey: `auto-expiry-${txResult.attempt.id}`,
+        responses: txResult.attempt.responses,
+        paletteStatus: txResult.attempt.paletteStatus,
+      });
+      if (intent === 'resume') {
+        throw new AttemptExpiredError(
+          'Your previous mock attempt reached its server deadline and has been finalized.'
+        );
+      }
+      txResult = await invokeStartOrResumeTx();
+    }
 
     return {
       attemptId: txResult.attempt.id,

@@ -69,3 +69,22 @@ export interface StudentMocksListDto {
   readonly summary: StudentMockListSummaryDto;
   readonly mocks: readonly StudentMockListItemDto[];
 }
+
+export interface StudentMockInstructionsDto {
+  readonly durationMinutes: number;
+  readonly questionCount: number;
+  readonly totalMarks: number;
+  readonly sections: readonly string[];
+  readonly languageCode: StudentMockLanguageCode;
+  readonly shuffleQuestions: boolean;
+  readonly shuffleOptions: boolean;
+  readonly negativeMarkingEnabled: boolean;
+  readonly rules: readonly string[];
+}
+
+export interface StudentMockDetailDto {
+  readonly serverTime: string;
+  readonly profile: StudentDashboardProfileDto;
+  readonly mock: StudentMockListItemDto;
+  readonly instructions: StudentMockInstructionsDto;
+}

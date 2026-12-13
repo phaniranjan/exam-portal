@@ -2,6 +2,7 @@ import type { StudentPrincipalDto } from '@/src/application/dto/studentAuth';
 import type {
   StudentMockActiveAttemptSummaryDto,
   StudentMockAttemptState,
+  StudentMockDetailDto,
   StudentMockLanguageCode,
   StudentMockLatestResultSummaryDto,
   StudentMockListItemDto,
@@ -13,6 +14,13 @@ export class InvalidStudentMockFilterError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'InvalidStudentMockFilterError';
+  }
+}
+
+export class PublishedMockNotFoundError extends Error {
+  constructor(message = 'Published mock test was not found or is no longer visible.') {
+    super(message);
+    this.name = 'PublishedMockNotFoundError';
   }
 }
 
@@ -152,6 +160,138 @@ export function isPublishedGeneratedMockEligibleForStudent(
   return mock.targetClass === effectiveTargetClass;
 }
 
+function assertActiveStudentPrincipal(student: StudentPrincipalDto): void {
+  if (student.accountType !== 'student' || !student.roles.includes('student')) {
+    throw new StudentAuthForbiddenError('Student role assignment is required.');
+  }
+  if (student.accountStatus !== 'active') {
+    throw new StudentAuthForbiddenError(
+      `Student account is not active (status: "${student.accountStatus}").`
+    );
+  }
+}
+
+function hydrateStudentMockItem(params: {
+  readonly mock: PublishedGeneratedMockRecord;
+  readonly paperAttempts: readonly StudentMockAttemptSummaryRecord[];
+  readonly evalByAttemptId: ReadonlyMap<string, StudentMockEvaluationSummaryRecord>;
+  readonly nowMs: number;
+}): StudentMockListItemDto {
+  const { mock, paperAttempts, evalByAttemptId, nowMs } = params;
+
+  // Unexpired IN_PROGRESS attempt (server clock, zero grace period: now >= expiresAt is expired)
+  let activeAttempt: StudentMockActiveAttemptSummaryDto | null = null;
+  const sortedInProgress = paperAttempts
+    .filter((a) => a.status === 'IN_PROGRESS')
+    .sort((a, b) => Date.parse(b.startedAt ?? '') - Date.parse(a.startedAt ?? ''));
+
+  for (const att of sortedInProgress) {
+    const expiresMs = att.expiresAt ? Date.parse(att.expiresAt) : Number.NaN;
+    if (!Number.isFinite(expiresMs) || nowMs >= expiresMs || !att.startedAt || !att.expiresAt) {
+      continue;
+    }
+    const remainingSeconds = Math.max(0, Math.floor((expiresMs - nowMs) / 1000));
+    const answeredCount = Object.values(att.responses).filter(
+      (val) => typeof val === 'string' && val.trim().length > 0
+    ).length;
+    activeAttempt = {
+      attemptId: att.id,
+      startedAt: att.startedAt,
+      expiresAt: att.expiresAt,
+      remainingSeconds,
+      answeredCount,
+      lastSyncVersion: att.lastSyncVersion,
+    };
+    break;
+  }
+
+  const evaluatedPairs = paperAttempts
+    .filter((a) => a.status === 'EVALUATED')
+    .map((att) => ({
+      attempt: att,
+      evaluation: evalByAttemptId.get(att.id) ?? null,
+    }))
+    .filter(
+      (
+        pair
+      ): pair is {
+        attempt: StudentMockAttemptSummaryRecord;
+        evaluation: StudentMockEvaluationSummaryRecord;
+      } => pair.evaluation !== null
+    )
+    .sort(
+      (a, b) =>
+        Date.parse(b.attempt.submittedAt ?? b.evaluation.evaluatedAt) -
+        Date.parse(a.attempt.submittedAt ?? a.evaluation.evaluatedAt)
+    );
+
+  const completedAttemptCount = evaluatedPairs.length;
+  const latestPair = evaluatedPairs[0] ?? null;
+  const latestResult: StudentMockLatestResultSummaryDto | null = latestPair
+    ? {
+        attemptId: latestPair.attempt.id,
+        evaluationId: latestPair.evaluation.id,
+        totalScore: latestPair.evaluation.totalScore,
+        maxScore: latestPair.evaluation.maxScore,
+        percentage: latestPair.evaluation.percentage,
+        accuracy: latestPair.evaluation.accuracy,
+        submittedAt: latestPair.attempt.submittedAt ?? latestPair.evaluation.evaluatedAt,
+        evaluatedAt: latestPair.evaluation.evaluatedAt,
+      }
+    : null;
+
+  const bestPercentage =
+    evaluatedPairs.length > 0
+      ? Math.max(...evaluatedPairs.map((pair) => pair.evaluation.percentage))
+      : null;
+
+  const attemptState: StudentMockAttemptState = activeAttempt
+    ? 'in_progress'
+    : completedAttemptCount > 0
+      ? 'completed'
+      : 'not_started';
+
+  return {
+    id: mock.id,
+    examId: mock.examId,
+    examSlug: mock.examSlug,
+    examName: mock.examName,
+    title: mock.title,
+    year: mock.year,
+    targetClass: mock.targetClass,
+    durationMinutes: mock.durationMinutes,
+    totalMarks: mock.totalMarks,
+    sections: [...mock.sections],
+    questionCount: mock.questionCount,
+    languageCode: mock.languageCode,
+    shuffleQuestions: mock.shuffleQuestions,
+    shuffleOptions: mock.shuffleOptions,
+    negativeMarkingEnabled: mock.negativeMarkingEnabled,
+    publishedAt: mock.publishedAt,
+    attemptState,
+    activeAttempt,
+    completedAttemptCount,
+    latestResult,
+    bestPercentage,
+  };
+}
+
+function buildInstructionsRules(mock: PublishedGeneratedMockRecord): readonly string[] {
+  const rules: string[] = [
+    `This mock contains ${mock.questionCount} questions for ${mock.totalMarks} total marks across ${mock.durationMinutes} minutes.`,
+    'The server timer starts immediately when you confirm and begin the mock.',
+    'There is zero grace period: your last server-saved answers auto-submit when time expires.',
+    mock.negativeMarkingEnabled
+      ? 'Negative marking applies for incorrect responses according to question-level marks.'
+      : 'There is no negative marking for wrong or skipped answers in this mock.',
+    mock.shuffleQuestions || mock.shuffleOptions
+      ? 'Question and/or option order is frozen per attempt on the server so refreshing preserves your exact layout.'
+      : 'Questions and options remain in fixed order for the duration of your attempt.',
+    'Only one active exam session tab is permitted at a time; your latest server-acknowledged answers stay protected.',
+  ];
+  return rules;
+}
+
 export class StudentMocksService {
   constructor(
     private readonly repo: StudentMocksRepository,
@@ -164,15 +304,7 @@ export class StudentMocksService {
     readonly filters?: StudentMockListFilters;
   }): Promise<StudentMocksListDto> {
     const { student } = input;
-
-    if (student.accountType !== 'student' || !student.roles.includes('student')) {
-      throw new StudentAuthForbiddenError('Student role assignment is required.');
-    }
-    if (student.accountStatus !== 'active') {
-      throw new StudentAuthForbiddenError(
-        `Student account is not active (status: "${student.accountStatus}").`
-      );
-    }
+    assertActiveStudentPrincipal(student);
 
     const filters = validateFilters(input.filters, student.targetClass);
     const nowIso = this.nowProvider();
@@ -215,107 +347,18 @@ export class StudentMocksService {
     let notStartedCount = 0;
 
     const hydratedItems: StudentMockListItemDto[] = classEligibleMocks.map((mock) => {
-      const paperAttempts = attemptsByPaperId.get(mock.id) ?? [];
+      const item = hydrateStudentMockItem({
+        mock,
+        paperAttempts: attemptsByPaperId.get(mock.id) ?? [],
+        evalByAttemptId,
+        nowMs,
+      });
 
-      // Unexpired IN_PROGRESS attempt (server clock, zero grace period: now >= expiresAt is expired)
-      let activeAttempt: StudentMockActiveAttemptSummaryDto | null = null;
-      const sortedInProgress = paperAttempts
-        .filter((a) => a.status === 'IN_PROGRESS')
-        .sort((a, b) => Date.parse(b.startedAt ?? '') - Date.parse(a.startedAt ?? ''));
-
-      for (const att of sortedInProgress) {
-        const expiresMs = att.expiresAt ? Date.parse(att.expiresAt) : Number.NaN;
-        if (!Number.isFinite(expiresMs) || nowMs >= expiresMs || !att.startedAt || !att.expiresAt) {
-          continue;
-        }
-        const remainingSeconds = Math.max(0, Math.floor((expiresMs - nowMs) / 1000));
-        const answeredCount = Object.values(att.responses).filter(
-          (val) => typeof val === 'string' && val.trim().length > 0
-        ).length;
-        activeAttempt = {
-          attemptId: att.id,
-          startedAt: att.startedAt,
-          expiresAt: att.expiresAt,
-          remainingSeconds,
-          answeredCount,
-          lastSyncVersion: att.lastSyncVersion,
-        };
-        break;
-      }
-
-      const evaluatedPairs = paperAttempts
-        .filter((a) => a.status === 'EVALUATED')
-        .map((att) => ({
-          attempt: att,
-          evaluation: evalByAttemptId.get(att.id) ?? null,
-        }))
-        .filter(
-          (
-            pair
-          ): pair is {
-            attempt: StudentMockAttemptSummaryRecord;
-            evaluation: StudentMockEvaluationSummaryRecord;
-          } => pair.evaluation !== null
-        )
-        .sort(
-          (a, b) =>
-            Date.parse(b.attempt.submittedAt ?? b.evaluation.evaluatedAt) -
-            Date.parse(a.attempt.submittedAt ?? a.evaluation.evaluatedAt)
-        );
-
-      const completedAttemptCount = evaluatedPairs.length;
-      const latestPair = evaluatedPairs[0] ?? null;
-      const latestResult: StudentMockLatestResultSummaryDto | null = latestPair
-        ? {
-            attemptId: latestPair.attempt.id,
-            evaluationId: latestPair.evaluation.id,
-            totalScore: latestPair.evaluation.totalScore,
-            maxScore: latestPair.evaluation.maxScore,
-            percentage: latestPair.evaluation.percentage,
-            accuracy: latestPair.evaluation.accuracy,
-            submittedAt: latestPair.attempt.submittedAt ?? latestPair.evaluation.evaluatedAt,
-            evaluatedAt: latestPair.evaluation.evaluatedAt,
-          }
-        : null;
-
-      const bestPercentage =
-        evaluatedPairs.length > 0
-          ? Math.max(...evaluatedPairs.map((pair) => pair.evaluation.percentage))
-          : null;
-
-      const attemptState: StudentMockAttemptState = activeAttempt
-        ? 'in_progress'
-        : completedAttemptCount > 0
-          ? 'completed'
-          : 'not_started';
-
-      if (attemptState === 'in_progress') inProgressCount += 1;
-      else if (attemptState === 'completed') completedCount += 1;
+      if (item.attemptState === 'in_progress') inProgressCount += 1;
+      else if (item.attemptState === 'completed') completedCount += 1;
       else notStartedCount += 1;
 
-      return {
-        id: mock.id,
-        examId: mock.examId,
-        examSlug: mock.examSlug,
-        examName: mock.examName,
-        title: mock.title,
-        year: mock.year,
-        targetClass: mock.targetClass,
-        durationMinutes: mock.durationMinutes,
-        totalMarks: mock.totalMarks,
-        sections: [...mock.sections],
-        questionCount: mock.questionCount,
-        languageCode: mock.languageCode,
-        shuffleQuestions: mock.shuffleQuestions,
-        shuffleOptions: mock.shuffleOptions,
-        negativeMarkingEnabled: mock.negativeMarkingEnabled,
-        publishedAt: mock.publishedAt,
-        attemptState,
-        activeAttempt,
-        completedAttemptCount,
-        latestResult,
-        bestPercentage,
-      };
+      return item;
     });
 
     const filteredMocks = hydratedItems.filter((item) => {
@@ -356,6 +399,91 @@ export class StudentMocksService {
         notStartedCount,
       },
       mocks: filteredMocks,
+    };
+  }
+
+  async getMockDetail(input: {
+    readonly paperId: string;
+    readonly expiresAt: string;
+    readonly student: StudentPrincipalDto;
+  }): Promise<StudentMockDetailDto> {
+    const { student } = input;
+    assertActiveStudentPrincipal(student);
+
+    const paperId = input.paperId?.trim() ?? '';
+    if (!paperId) {
+      throw new InvalidStudentMockFilterError('paperId is required.');
+    }
+
+    const nowIso = this.nowProvider();
+    const nowMs = Date.parse(nowIso);
+    const catalog = await this.repo.listPublishedGeneratedMocks();
+
+    const matched = catalog.find(
+      (mock) =>
+        mock.id === paperId &&
+        mock.paperOrigin === 'GENERATED_MOCK' &&
+        mock.isPublished &&
+        mock.isStudentVisible &&
+        mock.questionCount > 0
+    );
+
+    if (!matched) {
+      throw new PublishedMockNotFoundError(
+        `Mock test "${paperId}" was not found or is no longer visible.`
+      );
+    }
+
+    if (student.targetClass !== null && matched.targetClass !== student.targetClass) {
+      throw new StudentAuthForbiddenError(
+        `Students registered for Class ${student.targetClass} cannot access Class ${matched.targetClass} mocks.`
+      );
+    }
+
+    const ownedAttempts = (
+      await this.repo.listStudentAttemptsForPapers(student.id, [matched.id])
+    ).filter((attempt) => attempt.userId === student.id);
+
+    const evaluatedAttemptIds = ownedAttempts
+      .filter((attempt) => attempt.status === 'EVALUATED')
+      .map((attempt) => attempt.id);
+    const currentEvaluations =
+      evaluatedAttemptIds.length > 0
+        ? await this.repo.listCurrentEvaluationsForAttempts(evaluatedAttemptIds, student.id)
+        : [];
+    const evalByAttemptId = new Map<string, StudentMockEvaluationSummaryRecord>(
+      currentEvaluations.map((ev) => [ev.attemptId, ev])
+    );
+
+    const hydrated = hydrateStudentMockItem({
+      mock: matched,
+      paperAttempts: ownedAttempts,
+      evalByAttemptId,
+      nowMs,
+    });
+
+    return {
+      serverTime: nowIso,
+      profile: {
+        id: student.id,
+        displayName: student.displayName,
+        targetClass: student.targetClass,
+        accountStatus: student.accountStatus,
+        sessionStatus: 'active',
+        sessionExpiresAt: input.expiresAt,
+      },
+      mock: hydrated,
+      instructions: {
+        durationMinutes: matched.durationMinutes,
+        questionCount: matched.questionCount,
+        totalMarks: matched.totalMarks,
+        sections: [...matched.sections],
+        languageCode: matched.languageCode,
+        shuffleQuestions: matched.shuffleQuestions,
+        shuffleOptions: matched.shuffleOptions,
+        negativeMarkingEnabled: matched.negativeMarkingEnabled,
+        rules: buildInstructionsRules(matched),
+      },
     };
   }
 }
