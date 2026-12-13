@@ -40,7 +40,11 @@ describe('Phase 3.3.3.1 migration 019 learning priorities RPCs & rollback', () =
     );
     expect(sql).toMatch(/lifecycle_status = 'published'/i);
     expect(sql).toMatch(/is_mock_eligible = true/i);
+    expect(sql).toMatch(/JOIN\s+public\.question_answer_keys\s+qak/i);
     expect(sql).toMatch(/qak\.is_current = true/i);
+    expect(sql).not.toMatch(/DISTINCT ON\s*\(\s*qv\.question_id\s*\)/i);
+    expect(sql).not.toMatch(/regexp_replace\s*\(\s*btrim\s*\(\s*q\.section\s*\)/i);
+    expect(sql).toMatch(/idx_test_paper_questions_paper_subj/i);
     expect(sql).not.toMatch(/\bcorrect_option\b|\bexplanation\b|\bquestion_text\b/i);
 
     expect(rollbackSql).toMatch(

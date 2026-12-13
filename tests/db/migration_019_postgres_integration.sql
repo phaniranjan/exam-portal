@@ -40,6 +40,20 @@ DECLARE
   v_q_unattributed_ak_id UUID := 'd0190000-0000-0000-0000-000000000052';
   v_q_moved_v1 public.question_versions%ROWTYPE;
   v_q_moved_v2 public.question_versions%ROWTYPE;
+  v_q_draft_newer_v1 public.question_versions%ROWTYPE;
+  v_q_draft_newer_v2 public.question_versions%ROWTYPE;
+  v_hist_legacy_id UUID := 'b0190000-0000-0000-0000-000000000010';
+  v_q_leg_valid_id UUID := 'd0190000-0000-0000-0000-000000000060';
+  v_q_leg_valid_qv UUID := 'd0190000-0000-0000-0000-000000000061';
+  v_q_leg_valid_ak UUID := 'd0190000-0000-0000-0000-000000000062';
+  v_q_leg_ambig_id UUID := 'd0190000-0000-0000-0000-000000000070';
+  v_q_leg_ambig_qv UUID := 'd0190000-0000-0000-0000-000000000071';
+  v_q_leg_ambig_ak UUID := 'd0190000-0000-0000-0000-000000000072';
+  v_q_leg_missing_id UUID := 'd0190000-0000-0000-0000-000000000080';
+  v_q_leg_missing_qv UUID := 'd0190000-0000-0000-0000-000000000081';
+  v_q_leg_missing_ak UUID := 'd0190000-0000-0000-0000-000000000082';
+  v_q_leg_multi_v1 public.question_versions%ROWTYPE;
+  v_q_leg_multi_v2 public.question_versions%ROWTYPE;
   v_ak_seen_id UUID;
   v_bp public.mock_test_blueprints%ROWTYPE;
   v_gen_json JSONB;
@@ -210,6 +224,82 @@ BEGIN
     PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_moved_v2.id, 'in_review', 'approve', v_rev_id, 'reviewer', NULL);
     PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_moved_v2.id, 'approved', 'publish', v_rev_id, 'reviewer', NULL);
 
+    -- Older published current v1 (English 019) with newer DRAFT v2 (trying Math 019): must keep attributing ONLY to current published v1 (English 019)!
+    SELECT * INTO v_q_draft_newer_v1 FROM public.admin_author_create_question_tx(
+      v_cm_id, 'content_manager', v_aissee_id, 6, v_subj_eng_id, v_sec_eng_id,
+      'Vocab', 'easy', '019 Current v1 Eng + Draft v2', '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 'A', 3, 0, NULL, NULL, 2026
+    );
+    PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_draft_newer_v1.id, 'draft', 'submit_for_review', v_cm_id, 'content_manager', NULL);
+    PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_draft_newer_v1.id, 'in_review', 'approve', v_rev_id, 'reviewer', NULL);
+    PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_draft_newer_v1.id, 'approved', 'publish', v_rev_id, 'reviewer', NULL);
+
+    SELECT * INTO v_q_draft_newer_v2 FROM public.admin_author_create_question_version_tx(
+      v_cm_id, 'content_manager', v_q_draft_newer_v1.question_id, v_q_draft_newer_v1.id, 1,
+      v_aissee_id, 6, v_subj_math_id, v_sec_math_id,
+      'DraftMoved', 'easy', '019 Draft v2 Math', '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 'D', 3, 0, NULL, NULL, 2026
+    );
+
+    -- Finding 2 Legacy Historical Paper fixtures (has_tpq = false):
+    -- Mix 4 questions on the same published historical paper:
+    --   Q_valid   : SEED_IMPORT v1 with authoritative subject_id = v_subj_math_id (SHOULD count = 1)
+    --   Q_ambig   : Legacy question whose q.section matches slug 'mathematics-019' by string, BUT has NULL subject_id & NULL section_id (MUST NOT count!)
+    --   Q_missing : Legacy question with section 'Unknown Legacy Part' and NULL subject_id & NULL section_id (MUST NOT count!)
+    --   Q_multi   : Multi-version legacy question (v1 Math 019, v2 English 019) linked to public.questions without tpq pin (MUST NOT inflate Math OR English!)
+    INSERT INTO public.test_papers (
+      id, exam_id, title, year, paper_set_code, target_class, duration_minutes, total_marks, sections,
+      is_published, is_student_visible, paper_origin, lifecycle_status,
+      official_source, origin_provenance_type, prepared_by, approved_by, approved_at, published_at
+    )
+    VALUES (
+      v_hist_legacy_id, v_aissee_id, 'AISSEE 019 Mixed Legacy Paper', 2022, 'SET-019-L', 6, 150, 12,
+      ARRAY['Mathematics 019', 'Unknown Legacy Part'], true, true, 'HISTORICAL_OFFICIAL', 'published',
+      'Official 019 Legacy Archive', 'ADMIN_CURATED', v_cm_id, v_rev_id, now(), now()
+    );
+
+    INSERT INTO public.questions (id, paper_id, section, question_number, question_text, options, correct_option, marks, negative_marks)
+    VALUES
+      (v_q_leg_valid_id, v_hist_legacy_id, 'Mathematics 019', 1, '019 Leg Valid Math Q', '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, NULL, 3, 0),
+      (v_q_leg_ambig_id, v_hist_legacy_id, 'Mathematics 019', 2, '019 Leg Ambiguous Slug Q', '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, NULL, 3, 0),
+      (v_q_leg_missing_id, v_hist_legacy_id, 'Unknown Legacy Part', 3, '019 Leg Missing Prov Q', '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, NULL, 3, 0);
+
+    INSERT INTO public.question_versions (
+      id, question_id, version_number, exam_id, target_class, subject_id, section_id, section_name,
+      difficulty, question_type, origin_source, lifecycle_status, question_text, options, origin_year, published_at
+    )
+    VALUES
+      (v_q_leg_valid_qv, v_q_leg_valid_id, 1, v_aissee_id, 6, v_subj_math_id, v_sec_math_id, 'Mathematics 019', 'easy', 'single_choice', 'SEED_IMPORT', 'published', '019 Leg Valid Math Q', '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 2022, now()),
+      (v_q_leg_ambig_qv, v_q_leg_ambig_id, 1, v_aissee_id, 6, NULL, NULL, 'Mathematics 019', 'easy', 'single_choice', 'SEED_IMPORT', 'published', '019 Leg Ambiguous Slug Q', '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 2022, now()),
+      (v_q_leg_missing_qv, v_q_leg_missing_id, 1, v_aissee_id, 6, NULL, NULL, 'Unknown Legacy Part', 'easy', 'single_choice', 'SEED_IMPORT', 'published', '019 Leg Missing Prov Q', '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 2022, now());
+
+    INSERT INTO public.question_answer_keys (
+      id, question_id, question_version_id, revision_number, is_current, correct_option, marks, negative_marks
+    )
+    VALUES
+      (v_q_leg_valid_ak, v_q_leg_valid_id, v_q_leg_valid_qv, 1, true, 'A', 3, 0),
+      (v_q_leg_ambig_ak, v_q_leg_ambig_id, v_q_leg_ambig_qv, 1, true, 'B', 3, 0),
+      (v_q_leg_missing_ak, v_q_leg_missing_id, v_q_leg_missing_qv, 1, true, 'C', 3, 0);
+
+    SELECT * INTO v_q_leg_multi_v1 FROM public.admin_author_create_question_tx(
+      v_cm_id, 'content_manager', v_aissee_id, 6, v_subj_math_id, v_sec_math_id,
+      'LegacyMulti1', 'easy', '019 Leg Multi v1 Math', '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 'A', 3, 0, NULL, NULL, 2022
+    );
+    PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_leg_multi_v1.id, 'draft', 'submit_for_review', v_cm_id, 'content_manager', NULL);
+    PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_leg_multi_v1.id, 'in_review', 'approve', v_rev_id, 'reviewer', NULL);
+    PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_leg_multi_v1.id, 'approved', 'publish', v_rev_id, 'reviewer', NULL);
+
+    SELECT * INTO v_q_leg_multi_v2 FROM public.admin_author_create_question_version_tx(
+      v_cm_id, 'content_manager', v_q_leg_multi_v1.question_id, v_q_leg_multi_v1.id, 1,
+      v_aissee_id, 6, v_subj_eng_id, v_sec_eng_id,
+      'LegacyMulti2', 'easy', '019 Leg Multi v2 Eng', '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 'B', 3, 0, NULL, NULL, 2022
+    );
+    PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_leg_multi_v2.id, 'draft', 'submit_for_review', v_cm_id, 'content_manager', NULL);
+    PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_leg_multi_v2.id, 'in_review', 'approve', v_rev_id, 'reviewer', NULL);
+    PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q_leg_multi_v2.id, 'approved', 'publish', v_rev_id, 'reviewer', NULL);
+
+    UPDATE public.questions
+    SET paper_id = v_hist_legacy_id, question_number = 4
+    WHERE id = v_q_leg_multi_v1.question_id;
+
     -- Create visible mock + hidden mock containing v_q_pub_fresh
     v_bp := public.admin_upsert_mock_blueprint_tx(
       v_cm_id, 'content_manager', NULL, v_aissee_id, 6,
@@ -270,19 +360,22 @@ BEGIN
     )
     VALUES (v_ev_a, v_q_pub_seen.question_id, v_q_pub_seen.id, v_ak_seen_id, 1, 'B', 'correct', true, 3, 3);
 
-    -- 2. Verify Stu A counts for Math 019 (eligible = 2, fresh = 1) & English 019 (eligible = 1, fresh = 1)
+    -- 2. Verify Stu A counts for Math 019:
+    --    v_q_pub_fresh (fresh) + v_q_pub_seen (seen) + v_q_leg_valid_id (fresh SEED_IMPORT Math) = 3 eligible, 2 fresh!
+    --    Excludes draft/rejected/retired/non_mock/unattributed/superseded_v1/newer_draft_v2/ambiguous_leg/missing_leg/multi_version_leg!
     SELECT * INTO v_row
     FROM public.get_student_learning_plan_subject_context(v_stu_a, 'aissee', 6)
     WHERE subject_id = v_subj_math_id;
-    IF v_row.eligible_published_questions_count <> 2 OR v_row.fresh_questions_count <> 1 THEN
+    IF v_row.eligible_published_questions_count <> 3 OR v_row.fresh_questions_count <> 2 THEN
       RAISE EXCEPTION 'Unexpected Math 019 counts for Stu A: %', row_to_json(v_row);
     END IF;
 
+    -- English 019: v_q_moved_v2 (superseded v1 Math -> v2 current English) + v_q_draft_newer_v1 (v1 current English + v2 draft Math) + v_q_leg_multi_v2 (published current English v2) = 3 eligible, 3 fresh
     SELECT * INTO v_row
     FROM public.get_student_learning_plan_subject_context(v_stu_a, 'aissee', 6)
     WHERE subject_id = v_subj_eng_id;
-    IF v_row.eligible_published_questions_count <> 1 OR v_row.fresh_questions_count <> 1 THEN
-      RAISE EXCEPTION 'Unexpected English 019 counts for Stu A (moved v2 check): %', row_to_json(v_row);
+    IF v_row.eligible_published_questions_count <> 3 OR v_row.fresh_questions_count <> 3 THEN
+      RAISE EXCEPTION 'Unexpected English 019 counts for Stu A (current-version checks): %', row_to_json(v_row);
     END IF;
 
     -- Inactive and Class 9 subjects must be excluded
@@ -293,11 +386,11 @@ BEGIN
       RAISE EXCEPTION 'Inactive or Class 9 subject leaked into Class 6 learning plan context';
     END IF;
 
-    -- 3. Verify Stu B freshness isolation (fresh = 2 for Math 019!)
+    -- 3. Verify Stu B freshness isolation (fresh = 3 for Math 019!)
     SELECT * INTO v_row
     FROM public.get_student_learning_plan_subject_context(v_stu_b, 'aissee', 6)
     WHERE subject_id = v_subj_math_id;
-    IF v_row.eligible_published_questions_count <> 2 OR v_row.fresh_questions_count <> 2 THEN
+    IF v_row.eligible_published_questions_count <> 3 OR v_row.fresh_questions_count <> 3 THEN
       RAISE EXCEPTION 'Unexpected Math 019 counts for Stu B: %', row_to_json(v_row);
     END IF;
 
@@ -321,6 +414,23 @@ BEGIN
     WHERE paper_id = v_mock_hidden_id;
     IF v_cnt <> 0 THEN
       RAISE EXCEPTION 'Hidden mock paper leaked into learning plan paper actions';
+    END IF;
+
+    -- Finding 2: Mixed legacy historical paper must credit ONLY the 1 authoritative SEED_IMPORT Math question
+    -- and MUST NOT inflate Math count with ambiguous slug-matching Q_ambig or multi-version Q_multi,
+    -- and MUST NOT credit English 019 with multi-version Q_multi or missing-provenance Q_missing.
+    SELECT * INTO v_row
+    FROM public.list_learning_plan_paper_actions('aissee', 6)
+    WHERE paper_id = v_hist_legacy_id AND subject_id = v_subj_math_id;
+    IF NOT FOUND OR v_row.subject_question_count <> 1 THEN
+      RAISE EXCEPTION 'Expected mixed legacy paper Math subject_question_count = 1 (uninflated), got %', row_to_json(v_row);
+    END IF;
+
+    SELECT COUNT(*) INTO v_cnt
+    FROM public.list_learning_plan_paper_actions('aissee', 6)
+    WHERE paper_id = v_hist_legacy_id AND subject_id <> v_subj_math_id;
+    IF v_cnt <> 0 THEN
+      RAISE EXCEPTION 'Untrusted multi-version or unattributed legacy questions leaked into paper actions';
     END IF;
 
     -- 6. Role isolation checks

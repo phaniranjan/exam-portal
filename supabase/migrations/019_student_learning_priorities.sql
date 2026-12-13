@@ -85,11 +85,18 @@ BEGIN
       AND s.target_class = p_target_class
       AND s.is_active = true
   ),
+  -- Joins directly on the unique active current answer key (uq_question_answer_keys_current
+  -- enforces at most one is_current = true key/version per logical question_id), matching the
+  -- authoritative current-version semantics used by mock generation.
   eligible_questions AS (
-    SELECT DISTINCT ON (qv.question_id)
+    SELECT
       qv.question_id,
       COALESCE(qv.subject_id, es.subject_id) AS resolved_subject_id
     FROM public.question_versions qv
+    JOIN public.question_answer_keys qak
+      ON qak.question_version_id = qv.id
+     AND qak.question_id = qv.question_id
+     AND qak.is_current = true
     LEFT JOIN public.exam_sections es
       ON es.id = qv.section_id
      AND es.exam_id = qv.exam_id
@@ -98,14 +105,6 @@ BEGIN
       AND qv.target_class = p_target_class
       AND qv.lifecycle_status = 'published'
       AND qv.is_mock_eligible = true
-      AND EXISTS (
-        SELECT 1
-        FROM public.question_answer_keys qak
-        WHERE qak.question_version_id = qv.id
-          AND qak.question_id = qv.question_id
-          AND qak.is_current = true
-      )
-    ORDER BY qv.question_id, qv.version_number DESC
   ),
   attributed_eligible AS (
     SELECT
@@ -236,6 +235,9 @@ BEGIN
     WHERE vp.has_tpq = true
     GROUP BY vp.id, asubj.id
   ),
+  -- Legacy historical papers without test_paper_questions must still have authoritative
+  -- subject/section provenance via version 1 FKs (never inferred from q.section string slugs)
+  -- and must not span multiple conflicting versions.
   legacy_paper_subjects AS (
     SELECT
       vp.id AS paper_id,
@@ -243,22 +245,30 @@ BEGIN
       COUNT(DISTINCT q.id)::INT AS subject_question_count
     FROM visible_papers vp
     JOIN public.questions q ON q.paper_id = vp.id
-    LEFT JOIN public.question_versions qv_v1
+    JOIN public.question_versions qv_v1
       ON qv_v1.question_id = q.id
      AND qv_v1.version_number = 1
+     AND qv_v1.exam_id = v_exam.id
+     AND qv_v1.target_class = p_target_class
+     AND qv_v1.lifecycle_status = 'published'
     LEFT JOIN public.exam_sections es
       ON es.id = qv_v1.section_id
      AND es.exam_id = v_exam.id
      AND es.target_class = p_target_class
     JOIN active_subjects asubj
       ON asubj.id = COALESCE(qv_v1.subject_id, es.subject_id)
-      OR (
-        COALESCE(qv_v1.subject_id, es.subject_id) IS NULL
-        AND asubj.slug = lower(regexp_replace(btrim(q.section), '[^a-zA-Z0-9]+', '-', 'g'))
-      )
     WHERE vp.has_tpq = false
       AND (
-        qv_v1.origin_source = 'SEED_IMPORT'
+        (
+          qv_v1.origin_source = 'SEED_IMPORT'
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.question_versions qv_conf
+            WHERE qv_conf.question_id = q.id
+              AND qv_conf.version_number <> 1
+              AND qv_conf.subject_id IS DISTINCT FROM qv_v1.subject_id
+          )
+        )
         OR NOT EXISTS (
           SELECT 1
           FROM public.question_versions qv_other
