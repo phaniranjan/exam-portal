@@ -76,6 +76,8 @@ export async function GET(req: NextRequest) {
         { status: 400, headers: { 'Cache-Control': 'no-store' } }
       );
     }
-    return toStudentAuthErrorResponse(err);
+    const authResponse = toStudentAuthErrorResponse(err);
+    authResponse.headers.set('Cache-Control', 'no-store');
+    return authResponse;
   }
 }

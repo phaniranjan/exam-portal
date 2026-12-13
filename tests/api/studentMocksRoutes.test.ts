@@ -239,5 +239,24 @@ describe('Phase 3.2.1 GET /api/student/mocks route (TDD)', () => {
       })
     );
     expect(badFilterRes.status).toBe(400);
+    expect(badFilterRes.headers.get('Cache-Control')).toBe('no-store');
+  });
+
+  it('rejects expired sessions with 401 and no-store without returning stale mock data', async () => {
+    const { GET } = await import('@/app/api/student/mocks/route');
+
+    const activeSess = world.studentAuthService ? true : false;
+    expect(activeSess).toBe(true);
+
+    const expiredRes = await GET(
+      new NextRequest('http://localhost:3000/api/student/mocks', {
+        headers: { cookie: `${STUDENT_SESSION_COOKIE}=expired-or-unknown-token` },
+      })
+    );
+    expect(expiredRes.status).toBe(401);
+    expect(expiredRes.headers.get('Cache-Control')).toBe('no-store');
+    const json = await expiredRes.json();
+    expect(json.mocks).toBeUndefined();
+    expect(typeof json.error).toBe('string');
   });
 });

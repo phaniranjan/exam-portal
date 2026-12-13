@@ -214,4 +214,48 @@ test.describe('Phase 3.2.2 Student Mock Dashboard UI E2E & Accessibility', () =>
     const mobileAxe = await new AxeBuilder({ page }).analyze();
     expect(mobileAxe.violations).toEqual([]);
   });
+
+  test('clears stale mock data and transitions cleanly to login when session expires while /mocks is open', async ({
+    page,
+  }) => {
+    let sessionExpired = false;
+
+    await page.route('**/api/student/mocks**', async (route) => {
+      if (sessionExpired) {
+        await route.fulfill({
+          status: 401,
+          contentType: 'application/json',
+          headers: { 'Cache-Control': 'no-store' },
+          body: JSON.stringify({ error: 'Student authentication session has expired.' }),
+        });
+        return;
+      }
+
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { 'Cache-Control': 'no-store' },
+        body: JSON.stringify(BASE_PAYLOAD),
+      });
+    });
+
+    await page.goto('/mocks');
+    const tryAgainButton = page.getByRole('button', { name: /Try Again/i });
+    await tryAgainButton.waitFor({ state: 'visible', timeout: 5000 }).catch(() => null);
+    if (await tryAgainButton.isVisible()) {
+      await tryAgainButton.click();
+    }
+
+    await expect(page.getByText('AISSEE Class 6 Full Mock 1')).toBeVisible();
+
+    // Simulate server session expiration while /mocks remains open
+    sessionExpired = true;
+    await page.getByRole('button', { name: /Refresh mock tests/i }).click();
+
+    await expect(page.getByText('AISSEE Class 6 Full Mock 1')).toBeHidden();
+    await page.waitForURL('**/login?reason=session_expired');
+    await expect(
+      page.getByText('Your study session ended. Sign in again to continue.')
+    ).toBeVisible();
+  });
 });

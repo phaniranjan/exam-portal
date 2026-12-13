@@ -129,16 +129,20 @@ export default function StudentMocksClient({
 
       if (res.status === 401) {
         setData(null);
+        setKnownExams([]);
         setErrorState({
           kind: 'session_expired',
           message:
             'Your study session has ended. Please sign in again with your username and PIN.',
         });
+        router.replace('/login?reason=session_expired');
+        router.refresh();
         return;
       }
 
       if (res.status === 403) {
         setData(null);
+        setKnownExams([]);
         setErrorState({
           kind: 'forbidden',
           message:
@@ -176,7 +180,7 @@ export default function StudentMocksClient({
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [router]);
 
   const hasActiveTimers = useMemo(
     () => (data?.mocks ?? []).some((m) => m.attemptState === 'in_progress' && m.activeAttempt),
@@ -208,6 +212,27 @@ export default function StudentMocksClient({
       window.clearInterval(timer);
     };
   }, [hasActiveTimers, minRemainingSeconds, fetchMocks, filters]);
+
+  // Proactively re-validate when the student's server session expiration arrives while /mocks stays open
+  useEffect(() => {
+    const serverTime = data?.serverTime;
+    const sessionExpiresAt = data?.profile.sessionExpiresAt;
+    if (!serverTime || !sessionExpiresAt) return;
+
+    const serverMs = Date.parse(serverTime);
+    const expiryMs = Date.parse(sessionExpiresAt);
+    if (!Number.isFinite(serverMs) || !Number.isFinite(expiryMs)) return;
+
+    const remainingSessionMs = Math.max(0, expiryMs - serverMs);
+    const delayMs = Math.min(remainingSessionMs + 250, 2_147_483_647);
+    const sessionTimer = window.setTimeout(() => {
+      void fetchMocks(filters);
+    }, delayMs);
+
+    return () => {
+      window.clearTimeout(sessionTimer);
+    };
+  }, [data?.serverTime, data?.profile.sessionExpiresAt, fetchMocks, filters]);
 
   const handleLogout = async () => {
     setIsSigningOut(true);

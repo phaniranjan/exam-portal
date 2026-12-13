@@ -6,6 +6,7 @@ import type { StudentMocksListDto } from '@/src/application/dto/studentMocks';
 vi.mock('next/navigation', () => ({
   useRouter: () => ({
     push: vi.fn(),
+    replace: vi.fn(),
     refresh: vi.fn(),
   }),
 }));
