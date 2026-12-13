@@ -24,6 +24,12 @@ If a published question, diagram, or answer key is edited in place (as permitted
 1. **In-Place Updates on `questions`, `test_papers`, or `attempt_evaluations`:** Rejected because silent edits corrupt historical student reviews, score audit trails, and dispute resolution.
 2. **Deep-Copy All Questions Per Paper:** Rejected because reusing questions across mock tests/practice sets becomes impossible without duplicating data.
 
+## Phase 2.8 Implementation Note (`011_question_authoring_and_versioning.sql`)
+
+- Standalone Question-Bank items allocate a logical `public.questions` root (`paper_id = NULL`, `question_number = NULL`, `correct_option = NULL`) while every version lives in `public.question_versions` (`uq_question_versions_id_question`).
+- Protected answer keys in `public.question_answer_keys` bind 1-to-1 to exact versions via `(question_version_id, question_id) REFERENCES public.question_versions (id, question_id)` and `UNIQUE (question_version_id)`, track supersession via `superseded_at`, and stay `is_current = false` until approved and published.
+- New edits create immutable `version_number + 1` rows in `draft` under logical-question row locking (`FOR UPDATE`) and optimistic latest-version checks (`409 Conflict` / SQLSTATE `40001`).
+
 ## Consequences
 
 - **Positive:** Historical attempts and evaluations remain 100% reproducible; published paper payloads can be safely cached indefinitely by `paper_version_id`.
