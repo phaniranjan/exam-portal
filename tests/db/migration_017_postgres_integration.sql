@@ -192,7 +192,7 @@ BEGIN
     SELECT * INTO v_q1_v2 FROM public.admin_author_create_question_version_tx(
       v_cm_id, 'content_manager', v_q1.question_id, v_q1.id, 1,
       v_aissee_exam_id, 6, v_subj6_id, v_sec6_id,
-      'Numbers', 'hard', '017 Edited Stem v2',
+      'Numbers', 'difficult', '017 Edited Stem v2',
       '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 'D', 10, 5, 'New key v2', NULL, 2026
     );
     PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(v_q1_v2.id, 'draft', 'submit_for_review', v_cm_id, 'content_manager', NULL);
