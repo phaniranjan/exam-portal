@@ -125,6 +125,36 @@ jobs:
       - name: Audit production npm dependencies for high/critical advisories
         run: npm audit --omit=dev --audit-level=high
 
+      - name: Generate full supply-chain npm audit report (prod + devDependencies)
+        id: full-audit
+        continue-on-error: true
+        run: |
+          set +e
+          npm audit --json > npm-audit-full.json
+          audit_exit=$?
+          npm audit --audit-level=high > npm-audit-summary.txt
+          high_exit=$?
+          {
+            echo "### Nightly Full Dependency Audit (Prod + Dev Toolchain)"
+            echo "- Full audit exit code (\`--audit-level=high\`): \`$high_exit\`"
+            echo "- Production dependencies (\`--omit=dev --audit-level=high\`) passed blocking check above."
+            echo '```text'
+            tail -n 30 npm-audit-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$high_exit"
+
+      - name: Upload full dependency audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-npm-audit-report
+          path: |
+            npm-audit-full.json
+            npm-audit-summary.txt
+          retention-days: 14
+          if-no-files-found: ignore
+
       - name: Run Next.js production build
         run: npm run build
 
