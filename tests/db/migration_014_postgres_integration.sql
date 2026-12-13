@@ -20,9 +20,9 @@ DECLARE
   v_subj6_id UUID;
   v_sec6_id UUID;
   v_bp public.mock_test_blueprints%ROWTYPE;
-  v_draft_qv RECORD;
-  v_pub_q1 RECORD;
-  v_pub_q2 RECORD;
+  v_draft_qv public.question_versions%ROWTYPE;
+  v_pub_q1 public.question_versions%ROWTYPE;
+  v_pub_q2 public.question_versions%ROWTYPE;
   v_gen_res JSONB;
   v_paper_id UUID;
   v_start RECORD;
@@ -102,30 +102,42 @@ BEGIN
         RAISE EXCEPTION 'Expected updated blueprint_version = 2, got %', v_bp.blueprint_version;
       END IF;
 
-      -- Create 2 published bank questions + 1 draft question + 1 v2 published revision of q1
-      v_draft_qv := public.admin_create_question_with_key_tx(
+      -- Create 2 published bank questions + 1 draft question
+      SELECT * INTO v_draft_qv FROM public.admin_author_create_question_tx(
         v_cm_id, 'content_manager', v_exam_id, 6, v_subj6_id, v_sec6_id,
         'Integers', 'easy', 'Draft question not eligible',
-        '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, null, null, 'A', 3, 1, 'Draft exp'
+        '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb, 'A', 3, 1, 'Draft exp', null, 2026
       );
 
-      v_pub_q1 := public.admin_create_question_with_key_tx(
+      SELECT * INTO v_pub_q1 FROM public.admin_author_create_question_tx(
         v_cm_id, 'content_manager', v_exam_id, 6, v_subj6_id, v_sec6_id,
         'Fractions', 'easy', 'Published Q1: What is 1/2 + 1/2?',
-        '{"A":"0","B":"1","C":"2","D":"3"}'::jsonb, null, null, 'B', 3, 1, '1/2 + 1/2 = 1'
+        '{"A":"0","B":"1","C":"2","D":"3"}'::jsonb, 'B', 3, 1, '1/2 + 1/2 = 1', null, 2026
       );
-      PERFORM public.admin_transition_question_version_lifecycle_tx(v_cm_id, 'content_manager', v_pub_q1.version_id, 'draft', 'submit_for_review', 'Ready');
-      PERFORM public.admin_transition_question_version_lifecycle_tx(v_rev_id, 'reviewer', v_pub_q1.version_id, 'in_review', 'approve', 'OK');
-      PERFORM public.admin_transition_question_version_lifecycle_tx(v_rev_id, 'reviewer', v_pub_q1.version_id, 'approved', 'publish', 'Published');
+      PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(
+        v_pub_q1.id, 'draft', 'submit_for_review', v_cm_id, 'content_manager', 'Ready'
+      );
+      PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(
+        v_pub_q1.id, 'in_review', 'approve', v_rev_id, 'reviewer', 'OK'
+      );
+      PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(
+        v_pub_q1.id, 'approved', 'publish', v_rev_id, 'reviewer', 'Published'
+      );
 
-      v_pub_q2 := public.admin_create_question_with_key_tx(
+      SELECT * INTO v_pub_q2 FROM public.admin_author_create_question_tx(
         v_cm_id, 'content_manager', v_exam_id, 6, v_subj6_id, v_sec6_id,
         'Geometry', 'medium', 'Published Q2: Triangle angle sum?',
-        '{"A":"90","B":"180","C":"270","D":"360"}'::jsonb, null, null, 'B', 3, 1, '180 deg'
+        '{"A":"90","B":"180","C":"270","D":"360"}'::jsonb, 'B', 3, 1, '180 deg', null, 2026
       );
-      PERFORM public.admin_transition_question_version_lifecycle_tx(v_cm_id, 'content_manager', v_pub_q2.version_id, 'draft', 'submit_for_review', 'Ready');
-      PERFORM public.admin_transition_question_version_lifecycle_tx(v_rev_id, 'reviewer', v_pub_q2.version_id, 'in_review', 'approve', 'OK');
-      PERFORM public.admin_transition_question_version_lifecycle_tx(v_rev_id, 'reviewer', v_pub_q2.version_id, 'approved', 'publish', 'Published');
+      PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(
+        v_pub_q2.id, 'draft', 'submit_for_review', v_cm_id, 'content_manager', 'Ready'
+      );
+      PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(
+        v_pub_q2.id, 'in_review', 'approve', v_rev_id, 'reviewer', 'OK'
+      );
+      PERFORM * FROM public.admin_transition_question_version_lifecycle_tx(
+        v_pub_q2.id, 'approved', 'publish', v_rev_id, 'reviewer', 'Published'
+      );
 
       -- 3a. Reject draft question selection in admin_create_generated_mock_tx
       v_threw := false;
@@ -133,8 +145,8 @@ BEGIN
         PERFORM public.admin_create_generated_mock_tx(
           v_cm_id, 'content_manager', v_bp.id, 'Bad Draft Mock', 2026, 'seed-1',
           jsonb_build_array(
-            jsonb_build_object('question_id', v_pub_q1.question_id, 'question_version_id', v_pub_q1.version_id, 'question_number', 1, 'section_id', v_sec6_id, 'section_name', 'Mathematics', 'subject_id', v_subj6_id, 'topic_label', 'Fractions', 'difficulty', 'easy', 'marks', 3, 'negative_marks', 1),
-            jsonb_build_object('question_id', v_draft_qv.question_id, 'question_version_id', v_draft_qv.version_id, 'question_number', 2, 'section_id', v_sec6_id, 'section_name', 'Mathematics', 'subject_id', v_subj6_id, 'topic_label', 'Integers', 'difficulty', 'easy', 'marks', 3, 'negative_marks', 1)
+            jsonb_build_object('question_id', v_pub_q1.question_id, 'question_version_id', v_pub_q1.id, 'question_number', 1, 'section_id', v_sec6_id, 'section_name', 'Mathematics', 'subject_id', v_subj6_id, 'topic_label', 'Fractions', 'difficulty', 'easy', 'marks', 3, 'negative_marks', 1),
+            jsonb_build_object('question_id', v_draft_qv.question_id, 'question_version_id', v_draft_qv.id, 'question_number', 2, 'section_id', v_sec6_id, 'section_name', 'Mathematics', 'subject_id', v_subj6_id, 'topic_label', 'Integers', 'difficulty', 'easy', 'marks', 3, 'negative_marks', 1)
           ),
           '{}'::UUID[],
           '{}'::jsonb
@@ -152,8 +164,8 @@ BEGIN
         PERFORM public.admin_create_generated_mock_tx(
           v_cm_id, 'content_manager', v_bp.id, 'Duplicate Logical Q Mock', 2026, 'seed-dup',
           jsonb_build_array(
-            jsonb_build_object('question_id', v_pub_q1.question_id, 'question_version_id', v_pub_q1.version_id, 'question_number', 1, 'section_id', v_sec6_id, 'section_name', 'Mathematics', 'subject_id', v_subj6_id, 'topic_label', 'Fractions', 'difficulty', 'easy', 'marks', 3, 'negative_marks', 1),
-            jsonb_build_object('question_id', v_pub_q1.question_id, 'question_version_id', v_pub_q1.version_id, 'question_number', 2, 'section_id', v_sec6_id, 'section_name', 'Mathematics', 'subject_id', v_subj6_id, 'topic_label', 'Fractions', 'difficulty', 'easy', 'marks', 3, 'negative_marks', 1)
+            jsonb_build_object('question_id', v_pub_q1.question_id, 'question_version_id', v_pub_q1.id, 'question_number', 1, 'section_id', v_sec6_id, 'section_name', 'Mathematics', 'subject_id', v_subj6_id, 'topic_label', 'Fractions', 'difficulty', 'easy', 'marks', 3, 'negative_marks', 1),
+            jsonb_build_object('question_id', v_pub_q1.question_id, 'question_version_id', v_pub_q1.id, 'question_number', 2, 'section_id', v_sec6_id, 'section_name', 'Mathematics', 'subject_id', v_subj6_id, 'topic_label', 'Fractions', 'difficulty', 'easy', 'marks', 3, 'negative_marks', 1)
           ),
           '{}'::UUID[],
           '{}'::jsonb
@@ -169,8 +181,8 @@ BEGIN
       v_gen_res := public.admin_create_generated_mock_tx(
         v_cm_id, 'content_manager', v_bp.id, 'AISSEE Mock 014', 2026, 'seed-valid',
         jsonb_build_array(
-          jsonb_build_object('question_id', v_pub_q1.question_id, 'question_version_id', v_pub_q1.version_id, 'question_number', 1, 'section_id', v_sec6_id, 'section_name', 'Mathematics', 'subject_id', v_subj6_id, 'topic_label', 'Fractions', 'difficulty', 'easy', 'marks', 3, 'negative_marks', 1),
-          jsonb_build_object('question_id', v_pub_q2.question_id, 'question_version_id', v_pub_q2.version_id, 'question_number', 2, 'section_id', v_sec6_id, 'section_name', 'Mathematics', 'subject_id', v_subj6_id, 'topic_label', 'Geometry', 'difficulty', 'medium', 'marks', 3, 'negative_marks', 1)
+          jsonb_build_object('question_id', v_pub_q1.question_id, 'question_version_id', v_pub_q1.id, 'question_number', 1, 'section_id', v_sec6_id, 'section_name', 'Mathematics', 'subject_id', v_subj6_id, 'topic_label', 'Fractions', 'difficulty', 'easy', 'marks', 3, 'negative_marks', 1),
+          jsonb_build_object('question_id', v_pub_q2.question_id, 'question_version_id', v_pub_q2.id, 'question_number', 2, 'section_id', v_sec6_id, 'section_name', 'Mathematics', 'subject_id', v_subj6_id, 'topic_label', 'Geometry', 'difficulty', 'medium', 'marks', 3, 'negative_marks', 1)
         ),
         '{}'::UUID[],
         '{}'::jsonb
@@ -250,9 +262,9 @@ BEGIN
       END IF;
 
       -- Finalize attempt populates pinned question_version_id on attempt_evaluation_items
-      SELECT id INTO v_k_id FROM public.question_answer_keys WHERE question_version_id = v_pub_q1.version_id AND is_current = true;
+      SELECT id INTO v_k_id FROM public.question_answer_keys WHERE question_version_id = v_pub_q1.id AND is_current = true;
       SELECT * INTO v_eval_res FROM public.finalize_attempt_submission_and_evaluation_tx(
-        v_start.attempt_id, v_student_id, 'mock-sess-1', 'idem-014-1', 'hash-014-1',
+        v_start.attempt_id, v_student_id, v_resume.active_session_token, 'idem-014-1', 'hash-014-1',
         'USER_SUBMITTED', jsonb_build_object(v_pub_q1.question_id::text, 'B'), '{}'::jsonb,
         3, 3, 6, 50, 100, 1, 0, 1, '[]'::jsonb,
         jsonb_build_array(
@@ -263,7 +275,7 @@ BEGIN
         SELECT 1 FROM public.attempt_evaluation_items
         WHERE evaluation_id = v_eval_res.evaluation_id
           AND question_id = v_pub_q1.question_id
-          AND question_version_id = v_pub_q1.version_id
+          AND question_version_id = v_pub_q1.id
       ) THEN
         RAISE EXCEPTION 'Expected attempt_evaluation_items to persist pinned question_version_id';
       END IF;
