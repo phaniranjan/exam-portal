@@ -114,9 +114,10 @@ const BASE_PAYLOAD = {
 };
 
 test.describe('Phase 3.2.2 Student Mock Dashboard UI E2E & Accessibility', () => {
-  test('filters via GET /api/student/mocks, renders all three states with separate best & latest scores, passes axe AA, and stays responsive on mobile', async ({
-    page,
-  }) => {
+  test(
+    'filters via GET /api/student/mocks, renders all three states with separate best & latest scores, passes axe AA, and stays responsive on mobile',
+    { tag: '@smoke' },
+    async ({ page }) => {
     const requestedUrls: string[] = [];
 
     await page.route('**/api/student/mocks**', async (route) => {

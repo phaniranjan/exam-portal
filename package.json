@@ -11,6 +11,7 @@
     "test": "vitest",
     "test:run": "vitest run",
     "test:e2e": "playwright test",
+    "test:e2e:smoke": "playwright test --grep @smoke",
     "verify:bundle": "node scripts/verify-bundle-security.mjs"
   },
   "dependencies": {
