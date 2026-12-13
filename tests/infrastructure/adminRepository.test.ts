@@ -400,5 +400,93 @@ describe('SupabaseAdminRepository RBAC & atomic RPC boundary (TDD)', () => {
     expect(provenance[0]?.latestVersionId).toBe('qv-100');
     expect(provenance[0]?.versionNumber).toBe(2);
     expect(queriedTables).not.toContain('question_answer_keys');
+
+    queriedTables.length = 0;
+    rpcCalls.length = 0;
+    mockRpcHandler = async (fn) => {
+      if (fn === 'admin_list_historical_papers_tx') {
+        return {
+          data: {
+            totalItems: 3,
+            items: [
+              {
+                id: 'paper-2',
+                exam_id: 'exam-1',
+                exam_slug: 'aissee',
+                exam_name: 'AISSEE',
+                target_class: 6,
+                title: 'AISSEE 2022 Official Paper - Class 6',
+                year: 2022,
+                session_label: 'Annual',
+                paper_set_code: 'Set B',
+                language_code: 'hi',
+                official_source: 'NTA Archive',
+                official_source_url: null,
+                provenance_notes: null,
+                source_checksum_sha256: null,
+                origin_provenance_type: 'OFFICIAL_ARCHIVE',
+                paper_origin: 'HISTORICAL_OFFICIAL',
+                duration_minutes: 150,
+                total_marks: 300,
+                sections: ['Mathematics'],
+                lifecycle_status: 'draft',
+                is_published: false,
+                prepared_by: STAFF_ID,
+                reviewed_by: null,
+                approved_by: null,
+                published_by: null,
+                archived_by: null,
+                review_notes: null,
+                submitted_for_review_at: null,
+                approved_at: null,
+                published_at: null,
+                archived_at: null,
+                created_at: '2026-12-13T05:00:00.000Z',
+                updated_at: '2026-12-13T05:00:00.000Z',
+                question_count: 5,
+              },
+            ],
+          },
+          error: null,
+        };
+      }
+      return { data: [], error: null };
+    };
+
+    const paged = await repo.queryHistoricalPapers({
+      examId: 'exam-1',
+      targetClass: 6,
+      year: 2022,
+      languageCode: 'hi',
+      lifecycleStatus: 'draft',
+      searchQuery: 'Set B',
+      page: 2,
+      pageSize: 1,
+    });
+
+    expect(rpcCalls[0]).toEqual({
+      fn: 'admin_list_historical_papers_tx',
+      params: {
+        p_exam_id: 'exam-1',
+        p_target_class: 6,
+        p_year: 2022,
+        p_language_code: 'hi',
+        p_lifecycle_status: 'draft',
+        p_search_query: 'Set B',
+        p_page: 2,
+        p_page_size: 1,
+      },
+    });
+    expect(queriedTables).toEqual([]);
+    expect(paged.items).toHaveLength(1);
+    expect(paged.items[0]?.questionCount).toBe(5);
+    expect(paged.pagination).toEqual({
+      page: 2,
+      pageSize: 1,
+      totalItems: 3,
+      totalPages: 3,
+      hasNextPage: true,
+      hasPreviousPage: true,
+    });
   });
 });

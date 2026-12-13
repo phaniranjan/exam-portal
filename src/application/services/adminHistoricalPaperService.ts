@@ -9,6 +9,7 @@ import {
   filterAndPaginateHistoricalPapers,
   InvalidAdminInputError,
   InvalidLifecycleTransitionError,
+  normalizeHistoricalPaperFilter,
   pickPrimaryStaffRole,
   transitionHistoricalPaperLifecycle,
   validateAndNormalizeHistoricalPaperInput,
@@ -18,8 +19,10 @@ import {
   type HistoricalPaperInput,
   type HistoricalPaperQuestionProvenance,
   type HistoricalPaperRecord,
+  type NormalizedHistoricalPaperFilter,
   type NormalizedHistoricalPaperInput,
   type PaperLifecycleAction,
+  type QuestionBankPagination,
   type TransitionHistoricalPaperResult,
 } from '@/src/domain/admin';
 
@@ -43,9 +46,17 @@ export interface LinkQuestionToPaperPersistenceInput {
   readonly questionNumber: number;
 }
 
+export interface PaginatedHistoricalPapersResult {
+  readonly items: readonly HistoricalPaperRecord[];
+  readonly pagination: QuestionBankPagination;
+}
+
 export interface AdminHistoricalPaperRepository {
   findExamById(examId: string): Promise<AdminExamSummary | null>;
   listHistoricalPapers(): Promise<readonly HistoricalPaperRecord[]>;
+  queryHistoricalPapers?(
+    filter: NormalizedHistoricalPaperFilter
+  ): Promise<PaginatedHistoricalPapersResult>;
   findHistoricalPaperById(paperId: string): Promise<HistoricalPaperRecord | null>;
   listPaperQuestionProvenance(
     paperId: string
@@ -98,8 +109,18 @@ export class AdminHistoricalPaperService {
     filter: HistoricalPaperFilter = {}
   ): Promise<AdminHistoricalPaperListDto> {
     assertStaffCapability(principal, 'view_admin_portal');
+    const normalized = normalizeHistoricalPaperFilter(filter);
+    if (this.repo.queryHistoricalPapers) {
+      const { items, pagination } = await this.repo.queryHistoricalPapers(normalized);
+      return {
+        principal: toPrincipalDto(principal),
+        pagination,
+        items,
+      };
+    }
+
     const allPapers = await this.repo.listHistoricalPapers();
-    const { items, pagination } = filterAndPaginateHistoricalPapers(allPapers, filter);
+    const { items, pagination } = filterAndPaginateHistoricalPapers(allPapers, normalized);
     return {
       principal: toPrincipalDto(principal),
       pagination,

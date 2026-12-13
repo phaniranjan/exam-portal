@@ -28,6 +28,9 @@ BEGIN
   END IF;
 END $$;
 
+DROP FUNCTION IF EXISTS public.admin_list_historical_papers_tx(
+  UUID, INT, INT, TEXT, TEXT, TEXT, INT, INT
+);
 DROP FUNCTION IF EXISTS public.admin_link_question_to_historical_paper_tx(
   UUID, TEXT, UUID, UUID, INT
 );

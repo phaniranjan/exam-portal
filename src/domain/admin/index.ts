@@ -1212,13 +1212,20 @@ export interface HistoricalPaperFilter {
   readonly pageSize?: number;
 }
 
-export function filterAndPaginateHistoricalPapers(
-  records: readonly HistoricalPaperRecord[],
-  filter: HistoricalPaperFilter
-): {
-  readonly items: readonly HistoricalPaperRecord[];
-  readonly pagination: QuestionBankPagination;
-} {
+export interface NormalizedHistoricalPaperFilter {
+  readonly examId?: string;
+  readonly targetClass?: 6 | 9;
+  readonly year?: number;
+  readonly languageCode?: PaperLanguageCode;
+  readonly lifecycleStatus?: PaperLifecycleStatus;
+  readonly searchQuery?: string;
+  readonly page: number;
+  readonly pageSize: number;
+}
+
+export function normalizeHistoricalPaperFilter(
+  filter: HistoricalPaperFilter = {}
+): NormalizedHistoricalPaperFilter {
   const page = filter.page ?? 1;
   const pageSize = filter.pageSize ?? DEFAULT_PAGE_SIZE;
   if (!Number.isInteger(page) || page < 1) {
@@ -1229,17 +1236,59 @@ export function filterAndPaginateHistoricalPapers(
       `pageSize must be an integer between 1 and ${MAX_PAGE_SIZE}.`
     );
   }
+  if (
+    filter.year !== undefined &&
+    (!Number.isInteger(filter.year) || filter.year < 1990 || filter.year > 2100)
+  ) {
+    throw new InvalidAdminInputError('year filter must be an integer between 1990 and 2100.');
+  }
 
-  const examId = filter.examId?.trim() ?? '';
-  const q = filter.searchQuery?.trim().toLowerCase() ?? '';
+  return {
+    examId: filter.examId?.trim() || undefined,
+    targetClass: filter.targetClass,
+    year: filter.year,
+    languageCode: filter.languageCode,
+    lifecycleStatus: filter.lifecycleStatus,
+    searchQuery: filter.searchQuery?.trim() || undefined,
+    page,
+    pageSize,
+  };
+}
+
+export function buildHistoricalPaperPagination(
+  page: number,
+  pageSize: number,
+  totalItems: number
+): QuestionBankPagination {
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  return {
+    page,
+    pageSize,
+    totalItems,
+    totalPages,
+    hasNextPage: page < totalPages,
+    hasPreviousPage: page > 1,
+  };
+}
+
+export function filterAndPaginateHistoricalPapers(
+  records: readonly HistoricalPaperRecord[],
+  filter: HistoricalPaperFilter
+): {
+  readonly items: readonly HistoricalPaperRecord[];
+  readonly pagination: QuestionBankPagination;
+} {
+  const normalized = normalizeHistoricalPaperFilter(filter);
+  const examId = normalized.examId ?? '';
+  const q = normalized.searchQuery?.toLowerCase() ?? '';
 
   const filtered = records
     .filter((rec) => {
       if (examId && rec.examId !== examId) return false;
-      if (filter.targetClass !== undefined && rec.targetClass !== filter.targetClass) return false;
-      if (filter.year !== undefined && rec.year !== filter.year) return false;
-      if (filter.languageCode && rec.languageCode !== filter.languageCode) return false;
-      if (filter.lifecycleStatus && rec.lifecycleStatus !== filter.lifecycleStatus) return false;
+      if (normalized.targetClass !== undefined && rec.targetClass !== normalized.targetClass) return false;
+      if (normalized.year !== undefined && rec.year !== normalized.year) return false;
+      if (normalized.languageCode && rec.languageCode !== normalized.languageCode) return false;
+      if (normalized.lifecycleStatus && rec.lifecycleStatus !== normalized.lifecycleStatus) return false;
       if (q) {
         const hay = `${rec.title} ${rec.officialSource ?? ''} ${rec.sessionLabel ?? ''} ${rec.paperSetCode ?? ''} ${rec.examName ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -1254,19 +1303,14 @@ export function filterAndPaginateHistoricalPapers(
       return a.id.localeCompare(b.id);
     });
 
-  const totalItems = filtered.length;
-  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
-  const offset = (page - 1) * pageSize;
+  const offset = (normalized.page - 1) * normalized.pageSize;
 
   return {
-    items: filtered.slice(offset, offset + pageSize),
-    pagination: {
-      page,
-      pageSize,
-      totalItems,
-      totalPages,
-      hasNextPage: page < totalPages,
-      hasPreviousPage: page > 1,
-    },
+    items: filtered.slice(offset, offset + normalized.pageSize),
+    pagination: buildHistoricalPaperPagination(
+      normalized.page,
+      normalized.pageSize,
+      filtered.length
+    ),
   };
 }

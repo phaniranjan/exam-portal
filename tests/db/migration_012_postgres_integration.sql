@@ -37,6 +37,7 @@ DECLARE
   v_custom_id UUID := 'b2000000-0000-0000-0000-000000000123';
   v_status TEXT;
   v_is_pub BOOLEAN;
+  v_list_payload JSONB;
   v_count INT;
   v_threw BOOLEAN;
 BEGIN
@@ -398,6 +399,38 @@ BEGIN
         RAISE EXCEPTION 'Expected both seeded paper and published historical paper in list_published_paper_summaries, found %', v_count;
       END IF;
 
+      -- P2.2: PostgreSQL-side filtering, search, question_count, sorting & pagination RPC (admin_list_historical_papers_tx)
+      INSERT INTO public.test_papers (
+        id, exam_id, title, year, target_class, duration_minutes, total_marks, sections, is_published, paper_origin
+      ) VALUES (
+        gen_random_uuid(), v_exam_id, 'Non-Historical Excluded From Catalogue', 2026, 6, 120, 200, '{Mathematics}', true, 'GENERATED_MOCK'
+      );
+
+      SELECT public.admin_list_historical_papers_tx(
+        v_exam_id, 6, NULL, 'en', NULL, 'AISSEE', 1, 2
+      ) INTO v_list_payload;
+      IF (v_list_payload ->> 'totalItems')::INT < 3 OR jsonb_array_length(v_list_payload -> 'items') <> 2 THEN
+        RAISE EXCEPTION 'Expected paginated catalogue page 1 size 2 with >=3 totalItems, got %', v_list_payload;
+      END IF;
+
+      -- Exact year filter + question_count check for v_paper_a (2023, 1 linked question)
+      SELECT public.admin_list_historical_papers_tx(
+        v_exam_id, 6, 2023, 'en', 'published', 'AISSEE 2023', 1, 10
+      ) INTO v_list_payload;
+      IF (v_list_payload ->> 'totalItems')::INT <> 1
+         OR (v_list_payload -> 'items' -> 0 ->> 'id')::UUID <> v_paper_a.id
+         OR (v_list_payload -> 'items' -> 0 ->> 'question_count')::INT <> 1 THEN
+        RAISE EXCEPTION 'Expected single filtered 2023 paper with question_count=1, got %', v_list_payload;
+      END IF;
+
+      -- Out-of-range page still preserves accurate totalItems
+      SELECT public.admin_list_historical_papers_tx(
+        v_exam_id, 6, 2023, 'en', 'published', 'AISSEE 2023', 99, 10
+      ) INTO v_list_payload;
+      IF (v_list_payload ->> 'totalItems')::INT <> 1 OR jsonb_array_length(v_list_payload -> 'items') <> 0 THEN
+        RAISE EXCEPTION 'Expected out-of-range page 99 to preserve totalItems=1 and 0 items, got %', v_list_payload;
+      END IF;
+
       -- Published metadata mutation blocked (22023) and DELETE blocked (22023)
       v_threw := false;
       BEGIN
@@ -440,8 +473,28 @@ BEGIN
         RAISE EXCEPTION 'Expected rollback to leave 0 rows on test_papers, found %', v_count;
       END IF;
 
+      v_threw := false;
+      BEGIN
+        PERFORM public.admin_list_historical_papers_tx(NULL, NULL, NULL, NULL, NULL, NULL, 1, 20);
+      EXCEPTION WHEN insufficient_privilege THEN
+        v_threw := true;
+      END;
+      IF NOT v_threw THEN
+        RAISE EXCEPTION 'Expected anon EXECUTE on admin_list_historical_papers_tx to fail 42501';
+      END IF;
+
       RESET ROLE;
     EXCEPTION WHEN OTHERS THEN
+      v_threw := false;
+      BEGIN
+        PERFORM public.admin_list_historical_papers_tx(NULL, NULL, NULL, NULL, NULL, NULL, 1, 20);
+      EXCEPTION WHEN insufficient_privilege THEN
+        v_threw := true;
+      END;
+      IF NOT v_threw THEN
+        RAISE EXCEPTION 'Expected anon EXECUTE on admin_list_historical_papers_tx to fail 42501';
+      END IF;
+
       RESET ROLE;
       RAISE;
     END;
@@ -469,8 +522,28 @@ BEGIN
         RAISE EXCEPTION 'Expected anon EXECUTE on admin_create_historical_paper_tx to fail 42501';
       END IF;
 
+      v_threw := false;
+      BEGIN
+        PERFORM public.admin_list_historical_papers_tx(NULL, NULL, NULL, NULL, NULL, NULL, 1, 20);
+      EXCEPTION WHEN insufficient_privilege THEN
+        v_threw := true;
+      END;
+      IF NOT v_threw THEN
+        RAISE EXCEPTION 'Expected anon EXECUTE on admin_list_historical_papers_tx to fail 42501';
+      END IF;
+
       RESET ROLE;
     EXCEPTION WHEN OTHERS THEN
+      v_threw := false;
+      BEGIN
+        PERFORM public.admin_list_historical_papers_tx(NULL, NULL, NULL, NULL, NULL, NULL, 1, 20);
+      EXCEPTION WHEN insufficient_privilege THEN
+        v_threw := true;
+      END;
+      IF NOT v_threw THEN
+        RAISE EXCEPTION 'Expected anon EXECUTE on admin_list_historical_papers_tx to fail 42501';
+      END IF;
+
       RESET ROLE;
       RAISE;
     END;
@@ -478,6 +551,16 @@ BEGIN
     RAISE EXCEPTION 'migration 012 fixture rollback' USING ERRCODE = 'P0999';
   EXCEPTION
     WHEN SQLSTATE 'P0999' THEN
+      v_threw := false;
+      BEGIN
+        PERFORM public.admin_list_historical_papers_tx(NULL, NULL, NULL, NULL, NULL, NULL, 1, 20);
+      EXCEPTION WHEN insufficient_privilege THEN
+        v_threw := true;
+      END;
+      IF NOT v_threw THEN
+        RAISE EXCEPTION 'Expected anon EXECUTE on admin_list_historical_papers_tx to fail 42501';
+      END IF;
+
       RESET ROLE;
   END;
 END $$;

@@ -693,7 +693,10 @@ BEGIN
         END IF;
       END IF;
 
-      -- Validate answer-key completeness and exact question_version_id integrity for every linked question
+      -- Canonical lock-order invariant across Phase 2.8/2.9:
+      --   public.test_papers -> public.questions (ORDER BY id) -> public.question_versions (ORDER BY id) -> public.question_answer_keys (ORDER BY id)
+      -- Acquire FOR SHARE on linked question_versions and question_answer_keys rows before validating
+      -- so concurrent version retirement or key supersession serializes behind publication.
       FOR v_linked_q IN
         SELECT q.id
         FROM public.questions q
@@ -701,6 +704,18 @@ BEGIN
         ORDER BY q.id
         FOR SHARE OF q
       LOOP
+        PERFORM 1
+        FROM public.question_versions qv
+        WHERE qv.question_id = v_linked_q.id
+        ORDER BY qv.id
+        FOR SHARE;
+
+        PERFORM 1
+        FROM public.question_answer_keys k
+        WHERE k.question_id = v_linked_q.id
+        ORDER BY k.id
+        FOR SHARE;
+
         IF EXISTS (
           SELECT 1
           FROM public.question_versions qv
@@ -905,6 +920,140 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.admin_list_historical_papers_tx(
+  p_exam_id UUID DEFAULT NULL,
+  p_target_class INT DEFAULT NULL,
+  p_year INT DEFAULT NULL,
+  p_language_code TEXT DEFAULT NULL,
+  p_lifecycle_status TEXT DEFAULT NULL,
+  p_search_query TEXT DEFAULT NULL,
+  p_page INT DEFAULT 1,
+  p_page_size INT DEFAULT 20
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_trimmed_q TEXT := NULLIF(btrim(COALESCE(p_search_query, '')), '');
+  v_search_pattern TEXT := NULL;
+  v_total_items INT := 0;
+  v_offset INT := 0;
+  v_items JSONB := '[]'::jsonb;
+BEGIN
+  IF p_page IS NULL OR p_page < 1 THEN
+    RAISE EXCEPTION 'page must be a positive integer' USING ERRCODE = '23514';
+  END IF;
+  IF p_page_size IS NULL OR p_page_size < 1 OR p_page_size > 100 THEN
+    RAISE EXCEPTION 'pageSize must be an integer between 1 and 100' USING ERRCODE = '23514';
+  END IF;
+  IF p_target_class IS NOT NULL AND p_target_class NOT IN (6, 9) THEN
+    RAISE EXCEPTION 'targetClass filter must be 6 or 9' USING ERRCODE = '23514';
+  END IF;
+  IF p_year IS NOT NULL AND (p_year < 1990 OR p_year > 2100) THEN
+    RAISE EXCEPTION 'year filter must be between 1990 and 2100' USING ERRCODE = '23514';
+  END IF;
+  IF p_language_code IS NOT NULL AND p_language_code NOT IN ('en', 'hi', 'bilingual_en_hi') THEN
+    RAISE EXCEPTION 'Invalid languageCode filter: %', p_language_code USING ERRCODE = '23514';
+  END IF;
+  IF p_lifecycle_status IS NOT NULL AND p_lifecycle_status NOT IN ('draft', 'in_review', 'approved', 'published', 'rejected', 'archived') THEN
+    RAISE EXCEPTION 'Invalid lifecycleStatus filter: %', p_lifecycle_status USING ERRCODE = '23514';
+  END IF;
+
+  IF v_trimmed_q IS NOT NULL THEN
+    v_search_pattern := '%' || replace(replace(replace(v_trimmed_q, '\', '\\'), '%', '\%'), '_', '\_') || '%';
+  END IF;
+
+  v_offset := (p_page - 1) * p_page_size;
+
+  SELECT COUNT(*)::INT INTO v_total_items
+  FROM public.test_papers tp
+  JOIN public.exams e ON e.id = tp.exam_id
+  WHERE tp.paper_origin = 'HISTORICAL_OFFICIAL'
+    AND (p_exam_id IS NULL OR tp.exam_id = p_exam_id)
+    AND (p_target_class IS NULL OR tp.target_class = p_target_class)
+    AND (p_year IS NULL OR tp.year = p_year)
+    AND (p_language_code IS NULL OR tp.language_code = p_language_code)
+    AND (p_lifecycle_status IS NULL OR tp.lifecycle_status = p_lifecycle_status)
+    AND (
+      v_search_pattern IS NULL
+      OR tp.title ILIKE v_search_pattern ESCAPE '\'
+      OR COALESCE(tp.official_source, '') ILIKE v_search_pattern ESCAPE '\'
+      OR COALESCE(tp.session_label, '') ILIKE v_search_pattern ESCAPE '\'
+      OR COALESCE(tp.paper_set_code, '') ILIKE v_search_pattern ESCAPE '\'
+      OR e.name ILIKE v_search_pattern ESCAPE '\'
+    );
+
+  SELECT COALESCE(jsonb_agg(to_jsonb(paged)), '[]'::jsonb) INTO v_items
+  FROM (
+    SELECT
+      tp.id,
+      tp.exam_id,
+      e.slug AS exam_slug,
+      e.name AS exam_name,
+      tp.target_class,
+      tp.title,
+      tp.year,
+      tp.session_label,
+      tp.paper_set_code,
+      tp.language_code,
+      tp.official_source,
+      tp.official_source_url,
+      tp.provenance_notes,
+      tp.source_checksum_sha256,
+      tp.origin_provenance_type,
+      tp.paper_origin,
+      tp.duration_minutes,
+      tp.total_marks,
+      tp.sections,
+      tp.lifecycle_status,
+      tp.is_published,
+      tp.prepared_by,
+      tp.reviewed_by,
+      tp.approved_by,
+      tp.published_by,
+      tp.archived_by,
+      tp.review_notes,
+      tp.submitted_for_review_at,
+      tp.approved_at,
+      tp.published_at,
+      tp.archived_at,
+      tp.created_at,
+      tp.updated_at,
+      (
+        SELECT COUNT(*)::INT
+        FROM public.questions q
+        WHERE q.paper_id = tp.id
+      ) AS question_count
+    FROM public.test_papers tp
+    JOIN public.exams e ON e.id = tp.exam_id
+    WHERE tp.paper_origin = 'HISTORICAL_OFFICIAL'
+      AND (p_exam_id IS NULL OR tp.exam_id = p_exam_id)
+      AND (p_target_class IS NULL OR tp.target_class = p_target_class)
+      AND (p_year IS NULL OR tp.year = p_year)
+      AND (p_language_code IS NULL OR tp.language_code = p_language_code)
+      AND (p_lifecycle_status IS NULL OR tp.lifecycle_status = p_lifecycle_status)
+      AND (
+        v_search_pattern IS NULL
+        OR tp.title ILIKE v_search_pattern ESCAPE '\'
+        OR COALESCE(tp.official_source, '') ILIKE v_search_pattern ESCAPE '\'
+        OR COALESCE(tp.session_label, '') ILIKE v_search_pattern ESCAPE '\'
+        OR COALESCE(tp.paper_set_code, '') ILIKE v_search_pattern ESCAPE '\'
+        OR e.name ILIKE v_search_pattern ESCAPE '\'
+      )
+    ORDER BY tp.year DESC, tp.updated_at DESC, tp.id ASC
+    LIMIT p_page_size
+    OFFSET v_offset
+  ) paged;
+
+  RETURN jsonb_build_object(
+    'totalItems', v_total_items,
+    'items', v_items
+  );
+END;
+$$;
+
 REVOKE ALL ON FUNCTION public.admin_create_historical_paper_tx(
   UUID, TEXT, UUID, INT, TEXT, INT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, INT, NUMERIC, TEXT[]
 ) FROM PUBLIC, anon, authenticated;
@@ -921,6 +1070,10 @@ REVOKE ALL ON FUNCTION public.admin_link_question_to_historical_paper_tx(
   UUID, TEXT, UUID, UUID, INT
 ) FROM PUBLIC, anon, authenticated;
 
+REVOKE ALL ON FUNCTION public.admin_list_historical_papers_tx(
+  UUID, INT, INT, TEXT, TEXT, TEXT, INT, INT
+) FROM PUBLIC, anon, authenticated;
+
 GRANT EXECUTE ON FUNCTION public.admin_create_historical_paper_tx(
   UUID, TEXT, UUID, INT, TEXT, INT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, INT, NUMERIC, TEXT[]
 ) TO service_role;
@@ -935,6 +1088,10 @@ GRANT EXECUTE ON FUNCTION public.admin_transition_historical_paper_lifecycle_tx(
 
 GRANT EXECUTE ON FUNCTION public.admin_link_question_to_historical_paper_tx(
   UUID, TEXT, UUID, UUID, INT
+) TO service_role;
+
+GRANT EXECUTE ON FUNCTION public.admin_list_historical_papers_tx(
+  UUID, INT, INT, TEXT, TEXT, TEXT, INT, INT
 ) TO service_role;
 
 COMMIT;

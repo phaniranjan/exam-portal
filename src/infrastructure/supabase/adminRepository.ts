@@ -25,11 +25,13 @@ import {
   type AdminHistoricalPaperRepository,
   type CreateHistoricalPaperPersistenceInput,
   type LinkQuestionToPaperPersistenceInput,
+  type PaginatedHistoricalPapersResult,
   type UpdateHistoricalPaperPersistenceInput,
 } from '@/src/application/services/adminHistoricalPaperService';
 import {
   AdminConflictError,
   AdminNotFoundError,
+  buildHistoricalPaperPagination,
   FourEyesViolationError,
   InvalidAdminInputError,
   InvalidLifecycleTransitionError,
@@ -40,6 +42,7 @@ import {
   type AdminSubjectSummary,
   type HistoricalPaperQuestionProvenance,
   type HistoricalPaperRecord,
+  type NormalizedHistoricalPaperFilter,
   type OriginProvenanceType,
   type PaperLanguageCode,
   type PaperLifecycleStatus,
@@ -783,6 +786,52 @@ export class SupabaseAdminAuthoringRepository implements AdminAuthoringRepositor
   }
 }
 
+function mapHistoricalPaperRow(
+  row: Record<string, unknown>,
+  exam?: { slug: string; name: string },
+  questionCount?: number
+): HistoricalPaperRecord {
+  return {
+    id: String(row.id),
+    examId: String(row.exam_id),
+    examSlug: row.exam_slug ? String(row.exam_slug) : (exam?.slug ?? null),
+    examName: row.exam_name ? String(row.exam_name) : (exam?.name ?? null),
+    targetClass: Number(row.target_class) === 9 ? 9 : 6,
+    title: String(row.title),
+    year: Number(row.year),
+    sessionLabel: row.session_label ? String(row.session_label) : null,
+    paperSetCode: row.paper_set_code ? String(row.paper_set_code) : null,
+    languageCode: String(row.language_code ?? 'en') as PaperLanguageCode,
+    officialSource: row.official_source ? String(row.official_source) : null,
+    officialSourceUrl: row.official_source_url ? String(row.official_source_url) : null,
+    provenanceNotes: row.provenance_notes ? String(row.provenance_notes) : null,
+    sourceChecksumSha256: row.source_checksum_sha256 ? String(row.source_checksum_sha256) : null,
+    originProvenanceType: String(row.origin_provenance_type ?? 'OFFICIAL_ARCHIVE') as OriginProvenanceType,
+    paperOrigin: String(row.paper_origin ?? 'HISTORICAL_OFFICIAL') as PaperOrigin,
+    durationMinutes: Number(row.duration_minutes),
+    totalMarks: Number(row.total_marks),
+    sections: Array.isArray(row.sections) ? row.sections.map(String) : [],
+    lifecycleStatus: String(row.lifecycle_status ?? 'draft') as PaperLifecycleStatus,
+    isPublished: Boolean(row.is_published),
+    preparedBy: row.prepared_by ? String(row.prepared_by) : null,
+    reviewedBy: row.reviewed_by ? String(row.reviewed_by) : null,
+    approvedBy: row.approved_by ? String(row.approved_by) : null,
+    publishedBy: row.published_by ? String(row.published_by) : null,
+    archivedBy: row.archived_by ? String(row.archived_by) : null,
+    reviewNotes: row.review_notes ? String(row.review_notes) : null,
+    submittedForReviewAt: row.submitted_for_review_at ? String(row.submitted_for_review_at) : null,
+    approvedAt: row.approved_at ? String(row.approved_at) : null,
+    publishedAt: row.published_at ? String(row.published_at) : null,
+    archivedAt: row.archived_at ? String(row.archived_at) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    questionCount:
+      questionCount !== undefined
+        ? questionCount
+        : Number(row.question_count ?? 0),
+  };
+}
+
 async function hydrateHistoricalPaperRows(
   client: ReturnType<typeof createPrivilegedServiceRoleClient>,
   rows: readonly Record<string, unknown>[]
@@ -806,47 +855,13 @@ async function hydrateHistoricalPaperRows(
     countByPaperId.set(pid, (countByPaperId.get(pid) ?? 0) + 1);
   }
 
-  return rows.map((row) => {
-    const id = String(row.id);
-    const examId = String(row.exam_id);
-    const exam = examById.get(examId);
-    return {
-      id,
-      examId,
-      examSlug: exam?.slug ?? null,
-      examName: exam?.name ?? null,
-      targetClass: Number(row.target_class) === 9 ? 9 : 6,
-      title: String(row.title),
-      year: Number(row.year),
-      sessionLabel: row.session_label ? String(row.session_label) : null,
-      paperSetCode: row.paper_set_code ? String(row.paper_set_code) : null,
-      languageCode: String(row.language_code ?? 'en') as PaperLanguageCode,
-      officialSource: row.official_source ? String(row.official_source) : null,
-      officialSourceUrl: row.official_source_url ? String(row.official_source_url) : null,
-      provenanceNotes: row.provenance_notes ? String(row.provenance_notes) : null,
-      sourceChecksumSha256: row.source_checksum_sha256 ? String(row.source_checksum_sha256) : null,
-      originProvenanceType: String(row.origin_provenance_type ?? 'OFFICIAL_ARCHIVE') as OriginProvenanceType,
-      paperOrigin: String(row.paper_origin ?? 'HISTORICAL_OFFICIAL') as PaperOrigin,
-      durationMinutes: Number(row.duration_minutes),
-      totalMarks: Number(row.total_marks),
-      sections: Array.isArray(row.sections) ? row.sections.map(String) : [],
-      lifecycleStatus: String(row.lifecycle_status ?? 'draft') as PaperLifecycleStatus,
-      isPublished: Boolean(row.is_published),
-      preparedBy: row.prepared_by ? String(row.prepared_by) : null,
-      reviewedBy: row.reviewed_by ? String(row.reviewed_by) : null,
-      approvedBy: row.approved_by ? String(row.approved_by) : null,
-      publishedBy: row.published_by ? String(row.published_by) : null,
-      archivedBy: row.archived_by ? String(row.archived_by) : null,
-      reviewNotes: row.review_notes ? String(row.review_notes) : null,
-      submittedForReviewAt: row.submitted_for_review_at ? String(row.submitted_for_review_at) : null,
-      approvedAt: row.approved_at ? String(row.approved_at) : null,
-      publishedAt: row.published_at ? String(row.published_at) : null,
-      archivedAt: row.archived_at ? String(row.archived_at) : null,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-      questionCount: countByPaperId.get(id) ?? 0,
-    };
-  });
+  return rows.map((row) =>
+    mapHistoricalPaperRow(
+      row,
+      examById.get(String(row.exam_id)),
+      countByPaperId.get(String(row.id)) ?? 0
+    )
+  );
 }
 
 export class SupabaseAdminHistoricalPaperRepository implements AdminHistoricalPaperRepository {
@@ -879,12 +894,46 @@ export class SupabaseAdminHistoricalPaperRepository implements AdminHistoricalPa
     const { data, error } = await client
       .from('test_papers')
       .select(HISTORICAL_PAPER_COLUMNS)
+      .eq('paper_origin', 'HISTORICAL_OFFICIAL')
       .order('year', { ascending: false });
     if (error) throw mapAdminDbError(error);
     return hydrateHistoricalPaperRows(
       client,
       (data ?? []) as unknown as Array<Record<string, unknown>>
     );
+  }
+
+  async queryHistoricalPapers(
+    filter: NormalizedHistoricalPaperFilter
+  ): Promise<PaginatedHistoricalPapersResult> {
+    const client = this.getClient(
+      'Filter, sort, and paginate historical examination papers in PostgreSQL'
+    );
+    const { data, error } = await client.rpc('admin_list_historical_papers_tx', {
+      p_exam_id: filter.examId ?? null,
+      p_target_class: filter.targetClass ?? null,
+      p_year: filter.year ?? null,
+      p_language_code: filter.languageCode ?? null,
+      p_lifecycle_status: filter.lifecycleStatus ?? null,
+      p_search_query: filter.searchQuery ?? null,
+      p_page: filter.page,
+      p_page_size: filter.pageSize,
+    });
+    if (error) throw mapAdminDbError(error);
+
+    const payload =
+      data && typeof data === 'object' && !Array.isArray(data)
+        ? (data as Record<string, unknown>)
+        : {};
+    const totalItems = Number(payload.totalItems ?? 0);
+    const rawItems = Array.isArray(payload.items)
+      ? (payload.items as Array<Record<string, unknown>>)
+      : [];
+
+    return {
+      items: rawItems.map((row) => mapHistoricalPaperRow(row)),
+      pagination: buildHistoricalPaperPagination(filter.page, filter.pageSize, totalItems),
+    };
   }
 
   async findHistoricalPaperById(paperId: string): Promise<HistoricalPaperRecord | null> {

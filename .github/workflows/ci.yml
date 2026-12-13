@@ -108,6 +108,7 @@ jobs:
             -f supabase/migrations/012_historical_paper_management.sql \
             -f tests/db/migration_012_postgres_integration.sql
           bash tests/db/test_migration_007_session_rotation_race.sh
+          bash tests/db/test_migration_012_publish_locks.sh
 
           set +e
           stderr_output=$(psql -h 127.0.0.1 -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \

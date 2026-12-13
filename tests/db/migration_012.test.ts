@@ -36,13 +36,18 @@ describe('Phase 2.9 migration 012 historical paper management & provenance', () 
     expect(sql).toMatch(/guard_test_papers_lifecycle/i);
     expect(sql).toMatch(/OLD\.paper_origin\s*=\s*'HISTORICAL_OFFICIAL'/i);
     expect(sql).toMatch(/k\.question_version_id\s*=\s*v_expected_qv_id/i);
+    expect(sql).toMatch(/FROM public\.question_versions qv\s+WHERE qv\.question_id = v_linked_q\.id[\s\S]*?FOR SHARE/i);
+    expect(sql).toMatch(/FROM public\.question_answer_keys k\s+WHERE k\.question_id = v_linked_q\.id[\s\S]*?FOR SHARE/i);
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_create_historical_paper_tx/i);
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_update_historical_paper_tx/i);
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_transition_historical_paper_lifecycle_tx/i);
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_link_question_to_historical_paper_tx/i);
+    expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_list_historical_papers_tx/i);
     expect(sql).toMatch(/REVOKE ALL ON FUNCTION public\.admin_create_historical_paper_tx/i);
+    expect(sql).toMatch(/REVOKE ALL ON FUNCTION public\.admin_list_historical_papers_tx/i);
 
     expect(rollbackSql).toMatch(/Refusing destructive rollback/i);
+    expect(rollbackSql).toMatch(/DROP FUNCTION IF EXISTS public\.admin_list_historical_papers_tx/i);
     expect(rollbackSql).toMatch(/DROP FUNCTION IF EXISTS public\.admin_link_question_to_historical_paper_tx/i);
     expect(rollbackSql).toMatch(/DROP FUNCTION IF EXISTS public\.admin_transition_historical_paper_lifecycle_tx/i);
   });

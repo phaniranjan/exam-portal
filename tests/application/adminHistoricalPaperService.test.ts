@@ -323,4 +323,52 @@ describe('Phase 2.9 AdminHistoricalPaperService (TDD)', () => {
     expect(detail.questions).toHaveLength(1);
     expect(() => assertSafeStudentPayload(detail)).not.toThrow();
   });
+
+  it('delegates historical paper filtering and pagination to repository queryHistoricalPapers when available', async () => {
+    const { repo } = createRepoStub();
+    const paginatedResult = {
+      items: [],
+      pagination: {
+        page: 2,
+        pageSize: 10,
+        totalItems: 14,
+        totalPages: 2,
+        hasNextPage: false,
+        hasPreviousPage: true,
+      },
+    };
+    const queryHistoricalPapers = vi.fn(async () => paginatedResult);
+    const service = new AdminHistoricalPaperService(
+      {
+        ...repo,
+        queryHistoricalPapers,
+      },
+      () => '2026-12-13T05:00:00.000Z'
+    );
+
+    const listed = await service.listPapers(makePrincipal(), {
+      examId: ' exam-aissee ',
+      targetClass: 6,
+      year: 2024,
+      languageCode: 'en',
+      lifecycleStatus: 'published',
+      searchQuery: '  AISSEE  ',
+      page: 2,
+      pageSize: 10,
+    });
+
+    expect(queryHistoricalPapers).toHaveBeenCalledTimes(1);
+    expect(queryHistoricalPapers).toHaveBeenCalledWith({
+      examId: 'exam-aissee',
+      targetClass: 6,
+      year: 2024,
+      languageCode: 'en',
+      lifecycleStatus: 'published',
+      searchQuery: 'AISSEE',
+      page: 2,
+      pageSize: 10,
+    });
+    expect(repo.listHistoricalPapers).not.toHaveBeenCalled();
+    expect(listed.pagination).toEqual(paginatedResult.pagination);
+  });
 });
