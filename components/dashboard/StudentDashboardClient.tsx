@@ -10,6 +10,7 @@ import {
   Bookmark,
   BookOpen,
   Clock,
+  Compass,
   GraduationCap,
   LogOut,
   PlayCircle,
@@ -253,6 +254,14 @@ export default function StudentDashboardClient({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+            <Link
+              href="/learning-plan"
+              className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/70 text-emerald-800 dark:text-emerald-200 text-xs sm:text-sm font-semibold transition-colors"
+            >
+              <Compass className="w-4 h-4" />
+              <span>Learning Plan</span>
+            </Link>
+
             <Link
               href="/mocks"
               className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 text-indigo-800 dark:text-indigo-200 text-xs sm:text-sm font-semibold transition-colors"
