@@ -4,9 +4,10 @@ import { expect, test } from '@playwright/test';
 const PAPER_ID = 'mock-exec-324';
 
 test.describe('Phase 3.2.4 Mobile CBT Workflow & Accessibility', () => {
-  test('supports mobile viewport instructions-to-exam transition without horizontal overflow or axe violations', async ({
-    page,
-  }) => {
+  test(
+    'supports mobile viewport instructions-to-exam transition without horizontal overflow or axe violations',
+    { tag: '@smoke' },
+    async ({ page }) => {
     await page.route(`**/api/student/mocks/${PAPER_ID}`, async (route) => {
       await route.fulfill({
         status: 200,

@@ -1,0 +1,136 @@
+name: Nightly Quality
+
+on:
+  schedule:
+    - cron: "30 20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-quality
+  cancel-in-progress: false
+
+jobs:
+  full-e2e:
+    name: Full Playwright E2E & Accessibility
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Next.js production build
+        run: npm run build
+
+      - name: Install Playwright Chromium for E2E and accessibility tests
+        run: npx playwright install --with-deps chromium
+
+      - name: Run full Playwright E2E and Accessibility suite
+        run: npm run test:e2e
+
+      - name: Upload Playwright failure report, traces, and screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-playwright-artifacts
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  postgres-migration-test:
+    name: Full PostgreSQL Migration, RLS & Rollback
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: exam_portal_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure PostgreSQL client is installed
+        run: |
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y postgresql-client
+          fi
+
+      - name: Run migrations, RLS/transaction assertions, and rollback guards
+        env:
+          PGPASSWORD: postgres
+        run: bash scripts/ci-postgres-integration.sh
+
+  python-ingestion-worker:
+    name: Python Ingestion Worker Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "ingestion/requirements.txt"
+
+      - name: Install Python ingestion dependencies
+        run: python -m pip install --upgrade pip && pip install -r ingestion/requirements.txt
+
+      - name: Run Python worker pytest suite
+        working-directory: ingestion
+        run: pytest -v
+
+  dependency-security-audit:
+    name: Dependency & Security Audit
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit production npm dependencies for high/critical advisories
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Run Next.js production build
+        run: npm run build
+
+      - name: Verify client bundles and RSC output for leaks
+        run: npm run verify:bundle
+
+      - name: Verify native @node-rs/argon2 runtime compatibility with Next.js config
+        run: |
+          node -e "const fs=require('node:fs'); const cfg=fs.readFileSync('next.config.ts','utf8'); if(!cfg.includes(\"@node-rs/argon2\")) throw new Error('Missing serverExternalPackages'); const {hash,verify}=require('@node-rs/argon2'); hash('482915',{algorithm:2,memoryCost:19456,timeCost:2,parallelism:1,outputLen:32}).then(h=>verify(h,'482915')).then(ok=>{if(!ok)process.exit(1); console.log('Argon2id native runtime verified');});"

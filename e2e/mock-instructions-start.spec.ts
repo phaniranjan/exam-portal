@@ -65,9 +65,10 @@ async function openMockInstructionsWithRoute(page: Page) {
 }
 
 test.describe('Phase 3.2.3 Mock Instructions & Start/Resume Workflow', () => {
-  test('renders instructions, gates Start behind confirmation, prevents double-click duplicate starts, and passes accessibility checks', async ({
-    page,
-  }) => {
+  test(
+    'renders instructions, gates Start behind confirmation, prevents double-click duplicate starts, and passes accessibility checks',
+    { tag: '@smoke' },
+    async ({ page }) => {
     let startCalls = 0;
 
     await page.route(`**/api/student/mocks/${PAPER_ID}`, async (route) => {
