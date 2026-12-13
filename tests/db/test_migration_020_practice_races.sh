@@ -7,7 +7,7 @@ PGDATABASE="${PGDATABASE:-exam_portal_test}"
 export PGPASSWORD="${PGPASSWORD:-postgres}"
 
 psql_cmd() {
-  psql -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" -v ON_ERROR_STOP=1 "$@"
+  psql -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" -q -v ON_ERROR_STOP=1 "$@"
 }
 
 cleanup() {
@@ -185,34 +185,10 @@ fi
 echo "Scenario 2 PASSED: post-lock clock_timestamp() rejected late sync after lock release"
 
 # -----------------------------------------------------------------------------
-# Scenario 3: Manual USER_SUBMITTED starting before expiry fails if lock held past expiry
+# Scenario 3 prerequisite: Finalize $OUT_T1 concurrently under TIME_EXPIRED (Scenario 4)
+# so $STU_RACE_ID can start $SESS_SUB without hitting uq_sps_active_per_student_subject.
 # -----------------------------------------------------------------------------
-SESS_SUB="a0200000-0000-0000-0000-000000000003"
-psql_cmd -c "
-INSERT INTO public.student_practice_sessions (
-  id, user_id, exam_id, target_class, subject_id, status, question_count, duration_minutes,
-  started_at, expires_at, active_session_token, question_order, question_option_orders,
-  responses, last_sync_version, max_score
-) VALUES (
-  '$SESS_SUB'::uuid, '$STU_RACE_ID'::uuid, '$EXAM_ID'::uuid, 6, '$SUBJ_ID'::uuid, 'IN_PROGRESS', 1, 10,
-  clock_timestamp() - interval '2 minutes',
-  clock_timestamp() + interval '1.5 seconds',
-  'tok-sub-race',
-  jsonb_build_array('$Q_ID'::uuid),
-  jsonb_build_object('$Q_ID', '[\"A\",\"B\",\"C\",\"D\"]'::jsonb),
-  jsonb_build_object('$Q_ID', 'B'),
-  1, 3
-);
-INSERT INTO public.student_practice_session_items (session_id, question_id, question_version_id, position, max_marks)
-VALUES ('$SESS_SUB'::uuid, '$Q_ID'::uuid, '$QV_ID'::uuid, 1, 3);
-" >/dev/null
-
-# Wait wait — first mark $OUT_T1 expired so unique partial index doesn't block $SESS_SUB insert!
-echo "Re-ordering: finalize $OUT_T1 under TIME_EXPIRED first using concurrent Scenario 4!"
-
-# Wait - Scenario 4 runs on $OUT_T1 BEFORE inserting $SESS_SUB because uq_sps_active_per_student_subject permits only 1 IN_PROGRESS per student+subject!
-rm -f /tmp/m020_sub_lock_ready
-psql_cmd -c "
+psql_cmd -tAc "
 SET LOCAL ROLE service_role;
 SELECT outcome FROM public.finalize_practice_session_evaluation_tx(
   '$OUT_T1'::uuid, '$STU_RACE_ID'::uuid, '', 'race-exp-key', 'race-exp-hash',
@@ -225,7 +201,7 @@ SELECT outcome FROM public.finalize_practice_session_evaluation_tx(
 " > /tmp/m020_fin_1.log 2>&1 &
 PID_F1=$!
 
-psql_cmd -c "
+psql_cmd -tAc "
 SET LOCAL ROLE service_role;
 SELECT outcome FROM public.finalize_practice_session_evaluation_tx(
   '$OUT_T1'::uuid, '$STU_RACE_ID'::uuid, '', 'race-exp-key', 'race-exp-hash',
@@ -239,14 +215,16 @@ SELECT outcome FROM public.finalize_practice_session_evaluation_tx(
 PID_F2=$!
 
 wait "$PID_F1" "$PID_F2"
-F_OUT1=$(grep -E 'EVALUATED|IDEMPOTENT_REPLAY' /tmp/m020_fin_1.log | tr -d '[:space:]')
-F_OUT2=$(grep -E 'EVALUATED|IDEMPOTENT_REPLAY' /tmp/m020_fin_2.log | tr -d '[:space:]')
+F_OUT1=$(grep -E '^(EVALUATED|IDEMPOTENT_REPLAY)$' /tmp/m020_fin_1.log | tr -d '[:space:]')
+F_OUT2=$(grep -E '^(EVALUATED|IDEMPOTENT_REPLAY)$' /tmp/m020_fin_2.log | tr -d '[:space:]')
 if [ -z "$F_OUT1" ] || [ -z "$F_OUT2" ] || [ "$F_OUT1" = "$F_OUT2" ]; then
   echo "Scenario 4 failed: expected one EVALUATED and one IDEMPOTENT_REPLAY, got ($F_OUT1, $F_OUT2)"
   cat /tmp/m020_fin_1.log /tmp/m020_fin_2.log
   exit 1
 fi
 echo "Scenario 4 PASSED: concurrent finalize produced ($F_OUT1, $F_OUT2)"
+
+SESS_SUB="a0200000-0000-0000-0000-000000000003"
 
 # Now run Scenario 3 safely on $SESS_SUB!
 psql_cmd -c "
