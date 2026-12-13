@@ -36,7 +36,7 @@ export interface CreateQuestionVersionPersistenceInput extends NormalizedAuthorQ
   readonly actorRole: 'admin' | 'content_manager';
   readonly questionId: string;
   readonly baseVersionId: string;
-  readonly expectedLatestVersionNumber?: number;
+  readonly expectedLatestVersionNumber: number;
 }
 
 export interface AdminAuthoringRepository {
@@ -68,7 +68,7 @@ function toPrincipalDto(principal: AdminPrincipal): AdminPrincipalDto {
 export interface CreateNewQuestionVersionCommand extends AuthorQuestionInput {
   readonly questionId: string;
   readonly baseVersionId: string;
-  readonly expectedLatestVersionNumber?: number;
+  readonly expectedLatestVersionNumber: number;
 }
 
 export class AdminAuthoringService {
@@ -168,12 +168,11 @@ export class AdminAuthoringService {
     if (!baseVersionId) throw new InvalidAdminInputError('baseVersionId is required.');
 
     if (
-      input.expectedLatestVersionNumber !== undefined &&
-      (!Number.isInteger(input.expectedLatestVersionNumber) ||
-        input.expectedLatestVersionNumber < 1)
+      !Number.isInteger(input.expectedLatestVersionNumber) ||
+      input.expectedLatestVersionNumber < 1
     ) {
       throw new InvalidAdminInputError(
-        'expectedLatestVersionNumber must be a positive integer.'
+        'expectedLatestVersionNumber is required and must be a positive integer.'
       );
     }
 

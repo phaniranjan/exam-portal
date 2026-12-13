@@ -443,6 +443,13 @@ BEGIN
       v_approved_at := v_curr.approved_at;
       v_published_at := v_curr.published_at;
       v_retired_at := v_now;
+
+      -- Deactivate only if this version's answer key is currently active; leave previously superseded keys untouched
+      UPDATE public.question_answer_keys
+      SET is_current = false,
+          superseded_at = v_now
+      WHERE question_version_id = p_version_id
+        AND is_current = true;
   END CASE;
 
   UPDATE public.question_versions
@@ -711,8 +718,12 @@ BEGIN
   FROM public.question_versions
   WHERE question_id = p_question_id;
 
-  IF p_expected_latest_version_number IS NOT NULL
-     AND v_latest_version_number IS DISTINCT FROM p_expected_latest_version_number THEN
+  IF p_expected_latest_version_number IS NULL OR p_expected_latest_version_number < 1 THEN
+    RAISE EXCEPTION 'p_expected_latest_version_number is required and must be positive'
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF v_latest_version_number IS DISTINCT FROM p_expected_latest_version_number THEN
     RAISE EXCEPTION 'Concurrent version conflict: expected latest version %, found %',
       p_expected_latest_version_number, v_latest_version_number
       USING ERRCODE = '40001';

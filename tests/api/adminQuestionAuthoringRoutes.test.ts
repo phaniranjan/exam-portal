@@ -521,6 +521,63 @@ describe('Phase 2.8 Admin Question Authoring & Versioning API routes (TDD)', () 
     );
     expect(conflictRes.status).toBe(409);
 
+    // Missing expectedLatestVersionNumber must fail closed with 400 Bad Request
+    const missingExpectedRes = await createVersion(
+      new NextRequest(`http://localhost:3000/api/admin/questions/${questionId}/versions`, {
+        method: 'POST',
+        headers: {
+          origin: 'http://localhost:3000',
+          cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-cm`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          ...payload,
+          baseVersionId: v1Id,
+        }),
+      }),
+      { params: Promise.resolve({ questionId }) }
+    );
+    expect(missingExpectedRes.status).toBe(400);
+
+    // Concurrent competing version requests sharing expectedLatestVersionNumber = 2: one 201, one 409
+    const [concA, concB] = await Promise.all([
+      createVersion(
+        new NextRequest(`http://localhost:3000/api/admin/questions/${questionId}/versions`, {
+          method: 'POST',
+          headers: {
+            origin: 'http://localhost:3000',
+            cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-cm`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            ...payload,
+            baseVersionId: v1Id,
+            expectedLatestVersionNumber: 2,
+            questionText: 'Concurrent edit A on v2',
+          }),
+        }),
+        { params: Promise.resolve({ questionId }) }
+      ),
+      createVersion(
+        new NextRequest(`http://localhost:3000/api/admin/questions/${questionId}/versions`, {
+          method: 'POST',
+          headers: {
+            origin: 'http://localhost:3000',
+            cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-admin`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            ...payload,
+            baseVersionId: v1Id,
+            expectedLatestVersionNumber: 2,
+            questionText: 'Concurrent edit B on v2',
+          }),
+        }),
+        { params: Promise.resolve({ questionId }) }
+      ),
+    ]);
+    expect([concA.status, concB.status].sort()).toEqual([201, 409]);
+
     // Authorized staff retrieves detail with full version history & protected answer keys
     const detailRes = await getQuestionDetail(
       new NextRequest(`http://localhost:3000/api/admin/questions/${questionId}`, {
@@ -530,7 +587,7 @@ describe('Phase 2.8 Admin Question Authoring & Versioning API routes (TDD)', () 
     );
     expect(detailRes.status).toBe(200);
     const detailBody = await detailRes.json();
-    expect(detailBody.versions).toHaveLength(2);
+    expect(detailBody.versions).toHaveLength(3);
 
     // Guardian cannot access staff question detail (403)
     const guardDetailRes = await getQuestionDetail(

@@ -677,22 +677,17 @@ export class SupabaseAdminAuthoringRepository implements AdminAuthoringRepositor
     const hydratedVersions = await hydrateQuestionVersionRows(client, rawVersions);
     const rawKeys = (keyRows ?? []) as unknown as Array<Record<string, unknown>>;
     const keyByVersionId = new Map<string, AdminQuestionAnswerKeyDto>();
-    let fallbackCurrentKey: AdminQuestionAnswerKeyDto | null = null;
 
     for (const kr of rawKeys) {
-      const mapped = mapAnswerKeyRow(kr, String(kr.question_version_id ?? ''));
-      if (kr.question_version_id) {
-        keyByVersionId.set(String(kr.question_version_id), mapped);
-      }
-      if (mapped.isCurrent && !fallbackCurrentKey) {
-        fallbackCurrentKey = mapped;
-      }
+      if (!kr.question_version_id) continue;
+      const versionId = String(kr.question_version_id);
+      keyByVersionId.set(versionId, mapAnswerKeyRow(kr, versionId));
     }
 
     return hydratedVersions.map((version) => {
-      const matched = keyByVersionId.get(version.id) ?? fallbackCurrentKey;
+      const matched = keyByVersionId.get(version.id);
       if (!matched) {
-        throw new Error(`Missing answer key for question version ${version.id}`);
+        throw new Error(`Missing answer key association for question version ${version.id}`);
       }
       return {
         version,
@@ -712,7 +707,7 @@ export class SupabaseAdminAuthoringRepository implements AdminAuthoringRepositor
       p_actor_role: input.actorRole,
       p_question_id: input.questionId,
       p_base_version_id: input.baseVersionId,
-      p_expected_latest_version_number: input.expectedLatestVersionNumber ?? null,
+      p_expected_latest_version_number: input.expectedLatestVersionNumber,
       p_exam_id: input.examId,
       p_target_class: input.targetClass,
       p_subject_id: input.subjectId,

@@ -11,13 +11,19 @@ DO $$
 DECLARE
   v_cm_id UUID := '88888888-8888-8888-8888-888888880110';
   v_rev_id UUID := '88888888-8888-8888-8888-888888880111';
+  v_admin_id UUID := '88888888-8888-8888-8888-888888880112';
   v_exam_id UUID := 'a0000000-0000-0000-0000-000000000001';
   v_subj6_id UUID;
   v_sec6_id UUID;
   v_v1 public.question_versions%ROWTYPE;
   v_v2 public.question_versions%ROWTYPE;
+  v_v1_retired public.question_versions%ROWTYPE;
+  v_v2_retired public.question_versions%ROWTYPE;
   v_key_count INT;
   v_is_current BOOLEAN;
+  v_superseded_at TIMESTAMPTZ;
+  v_v1_superseded_at TIMESTAMPTZ;
+  v_v2_superseded_at TIMESTAMPTZ;
   v_correct_option TEXT;
   v_approved_by UUID;
   v_count INT;
@@ -41,7 +47,8 @@ BEGIN
       INSERT INTO public.profiles (id, account_type, auth_provider, external_subject_id, display_name, account_status)
       VALUES
         (v_cm_id, 'staff', 'supabase_auth', 'sub-011-cm', 'Author CM 011', 'active'),
-        (v_rev_id, 'staff', 'supabase_auth', 'sub-011-rev', 'Reviewer 011', 'active')
+        (v_rev_id, 'staff', 'supabase_auth', 'sub-011-rev', 'Reviewer 011', 'active'),
+        (v_admin_id, 'staff', 'supabase_auth', 'sub-011-adm', 'Admin 011', 'active')
       ON CONFLICT (id) DO NOTHING;
 
       SELECT s.id, es.id INTO v_subj6_id, v_sec6_id
@@ -183,9 +190,10 @@ BEGIN
         v_v2.id, 'approved', 'publish', v_rev_id, 'reviewer', NULL
       );
 
-      SELECT is_current INTO v_is_current FROM public.question_answer_keys WHERE question_version_id = v_v1.id;
-      IF v_is_current IS NOT false THEN
-        RAISE EXCEPTION 'Expected v1 answer key to be superseded on v2 publish';
+      SELECT is_current, superseded_at INTO v_is_current, v_v1_superseded_at
+      FROM public.question_answer_keys WHERE question_version_id = v_v1.id;
+      IF v_is_current IS NOT false OR v_v1_superseded_at IS NULL THEN
+        RAISE EXCEPTION 'Expected v1 answer key to be superseded with timestamp on v2 publish';
       END IF;
       SELECT is_current INTO v_is_current FROM public.question_answer_keys WHERE question_version_id = v_v2.id;
       IF v_is_current IS NOT true THEN
@@ -201,6 +209,73 @@ BEGIN
       END;
       IF NOT v_threw THEN
         RAISE EXCEPTION 'Expected superseded v1 answer key reactivation to fail';
+      END IF;
+
+      -- 4b. Retiring previously superseded v1 must NOT touch v1.superseded_at or v2.is_current
+      SELECT * INTO v_v1_retired FROM public.admin_transition_question_version_lifecycle_tx(
+        v_v1.id, 'published', 'retire', v_admin_id, 'admin', 'Retiring older v1'
+      );
+      IF v_v1_retired.lifecycle_status <> 'retired' THEN
+        RAISE EXCEPTION 'Expected v1 lifecycle_status to transition to retired';
+      END IF;
+
+      SELECT is_current, superseded_at INTO v_is_current, v_superseded_at
+      FROM public.question_answer_keys WHERE question_version_id = v_v1.id;
+      IF v_is_current IS NOT false OR v_superseded_at IS DISTINCT FROM v_v1_superseded_at THEN
+        RAISE EXCEPTION 'Retiring superseded v1 unexpectedly modified its answer key superseded_at';
+      END IF;
+
+      SELECT is_current INTO v_is_current FROM public.question_answer_keys WHERE question_version_id = v_v2.id;
+      IF v_is_current IS NOT true THEN
+        RAISE EXCEPTION 'Retiring superseded v1 unexpectedly deactivated active v2 answer key';
+      END IF;
+
+      -- 4c. Retiring currently active published v2 must deactivate v2 answer key, set superseded_at,
+      -- allow 0 current answer keys when no published version remains, and reject reactivation
+      SELECT * INTO v_v2_retired FROM public.admin_transition_question_version_lifecycle_tx(
+        v_v2.id, 'published', 'retire', v_admin_id, 'admin', 'Retiring final published v2'
+      );
+      IF v_v2_retired.lifecycle_status <> 'retired' THEN
+        RAISE EXCEPTION 'Expected v2 lifecycle_status to transition to retired';
+      END IF;
+
+      SELECT is_current, superseded_at INTO v_is_current, v_v2_superseded_at
+      FROM public.question_answer_keys WHERE question_version_id = v_v2.id;
+      IF v_is_current IS NOT false OR v_v2_superseded_at IS NULL THEN
+        RAISE EXCEPTION 'Expected retiring active v2 to deactivate key (is_current=false) and set superseded_at';
+      END IF;
+
+      SELECT COUNT(*)::INT INTO v_key_count
+      FROM public.question_answer_keys
+      WHERE question_id = v_v1.question_id AND is_current = true;
+      IF v_key_count <> 0 THEN
+        RAISE EXCEPTION 'Expected 0 current answer keys once all published versions are retired, got %', v_key_count;
+      END IF;
+
+      v_threw := false;
+      BEGIN
+        UPDATE public.question_answer_keys SET is_current = true WHERE question_version_id = v_v2.id;
+      EXCEPTION WHEN raise_exception THEN
+        v_threw := true;
+      END;
+      IF NOT v_threw THEN
+        RAISE EXCEPTION 'Expected retired & deactivated v2 answer key reactivation to fail';
+      END IF;
+
+      -- 4d. Omitting p_expected_latest_version_number in version RPC must fail with SQLSTATE 22023
+      v_threw := false;
+      BEGIN
+        PERFORM * FROM public.admin_author_create_question_version_tx(
+          v_cm_id, 'content_manager', v_v1.question_id, v_v2.id, NULL,
+          v_exam_id, 6, v_subj6_id, v_sec6_id, 'Fractions', 'easy',
+          'Missing expected version check', '{"A":"1","B":"2","C":"3","D":"4"}'::jsonb,
+          'A', 3, 0, NULL, NULL, 2024
+        );
+      EXCEPTION WHEN SQLSTATE '22023' THEN
+        v_threw := true;
+      END;
+      IF NOT v_threw THEN
+        RAISE EXCEPTION 'Expected NULL p_expected_latest_version_number to fail with 22023';
       END IF;
 
       -- 5. Atomic rollback when audit fails inside admin_author_create_question_tx
