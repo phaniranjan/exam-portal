@@ -147,15 +147,6 @@ BEGIN
 END;
 $$;
 
--- Backfill question_version_id for existing SEED_IMPORT version-1 rows
-UPDATE public.question_answer_keys k
-SET question_version_id = qv.id
-FROM public.question_versions qv
-WHERE qv.question_id = k.question_id
-  AND qv.version_number = 1
-  AND k.question_version_id IS NULL
-  AND k.is_current = true;
-
 ALTER TABLE public.question_answer_keys
   DROP CONSTRAINT IF EXISTS fk_question_answer_keys_version_question,
   ADD CONSTRAINT fk_question_answer_keys_version_question
@@ -169,6 +160,16 @@ ALTER TABLE public.question_answer_keys
 
 CREATE INDEX IF NOT EXISTS idx_question_answer_keys_qv_current
   ON public.question_answer_keys (question_version_id, is_current);
+
+-- Backfill question_version_id for existing SEED_IMPORT version-1 rows AFTER DDL constraints
+-- (avoids PostgreSQL "cannot ALTER TABLE because it has pending trigger events" from deferred triggers)
+UPDATE public.question_answer_keys k
+SET question_version_id = qv.id
+FROM public.question_versions qv
+WHERE qv.question_id = k.question_id
+  AND qv.version_number = 1
+  AND k.question_version_id IS NULL
+  AND k.is_current = true;
 
 -- Allow pre-publication bank questions (paper_id IS NULL & no published version) to remain is_current = false
 -- while enforcing <= 1 current key globally and exactly 1 current key for any paper-linked or published question.
