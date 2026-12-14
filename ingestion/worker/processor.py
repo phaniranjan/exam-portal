@@ -178,6 +178,10 @@ class _JobLeaseSession:
         with self._state_lock:
             self._mark_aborted_locked(reason, error_message=error_message, status=status)
 
+    def is_aborted(self) -> bool:
+        with self._state_lock:
+            return self.aborted
+
     def request_abort(
         self,
         reason: str = "cancelled",
@@ -435,6 +439,10 @@ class IngestionWorkerProcessor:
         session = self._active_lease_session
         return session.abort_event if session is not None else None
 
+    def is_aborted(self) -> bool:
+        with self._state_lock:
+            return self.aborted
+
     def request_abort(
         self,
         reason: str = "cancelled",
@@ -563,7 +571,7 @@ class IngestionWorkerProcessor:
                 if not lease.ensure_healthy_at_boundary():
                     return self._abort_response(job_id, lease, retry_backoff)
             except InvalidPdfArtifactError as exc:
-                if lease.aborted:
+                if not lease.ensure_healthy_at_boundary():
                     return self._abort_response(job_id, lease, retry_backoff)
                 return self._safe_fail_job(
                     job_id=job_id,
@@ -573,7 +581,7 @@ class IngestionWorkerProcessor:
                     backoff_seconds=self._backoff_base_seconds,
                 )
             except Exception as exc:
-                if lease.aborted:
+                if not lease.ensure_healthy_at_boundary():
                     return self._abort_response(job_id, lease, retry_backoff)
                 return self._safe_fail_job(
                     job_id=job_id,
@@ -595,7 +603,7 @@ class IngestionWorkerProcessor:
                 try:
                     page_img = self._render_page_fn(pdf_bytes, page_index, self._pdf_dpi)
                 except InvalidPdfArtifactError as exc:
-                    if lease.aborted:
+                    if not lease.ensure_healthy_at_boundary():
                         return self._abort_response(job_id, lease, retry_backoff)
                     return self._safe_fail_job(
                         job_id=job_id,
@@ -605,7 +613,7 @@ class IngestionWorkerProcessor:
                         backoff_seconds=self._backoff_base_seconds,
                     )
                 except Exception as exc:
-                    if lease.aborted:
+                    if not lease.ensure_healthy_at_boundary():
                         return self._abort_response(job_id, lease, retry_backoff)
                     return self._safe_fail_job(
                         job_id=job_id,
@@ -762,7 +770,7 @@ class IngestionWorkerProcessor:
                             }
                         )
                 except GeminiExtractionError as exc:
-                    if lease.aborted:
+                    if not lease.ensure_healthy_at_boundary():
                         return self._abort_response(job_id, lease, retry_backoff)
                     return self._safe_fail_job(
                         job_id=job_id,
@@ -772,7 +780,7 @@ class IngestionWorkerProcessor:
                         backoff_seconds=retry_backoff,
                     )
                 except Exception as exc:
-                    if lease.aborted:
+                    if not lease.ensure_healthy_at_boundary():
                         return self._abort_response(job_id, lease, retry_backoff)
                     return self._safe_fail_job(
                         job_id=job_id,
@@ -823,6 +831,8 @@ class IngestionWorkerProcessor:
                     extraction_summary=summary,
                 )
             except Exception as exc:
+                if lease.is_aborted():
+                    return self._abort_response(job_id, lease, retry_backoff)
                 logger.exception(
                     "Database completion failure on job %s: %s",
                     job_id,

@@ -372,22 +372,190 @@ export function classifySourceDocumentDuplicate(params: {
   };
 }
 
-export function validateLatexDelimiters(text: string): readonly string[] {
-  const flags: string[] = [];
-  let inMath = false;
-  let braceDepth = 0;
+/**
+ * Shared KaTeX / mathematical expression validation contract (kept aligned with
+ * ingestion/worker/validators.py):
+ * - Validates balanced $ and $$ delimiters (rejecting $...$$ mismatches)
+ * - Escaped delimiters (\$ or \\) are respected cleanly
+ * - Rejects empty math spans, dangling trailing backslashes, unbalanced {} braces,
+ *   mismatched \begin/\end environments, unbalanced \left/\right pairs, and
+ *   explicitly disallowed unsafe LaTeX/HTML commands without restricting valid math.
+ */
+const UNSAFE_LATEX_COMMANDS = new Set([
+  'href',
+  'url',
+  'htmlid',
+  'htmlclass',
+  'htmlstyle',
+  'htmldata',
+  'includegraphics',
+  'write',
+  'write18',
+  'input',
+  'include',
+  'catcode',
+  'def',
+  'gdef',
+  'edef',
+  'xdef',
+  'newcommand',
+  'renewcommand',
+  'openin',
+  'openout',
+]);
 
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === '\\') {
+export interface LatexValidationIssue {
+  readonly code:
+    | 'UNBALANCED_MATH_DELIMITERS'
+    | 'UNBALANCED_LATEX_BRACES'
+    | 'EMPTY_MATH_EXPRESSION'
+    | 'MALFORMED_LATEX_COMMAND'
+    | 'MISMATCHED_LATEX_ENVIRONMENT'
+    | 'UNBALANCED_LEFT_RIGHT'
+    | 'UNSAFE_LATEX_CONSTRUCT';
+  readonly severity: 'error';
+  readonly message: string;
+}
+
+function validateMathSegment(segment: string): LatexValidationIssue[] {
+  const issues: LatexValidationIssue[] = [];
+  if (!segment.trim()) {
+    issues.push({
+      code: 'EMPTY_MATH_EXPRESSION',
+      severity: 'error',
+      message: 'Empty KaTeX math expression between delimiters.',
+    });
+    return issues;
+  }
+
+  const trimmedEnd = segment.replace(/\s+$/u, '');
+  let trailingSlashes = 0;
+  for (let idx = trimmedEnd.length - 1; idx >= 0; idx -= 1) {
+    if (trimmedEnd[idx] === '\\') trailingSlashes += 1;
+    else break;
+  }
+  if (trailingSlashes % 2 === 1) {
+    issues.push({
+      code: 'MALFORMED_LATEX_COMMAND',
+      severity: 'error',
+      message: 'Dangling backslash command at end of math expression.',
+    });
+  }
+
+  const envStack: string[] = [];
+  let leftRightDepth = 0;
+  let i = 0;
+  const n = segment.length;
+
+  while (i < n) {
+    if (segment[i] !== '\\') {
       i += 1;
       continue;
     }
-    if (ch === '$') {
-      if (text[i + 1] === '$') {
+    i += 1;
+    if (i >= n) break;
+    if (/[a-zA-Z]/u.test(segment[i] ?? '')) {
+      const start = i;
+      while (i < n && /[a-zA-Z0-9]/u.test(segment[i] ?? '')) {
         i += 1;
       }
-      inMath = !inMath;
+      const cmd = segment.slice(start, i);
+      const cmdLower = cmd.toLowerCase();
+      if (UNSAFE_LATEX_COMMANDS.has(cmdLower)) {
+        issues.push({
+          code: 'UNSAFE_LATEX_CONSTRUCT',
+          severity: 'error',
+          message: `Unsupported or unsafe LaTeX command '\\${cmd}'.`,
+        });
+      } else if (cmd === 'left') {
+        leftRightDepth += 1;
+      } else if (cmd === 'right') {
+        leftRightDepth -= 1;
+        if (leftRightDepth < 0) {
+          issues.push({
+            code: 'UNBALANCED_LEFT_RIGHT',
+            severity: 'error',
+            message: "Unmatched '\\right' without preceding '\\left'.",
+          });
+          leftRightDepth = 0;
+        }
+      } else if (cmd === 'begin' || cmd === 'end') {
+        let j = i;
+        while (j < n && /\s/u.test(segment[j] ?? '')) j += 1;
+        if (j < n && segment[j] === '{') {
+          const endBrace = segment.indexOf('}', j + 1);
+          if (endBrace !== -1) {
+            const envName = segment.slice(j + 1, endBrace).trim();
+            i = endBrace + 1;
+            if (cmd === 'begin') {
+              envStack.push(envName);
+            } else if (envStack.length === 0 || envStack[envStack.length - 1] !== envName) {
+              issues.push({
+                code: 'MISMATCHED_LATEX_ENVIRONMENT',
+                severity: 'error',
+                message: `Mismatched '\\end{${envName}}' environment.`,
+              });
+            } else {
+              envStack.pop();
+            }
+          }
+        }
+      }
+    } else {
+      i += 1;
+    }
+  }
+
+  if (envStack.length > 0) {
+    issues.push({
+      code: 'MISMATCHED_LATEX_ENVIRONMENT',
+      severity: 'error',
+      message: `Unclosed '\\begin{${envStack[envStack.length - 1]}}' environment.`,
+    });
+  }
+  if (leftRightDepth > 0) {
+    issues.push({
+      code: 'UNBALANCED_LEFT_RIGHT',
+      severity: 'error',
+      message: "Unclosed '\\left' delimiter without matching '\\right'.",
+    });
+  }
+
+  return issues;
+}
+
+export function validateLatexExpressions(text: string): LatexValidationIssue[] {
+  if (!text) return [];
+  const issues: LatexValidationIssue[] = [];
+  let inMath = false;
+  let mathDelim: '$' | '$$' = '$';
+  let mathStartIdx = 0;
+  let braceDepth = 0;
+
+  for (let i = 0; i < text.length; ) {
+    const ch = text[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '$') {
+      const delim: '$' | '$$' = text[i + 1] === '$' ? '$$' : '$';
+      if (!inMath) {
+        inMath = true;
+        mathDelim = delim;
+        mathStartIdx = i + delim.length;
+      } else {
+        if (delim !== mathDelim) {
+          issues.push({
+            code: 'UNBALANCED_MATH_DELIMITERS',
+            severity: 'error',
+            message: `Mismatched math delimiter: opened with ${mathDelim}, closed with ${delim}.`,
+          });
+        }
+        issues.push(...validateMathSegment(text.slice(mathStartIdx, i)));
+        inMath = false;
+      }
+      i += delim.length;
       continue;
     }
     if (inMath) {
@@ -395,63 +563,163 @@ export function validateLatexDelimiters(text: string): readonly string[] {
       else if (ch === '}') {
         braceDepth -= 1;
         if (braceDepth < 0) {
-          flags.push('UNBALANCED_LATEX_BRACES');
-          break;
+          issues.push({
+            code: 'UNBALANCED_LATEX_BRACES',
+            severity: 'error',
+            message: "Closing '}' brace without matching '{' inside math mode.",
+          });
+          braceDepth = 0;
         }
       }
     }
+    i += 1;
   }
 
   if (inMath) {
-    flags.push('UNBALANCED_MATH_DELIMITERS');
+    issues.push({
+      code: 'UNBALANCED_MATH_DELIMITERS',
+      severity: 'error',
+      message: `Unclosed math delimiter '${mathDelim}'.`,
+    });
   }
-  if (braceDepth > 0 && !flags.includes('UNBALANCED_LATEX_BRACES')) {
-    flags.push('UNBALANCED_LATEX_BRACES');
+  if (braceDepth > 0) {
+    issues.push({
+      code: 'UNBALANCED_LATEX_BRACES',
+      severity: 'error',
+      message: "Unclosed '{' brace inside math mode.",
+    });
   }
-  return flags;
+
+  const seen = new Set<string>();
+  return issues.filter((item) => {
+    if (seen.has(item.code)) return false;
+    seen.add(item.code);
+    return true;
+  });
+}
+
+export function validateLatexDelimiters(text: string): readonly string[] {
+  return validateLatexExpressions(text).map((issue) => issue.code);
+}
+
+const REVALIDATABLE_CONTENT_ERROR_CODES = new Set([
+  'INCOMPLETE_STEM',
+  'MISSING_OPTIONS',
+  'INVALID_LATEX',
+  'UNBALANCED_MATH_DELIMITERS',
+  'UNBALANCED_LATEX_BRACES',
+  'EMPTY_MATH_EXPRESSION',
+  'MALFORMED_LATEX_COMMAND',
+  'MISMATCHED_LATEX_ENVIRONMENT',
+  'UNBALANCED_LEFT_RIGHT',
+  'UNSAFE_LATEX_CONSTRUCT',
+]);
+
+const REVALIDATABLE_CONTENT_FLAGS = new Set([
+  'INCOMPLETE_STEM',
+  'MISSING_OPTIONS',
+  'INVALID_LATEX',
+  'UNSAFE_LATEX_CONSTRUCT',
+]);
+
+/**
+ * Re-validates stem, options, and explanation content deterministically while
+ * retaining every unresolved persisted error (e.g., duplicate question numbers,
+ * bad page references, blank/missing diagrams) so edits cannot silently bypass them.
+ */
+export function recomputeExtractedDraftValidation(
+  draft: ExtractedQuestionDraftRecord
+): ExtractedQuestionDraftRecord {
+  const retainedErrors: unknown[] = [];
+  for (const rawErr of draft.validationErrors) {
+    if (rawErr && typeof rawErr === 'object' && 'code' in rawErr) {
+      const code = String((rawErr as { code?: unknown }).code ?? '');
+      if (REVALIDATABLE_CONTENT_ERROR_CODES.has(code)) {
+        continue;
+      }
+    }
+    retainedErrors.push(rawErr);
+  }
+
+  const nextFlags = new Set(
+    draft.extractionFlags.filter((flag) => !REVALIDATABLE_CONTENT_FLAGS.has(flag))
+  );
+
+  if (draft.questionText.trim().length < 5) {
+    nextFlags.add('INCOMPLETE_STEM');
+    retainedErrors.push({
+      code: 'INCOMPLETE_STEM',
+      severity: 'error',
+      field: 'question_text',
+      message: 'Question stem is suspiciously short.',
+    });
+  }
+
+  const missingOpts = (['A', 'B', 'C', 'D'] as const).filter(
+    (key) => !(draft.options[key]?.trim() ?? '')
+  );
+  if (missingOpts.length > 0) {
+    nextFlags.add('MISSING_OPTIONS');
+    retainedErrors.push({
+      code: 'MISSING_OPTIONS',
+      severity: 'error',
+      field: 'options',
+      message: `Missing or empty options: ${missingOpts.join(', ')}`,
+    });
+  }
+
+  const mathSources: Array<{ field: string; value: string }> = [
+    { field: 'question_text', value: draft.questionText },
+    ...Object.entries(draft.options).map(([k, v]) => ({
+      field: `options.${k}`,
+      value: v ?? '',
+    })),
+  ];
+  if (draft.suggestedExplanation) {
+    mathSources.push({
+      field: 'suggested_explanation',
+      value: draft.suggestedExplanation,
+    });
+  }
+
+  for (const src of mathSources) {
+    for (const issue of validateLatexExpressions(src.value)) {
+      nextFlags.add('INVALID_LATEX');
+      if (issue.code === 'UNSAFE_LATEX_CONSTRUCT') {
+        nextFlags.add('UNSAFE_LATEX_CONSTRUCT');
+      }
+      retainedErrors.push({
+        code: issue.code,
+        severity: issue.severity,
+        field: src.field,
+        message: issue.message,
+      });
+    }
+  }
+
+  return {
+    ...draft,
+    extractionFlags: Array.from(nextFlags).sort(),
+    validationErrors: retainedErrors,
+  };
 }
 
 export function collectBlockingExtractionErrorMessages(
-  draft: Pick<
-    ExtractedQuestionDraftRecord,
-    'questionText' | 'options' | 'reviewStatus' | 'validationErrors'
-  >
+  draft: ExtractedQuestionDraftRecord
 ): string[] {
+  const reconciled = recomputeExtractedDraftValidation(draft);
   const issues: string[] = [];
 
-  if (draft.questionText.trim().length < 5) {
-    issues.push('Question stem is incomplete (fewer than 5 characters).');
-  }
-
-  for (const key of ['A', 'B', 'C', 'D'] as const) {
-    if (!(draft.options[key]?.trim() ?? '')) {
-      issues.push(`Option "${key}" text is missing or empty.`);
-    }
-  }
-
-  const stemLatex = validateLatexDelimiters(draft.questionText);
-  if (stemLatex.length > 0) {
-    issues.push(`Invalid LaTeX in question stem (${stemLatex.join(', ')}).`);
-  }
-  for (const [key, val] of Object.entries(draft.options)) {
-    const optLatex = validateLatexDelimiters(val ?? '');
-    if (optLatex.length > 0) {
-      issues.push(`Invalid LaTeX in option ${key} (${optLatex.join(', ')}).`);
-    }
-  }
-
-  if (draft.reviewStatus !== 'EDITED') {
-    for (const rawErr of draft.validationErrors) {
-      if (rawErr && typeof rawErr === 'object' && 'severity' in rawErr) {
-        const errObj = rawErr as { severity?: unknown; code?: unknown; message?: unknown };
-        if (errObj.severity === 'error') {
-          const code = typeof errObj.code === 'string' ? errObj.code : 'BLOCKING_ERROR';
-          const msg =
-            typeof errObj.message === 'string' && errObj.message.trim()
-              ? errObj.message.trim()
-              : 'Unresolved extraction validation error.';
-          issues.push(`${code}: ${msg}`);
-        }
+  for (const rawErr of reconciled.validationErrors) {
+    if (rawErr && typeof rawErr === 'object' && 'severity' in rawErr) {
+      const errObj = rawErr as { severity?: unknown; code?: unknown; message?: unknown };
+      if (errObj.severity === 'error') {
+        const code = typeof errObj.code === 'string' ? errObj.code : 'BLOCKING_ERROR';
+        const msg =
+          typeof errObj.message === 'string' && errObj.message.trim()
+            ? errObj.message.trim()
+            : 'Unresolved extraction validation error.';
+        issues.push(`${code}: ${msg}`);
       }
     }
   }
@@ -460,10 +728,7 @@ export function collectBlockingExtractionErrorMessages(
 }
 
 export function assertNoBlockingExtractionErrors(
-  draft: Pick<
-    ExtractedQuestionDraftRecord,
-    'questionText' | 'options' | 'reviewStatus' | 'validationErrors'
-  >
+  draft: ExtractedQuestionDraftRecord
 ): void {
   const blocking = collectBlockingExtractionErrorMessages(draft);
   if (blocking.length > 0) {

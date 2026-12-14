@@ -1469,3 +1469,147 @@ def test_heartbeat_state_machine_abort_before_during_render_boundary_and_shutdow
         release_beat.set()
         session.close()
     assert _active_heartbeat_threads() == []
+
+
+def test_abort_and_lease_loss_precedence_over_processing_exceptions() -> None:
+    import threading
+    from worker.gemini_extractor import GeminiMissingOutputError
+    from worker.schemas import PageExtractionResult
+    from worker.validators import InvalidPdfArtifactError
+
+    pdf_bytes = b"%PDF-1.7\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+
+    # 1. Abort during rendering followed by a secondary rendering exception -> cancellation wins over RENDER_ERROR
+    render_holder: Dict[str, Any] = {}
+    db_render_abort = FakeDb(
+        {
+            "job": {"id": "job-render-abort-exc", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-render-abort-exc",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/render-abort.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+
+    def abort_then_throw_render(_raw: bytes, _page: int, _dpi: int) -> Image.Image:
+        render_holder["proc"].request_abort("cancelled", "Cancelled before secondary render error")
+        raise RuntimeError("Poppler interrupted after cancel")
+
+    proc_render_abort = IngestionWorkerProcessor(
+        db=db_render_abort,
+        storage=FakeStorage(pdf_bytes),
+        extractor=GeminiPageExtractor(
+            api_key="k",
+            client=FakeInteractionsClient({"pdf_kind": "DIGITAL", "questions": []}),
+        ),
+        count_pages_fn=lambda _raw: 2,
+        render_page_fn=abort_then_throw_render,
+    )
+    render_holder["proc"] = proc_render_abort
+    res_render_abort = proc_render_abort.process_next_job()
+    assert res_render_abort is not None
+    assert res_render_abort.get("cancelled") is True
+    assert res_render_abort.get("reason") == "cancelled"
+    assert db_render_abort.failed_calls == []
+    assert db_render_abort.completed_calls == []
+
+    # 2. Lease loss during extraction followed by an extraction exception -> leaseLost wins over GEMINI error
+    extract_started = threading.Event()
+    beat_finished_or_in_flight = threading.Event()
+
+    class StealAndRaceDb(FakeDb):
+        def heartbeat_job(self, job_id: str, worker_id: str, lease_seconds: int = 300) -> Dict[str, Any]:
+            if extract_started.is_set():
+                beat_finished_or_in_flight.set()
+                return {"ok": False, "status": "PROCESSING"}
+            return {"ok": True, "status": "PROCESSING"}
+
+    db_lease_exc = StealAndRaceDb(
+        {
+            "job": {"id": "job-lease-exc", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-lease-exc",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/lease-exc.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+
+    class FailAfterStealExtractor:
+        def extract_page(self, **_kwargs: Any) -> PageExtractionResult:
+            extract_started.set()
+            assert beat_finished_or_in_flight.wait(timeout=2.0)
+            raise GeminiMissingOutputError("Stream aborted mid-response")
+
+    proc_lease_exc = IngestionWorkerProcessor(
+        db=db_lease_exc,
+        storage=FakeStorage(pdf_bytes),
+        extractor=FailAfterStealExtractor(),
+        heartbeat_interval_seconds=0.01,
+        heartbeat_timeout_seconds=0.5,
+        count_pages_fn=lambda _raw: 1,
+        render_page_fn=lambda _r, _p, _d: Image.new("RGB", (200, 200), color="white"),
+    )
+    res_lease_exc = proc_lease_exc.process_next_job()
+    assert res_lease_exc is not None
+    assert res_lease_exc.get("cancelled") is True
+    assert res_lease_exc.get("leaseLost") is True
+    assert db_lease_exc.failed_calls == []
+    assert db_lease_exc.completed_calls == []
+
+    # 3. Heartbeat failure overlapping with PDF page-count/download failure -> HEARTBEAT_FAILURE wins over INVALID_PDF
+    inspect_entered = threading.Event()
+    hb_failing = threading.Event()
+
+    class FailingHbOverPdfDb(FakeDb):
+        def heartbeat_job(self, job_id: str, worker_id: str, lease_seconds: int = 300) -> Dict[str, Any]:
+            if inspect_entered.is_set():
+                hb_failing.set()
+                raise ConnectionError("Heartbeat DB link lost")
+            return {"ok": True, "status": "PROCESSING"}
+
+    db_hb_overlap = FailingHbOverPdfDb(
+        {
+            "job": {"id": "job-hb-pdf-overlap", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-hb-pdf-overlap",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/hb-pdf.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+
+    def inspect_then_invalid_pdf(_raw: bytes) -> int:
+        inspect_entered.set()
+        assert hb_failing.wait(timeout=2.0)
+        raise InvalidPdfArtifactError("Truncated read due to aborted job")
+
+    proc_hb_overlap = IngestionWorkerProcessor(
+        db=db_hb_overlap,
+        storage=FakeStorage(pdf_bytes),
+        extractor=GeminiPageExtractor(
+            api_key="k",
+            client=FakeInteractionsClient({"pdf_kind": "DIGITAL", "questions": []}),
+        ),
+        heartbeat_interval_seconds=0.01,
+        heartbeat_timeout_seconds=0.5,
+        count_pages_fn=inspect_then_invalid_pdf,
+        render_page_fn=lambda _r, _p, _d: Image.new("RGB", (200, 200), color="white"),
+    )
+    res_hb_overlap = proc_hb_overlap.process_next_job()
+    assert res_hb_overlap is not None
+    assert len(db_hb_overlap.failed_calls) == 1
+    assert db_hb_overlap.failed_calls[0]["error_code"] == "HEARTBEAT_FAILURE"
+    assert db_hb_overlap.completed_calls == []
+    assert _active_heartbeat_threads() == []

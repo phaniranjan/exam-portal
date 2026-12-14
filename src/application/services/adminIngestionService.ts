@@ -29,6 +29,7 @@ import {
   isLowConfidenceDraft,
   PRIVATE_INGESTION_ARTIFACTS_BUCKET,
   PRIVATE_SOURCE_PDF_BUCKET,
+  recomputeExtractedDraftValidation,
   summarizeExtractionQuality,
   validateAndNormalizeIngestionUploadInput,
   validateExtractedDraftReviewTransition,
@@ -375,7 +376,8 @@ export class AdminIngestionService {
     } = {}
   ): Promise<AdminExtractionDraftQueueDto> {
     assertStaffCapability(principal, 'view_admin_portal');
-    const drafts = await this.repo.listExtractedDrafts(filter);
+    const rawDrafts = await this.repo.listExtractedDrafts(filter);
+    const drafts = rawDrafts.map((d) => recomputeExtractedDraftValidation(d));
     const sorted = [...drafts].sort((a, b) => {
       const aLow = isLowConfidenceDraft(a) ? 0 : 1;
       const bLow = isLowConfidenceDraft(b) ? 0 : 1;
@@ -438,10 +440,30 @@ export class AdminIngestionService {
               typeof input.edits.questionText === 'string' && input.edits.questionText.trim()
                 ? input.edits.questionText.trim()
                 : existing.questionText,
+            options:
+              input.edits.options &&
+              typeof input.edits.options === 'object' &&
+              !Array.isArray(input.edits.options)
+                ? (input.edits.options as Record<string, string>)
+                : existing.options,
             suggestedCorrectOption:
               typeof input.edits.suggestedCorrectOption === 'string'
                 ? input.edits.suggestedCorrectOption.trim().toUpperCase() || null
-                : existing.suggestedCorrectOption,
+                : input.edits.suggestedCorrectOption === null
+                  ? null
+                  : existing.suggestedCorrectOption,
+            suggestedExplanation:
+              typeof input.edits.suggestedExplanation === 'string'
+                ? input.edits.suggestedExplanation.trim() || null
+                : input.edits.suggestedExplanation === null
+                  ? null
+                  : existing.suggestedExplanation,
+            suggestedTopicLabel:
+              typeof input.edits.suggestedTopicLabel === 'string'
+                ? input.edits.suggestedTopicLabel.trim() || null
+                : input.edits.suggestedTopicLabel === null
+                  ? null
+                  : existing.suggestedTopicLabel,
           }
         : existing;
 
@@ -452,7 +474,7 @@ export class AdminIngestionService {
       reviewNotes: input.reviewNotes,
     });
 
-    return this.repo.reviewExtractedDraft({
+    const updated = await this.repo.reviewExtractedDraft({
       draftId: transition.draftId,
       actorUserId: principal.id,
       actorRole: transition.actorRole as 'admin' | 'content_manager' | 'reviewer',
@@ -465,6 +487,8 @@ export class AdminIngestionService {
       reviewNotes: transition.reviewNotes,
       edits: input.edits,
     });
+
+    return recomputeExtractedDraftValidation(updated);
   }
 
   async promoteApprovedDraft(

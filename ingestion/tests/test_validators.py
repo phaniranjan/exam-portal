@@ -115,6 +115,18 @@ def test_katex_validation_covers_empty_environments_unsafe_commands_and_complex_
     )
     assert any(code == "UNSAFE_LATEX_CONSTRUCT" and sev == "error" for code, sev, _msg in unsafe_issues)
 
+    # Escaped dollars and ordinary currency text vs mixed inline/display delimiters
+    assert validate_latex_expressions(r"Rohan paid \$50 and received \$20 in change.") == []
+    assert validate_latex_expressions(r"Find total for $\text{Price } \$50 + \$25$.") == []
+    assert "UNBALANCED_MATH_DELIMITERS" in [
+        c for c, _s, _m in validate_latex_expressions(r"A pencil costs $5 today.")
+    ]
+    assert validate_latex_expressions(r"Given $$a = b$$ compute $a + b$.") == []
+    mixed_mismatch = [
+        c for c, _s, _m in validate_latex_expressions(r"Given $$a = b$ and $c = d$$.")
+    ]
+    assert "UNBALANCED_MATH_DELIMITERS" in mixed_mismatch
+
 
 def test_diagram_validation_catches_blank_crops_out_of_range_pages_and_text_contradictions() -> None:
     blank_img = Image.new("RGB", (200, 200), color="white")

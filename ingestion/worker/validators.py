@@ -217,6 +217,10 @@ def validate_latex_expressions(text: str) -> List[Tuple[str, str, str]]:
     """
     Validate inline ($...$) and display ($$...$$) LaTeX expressions without
     rewriting content or rejecting valid KaTeX mathematical macros.
+    Shared contract kept aligned with src/domain/admin/ingestion.ts:
+    escaped dollars (\\$), empty spans, dangling trailing backslashes,
+    balanced {} braces, \\begin/\\end environments, \\left/\\right pairs,
+    and disallowed unsafe commands (_UNSAFE_LATEX_COMMANDS).
     """
     if not text:
         return []
