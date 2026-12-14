@@ -733,7 +733,7 @@ BEGIN
       COALESCE(dds.approved_cnt, 0) AS draft_approved_count,
       COALESCE(dds.rejected_cnt, 0) AS draft_rejected_count,
       COALESCE(dds.promoted_cnt, 0) AS draft_promoted_count,
-      COALESCE(dds.blocking_err_cnt, 0) AS draft_blocking_error_count,
+      COALESCE(dds.blocking_err_draft_cnt, 0) AS draft_blocking_error_count,
       COALESCE(dds.unresolved_issue_cnt, 0) AS unresolved_extraction_issue_count,
       COALESCE(dds.ak_verified_cnt, 0) AS answer_key_verified_count,
       COALESCE(dds.ak_awaiting_cnt, 0) AS answer_key_awaiting_count,
