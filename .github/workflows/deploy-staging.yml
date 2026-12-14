@@ -49,9 +49,7 @@ jobs:
 
       - name: Record deployment commit traceability
         id: meta
-        run: |
-          echo "commit_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
-          echo "short_sha=${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+        run: bash scripts/resolve-deploy-commit.sh "$GITHUB_OUTPUT"
 
       - name: Guard against accidental production target
         env:
@@ -253,30 +251,75 @@ jobs:
             --set-secrets="DATABASE_URL=staging-ingestion-database-url:${VER_INGESTION_DB_URL},SUPABASE_SERVICE_ROLE_KEY=staging-supabase-service-role-key:${VER_SUPABASE_SERVICE_ROLE},GEMINI_API_KEY=staging-gemini-api-key:${VER_GEMINI_API_KEY}" \
             --quiet
 
+          bash scripts/bind-staging-worker-invoker.sh \
+            --project-id "$GCP_PROJECT_ID" \
+            --region "$GCP_REGION" \
+            --deployer-sa "exam-portal-staging-deployer@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
+            --worker-rt-sa "exam-portal-staging-worker-rt@${GCP_PROJECT_ID}.iam.gserviceaccount.com"
+
       - name: Verify live deployed staging endpoints & commit SHA
         if: inputs.deploy_provider != 'verify_only_no_cloud'
         env:
+          GCP_PROJECT_ID: ${{ vars.STAGING_GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.STAGING_GCP_REGION || 'asia-south1' }}
           STAGING_BASE_URL: ${{ vars.STAGING_APP_ORIGIN }}
           STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
           OBSERVABILITY_WEBHOOK_URL: ${{ vars.STAGING_OBSERVABILITY_WEBHOOK_URL }}
           OBSERVABILITY_BEARER_TOKEN: ${{ secrets.STAGING_OBSERVABILITY_BEARER_TOKEN }}
           GIT_COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
         run: |
+          mkdir -p artifacts
           if [ -n "${{ inputs.rollback_revision }}" ]; then
-            node scripts/verify-deployed-staging.mjs --url "$STAGING_BASE_URL"
+            node scripts/verify-deployed-staging.mjs --url "$STAGING_BASE_URL" | tee artifacts/staging-validation-result.json
           elif [ -n "${STAGING_WORKER_URL:-}" ] && [ -n "${OBSERVABILITY_WEBHOOK_URL:-}" ]; then
             if [ "${{ inputs.deploy_provider }}" = "gcp_cloud_run" ]; then
-              export STAGING_WORKER_AUTH_TOKEN="$(gcloud auth print-identity-token --audiences="${STAGING_WORKER_URL}")"
+              bash scripts/bind-staging-worker-invoker.sh \
+                --verify-only \
+                --project-id "$GCP_PROJECT_ID" \
+                --region "$GCP_REGION" \
+                --deployer-sa "exam-portal-staging-deployer@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
+                --worker-rt-sa "exam-portal-staging-worker-rt@${GCP_PROJECT_ID}.iam.gserviceaccount.com"
+              WORKER_AUDIENCE="${STAGING_WORKER_URL%/}"
+              export STAGING_WORKER_AUTH_TOKEN="$(gcloud auth print-identity-token --audiences="${WORKER_AUDIENCE}")"
             fi
             node scripts/run-phase55-staging-validation.mjs \
               --profile FULL_STAGING \
               --url "$STAGING_BASE_URL" \
               --worker-url "$STAGING_WORKER_URL" \
               --telemetry-url "$OBSERVABILITY_WEBHOOK_URL" \
-              --commit-sha "$GIT_COMMIT_SHA"
+              --commit-sha "$GIT_COMMIT_SHA" | tee artifacts/staging-validation-result.json
           else
             node scripts/run-phase55-staging-validation.mjs \
               --profile WEB_ONLY \
               --url "$STAGING_BASE_URL" \
-              --commit-sha "$GIT_COMMIT_SHA"
+              --commit-sha "$GIT_COMMIT_SHA" | tee artifacts/staging-validation-result.json
           fi
+
+      - name: Emit & upload deployment traceability artifact
+        if: always() && steps.meta.outputs.commit_sha != ''
+        env:
+          RESOLVED_COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
+          RESOLVED_SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          REQUESTED_GIT_REF: ${{ inputs.git_ref }}
+          DEPLOY_PROVIDER: ${{ inputs.deploy_provider }}
+        run: |
+          mkdir -p artifacts
+          node -e '
+            const fs = require("node:fs");
+            const payload = {
+              commitSha: process.env.RESOLVED_COMMIT_SHA,
+              shortSha: process.env.RESOLVED_SHORT_SHA,
+              requestedRef: process.env.REQUESTED_GIT_REF,
+              deployProvider: process.env.DEPLOY_PROVIDER,
+              recordedAt: new Date().toISOString(),
+            };
+            fs.writeFileSync("artifacts/staging-deployment-traceability.json", JSON.stringify(payload, null, 2) + "\n");
+          '
+
+      - name: Upload staging deployment traceability artifact
+        if: always() && steps.meta.outputs.commit_sha != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-deployment-traceability-${{ steps.meta.outputs.short_sha }}
+          path: artifacts/
+          if-no-files-found: ignore

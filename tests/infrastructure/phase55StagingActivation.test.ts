@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -220,7 +220,27 @@ if [ "\${MOCK_GCLOUD_MODE:-ok}" = "perm_denied" ] && [[ "$CMD" == *"artifacts re
   exit 1
 fi
 if [ "\${MOCK_GCLOUD_MODE:-ok}" = "bad_wif" ] && [[ "$CMD" == *"providers describe"* ]]; then
-  echo "assertion.repository=='other/repo'"
+  echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027other/repo\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
+  exit 0
+fi
+if [ "\${MOCK_GCLOUD_MODE:-ok}" = "wif_wrong_issuer" ] && [[ "$CMD" == *"providers describe"* ]]; then
+  echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://evil-oidc.example.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
+  exit 0
+fi
+if [ "\${MOCK_GCLOUD_MODE:-ok}" = "wif_missing_repo_env" ] && [[ "$CMD" == *"providers describe"* ]]; then
+  echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment"}}'
+  exit 0
+fi
+if [ "\${MOCK_GCLOUD_MODE:-ok}" = "wif_bad_repo_mapping" ] && [[ "$CMD" == *"providers describe"* ]]; then
+  echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.actor","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
+  exit 0
+fi
+if [ "\${MOCK_GCLOUD_MODE:-ok}" = "wif_broad_substring" ] && [[ "$CMD" == *"providers describe"* ]]; then
+  echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027 || assertion.repository==\\u0027evil/repo\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
+  exit 0
+fi
+if [ "\${MOCK_GCLOUD_MODE:-ok}" = "wif_inactive" ] && [[ "$CMD" == *"providers describe"* ]]; then
+  echo '{"state":"DISABLED","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
   exit 0
 fi
 if [[ "$CMD" == "projects describe "* ]]; then
@@ -265,10 +285,14 @@ if [[ "$CMD" == *"workload-identity-pools create "* ]]; then
 fi
 if [[ "$CMD" == *"providers describe "* ]]; then
   if grep -qxF "wif_provider" "$STATE" 2>/dev/null; then
-    echo "assertion.repository=='phaniranjan/exam-portal' && assertion.environment=='staging'"
+    echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
     exit 0
   fi
   echo "NOT_FOUND: provider not found" >&2
+  exit 1
+fi
+if [[ "$CMD" == *"run services describe "* ]]; then
+  echo "NOT_FOUND: Cloud Run service not yet created" >&2
   exit 1
 fi
 if [[ "$CMD" == *"providers create-oidc "* ]]; then
@@ -318,18 +342,331 @@ exit 0
       );
       expect(secondOut).toContain('verified');
 
-      // Case 14: Overly broad or mismatched existing WIF provider condition must fail
+      // Case 14: Reject wrong issuer, missing repo_env, bad repository mapping, broad/substring condition, inactive state, and wrong --project-number
+      for (const badWifMode of [
+        'bad_wif',
+        'wif_wrong_issuer',
+        'wif_missing_repo_env',
+        'wif_bad_repo_mapping',
+        'wif_broad_substring',
+        'wif_inactive',
+      ]) {
+        expect(() =>
+          execFileSync(
+            'bash',
+            [scriptPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1'],
+            { env: { ...mockEnv, MOCK_GCLOUD_MODE: badWifMode }, stdio: 'pipe' }
+          )
+        ).toThrow();
+      }
+
+      // Reject supplied --project-number mismatch against actual resolved project number
       expect(() =>
         execFileSync(
           'bash',
-          [scriptPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1'],
-          { env: { ...mockEnv, MOCK_GCLOUD_MODE: 'bad_wif' }, stdio: 'pipe' }
+          [
+            scriptPath,
+            '--project-id',
+            'exam-portal-stg-01',
+            '--project-number',
+            '999999999999',
+            '--github-repo',
+            'phaniranjan/exam-portal',
+            '--region',
+            'asia-south1',
+          ],
+          { env: mockEnv, stdio: 'pipe' }
         )
       ).toThrow();
+
+      // Accept matching supplied --project-number with valid existing WIF provider
+      const retryMatchedOut = execFileSync(
+        'bash',
+        [
+          scriptPath,
+          '--project-id',
+          'exam-portal-stg-01',
+          '--project-number',
+          '123456789012',
+          '--github-repo',
+          'phaniranjan/exam-portal',
+          '--region',
+          'asia-south1',
+        ],
+        { env: mockEnv, encoding: 'utf8' }
+      );
+      expect(retryMatchedOut).toContain('verified');
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
+
+  it('resolves deployed commit_sha from checked-out git HEAD (never GITHUB_SHA) across branch and explicit SHA refs', () => {
+    const workflowPath = path.join(repoRoot, '.github/workflows/deploy-staging.yml');
+    const resolveScriptPath = path.join(repoRoot, 'scripts/resolve-deploy-commit.sh');
+    expect(existsSync(resolveScriptPath)).toBe(true);
+    execFileSync('bash', ['-n', resolveScriptPath], { stdio: 'pipe' });
+
+    const workflowSrc = readFileSync(workflowPath, 'utf8');
+    expect(workflowSrc).toContain('scripts/resolve-deploy-commit.sh');
+    expect(workflowSrc).not.toMatch(/commit_sha=\$\{?GITHUB_SHA\}?/);
+    expect(workflowSrc).not.toMatch(/github\.sha/);
+    expect(workflowSrc).toContain('steps.meta.outputs.commit_sha');
+    expect(workflowSrc).toContain('steps.meta.outputs.short_sha');
+    expect(workflowSrc).toContain('staging-deployment-traceability.json');
+    expect(workflowSrc).toContain('actions/upload-artifact@v4');
+
+    const tmpGitDir = mkdtempSync(path.join(os.tmpdir(), 'p55-gitsha-'));
+    try {
+      execFileSync('git', ['init', '-b', 'main'], { cwd: tmpGitDir, stdio: 'pipe' });
+      execFileSync('git', ['config', 'user.email', 'ci@example.org'], { cwd: tmpGitDir, stdio: 'pipe' });
+      execFileSync('git', ['config', 'user.name', 'CI Test'], { cwd: tmpGitDir, stdio: 'pipe' });
+
+      writeFileSync(path.join(tmpGitDir, 'file.txt'), 'commit-a\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: tmpGitDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'commit A'], { cwd: tmpGitDir, stdio: 'pipe' });
+      const commitA = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmpGitDir, encoding: 'utf8' }).trim();
+
+      execFileSync('git', ['checkout', '-b', 'release-candidate'], { cwd: tmpGitDir, stdio: 'pipe' });
+      writeFileSync(path.join(tmpGitDir, 'file.txt'), 'commit-b\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: tmpGitDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'commit B'], { cwd: tmpGitDir, stdio: 'pipe' });
+      const commitB = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmpGitDir, encoding: 'utf8' }).trim();
+
+      const fakeWorkflowEventSha = 'f'.repeat(40);
+      const ghOutputBranch = path.join(tmpGitDir, 'gh_out_branch.txt');
+      execFileSync('bash', [resolveScriptPath, ghOutputBranch], {
+        cwd: tmpGitDir,
+        env: { ...process.env, GITHUB_SHA: fakeWorkflowEventSha },
+        stdio: 'pipe',
+      });
+      const branchOut = readFileSync(ghOutputBranch, 'utf8');
+      expect(branchOut).toContain(`commit_sha=${commitB}`);
+      expect(branchOut).toContain(`short_sha=${commitB.slice(0, 7)}`);
+      expect(branchOut).not.toContain(fakeWorkflowEventSha);
+
+      // Explicit commit SHA checkout (detached HEAD on commitA)
+      execFileSync('git', ['checkout', commitA], { cwd: tmpGitDir, stdio: 'pipe' });
+      const ghOutputSha = path.join(tmpGitDir, 'gh_out_sha.txt');
+      execFileSync('bash', [resolveScriptPath, ghOutputSha], {
+        cwd: tmpGitDir,
+        env: { ...process.env, GITHUB_SHA: fakeWorkflowEventSha },
+        stdio: 'pipe',
+      });
+      const shaOut = readFileSync(ghOutputSha, 'utf8');
+      expect(shaOut).toContain(`commit_sha=${commitA}`);
+      expect(shaOut).toContain(`short_sha=${commitA.slice(0, 7)}`);
+      expect(shaOut).not.toContain(commitB);
+      expect(shaOut).not.toContain(fakeWorkflowEventSha);
+    } finally {
+      rmSync(tmpGitDir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it('binds and verifies private worker roles/run.invoker strictly for deployer on first deploy and repeat runs', async () => {
+    const bindScriptPath = path.join(repoRoot, 'scripts/bind-staging-worker-invoker.sh');
+    const provisionPath = path.join(repoRoot, 'infra/gcp/provision-staging.sh');
+    const workflowPath = path.join(repoRoot, '.github/workflows/deploy-staging.yml');
+
+    expect(existsSync(bindScriptPath)).toBe(true);
+    execFileSync('bash', ['-n', bindScriptPath], { stdio: 'pipe' });
+
+    const workflowSrc = readFileSync(workflowPath, 'utf8');
+    expect(workflowSrc).toContain('scripts/bind-staging-worker-invoker.sh');
+    expect(workflowSrc).toContain('--no-allow-unauthenticated');
+    expect(workflowSrc).toContain('gcloud auth print-identity-token --audiences=');
+
+    const provisionSrc = readFileSync(provisionPath, 'utf8');
+    expect(provisionSrc).toContain('bind-staging-worker-invoker.sh');
+
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'p55-worker-invoker-'));
+    const workerServer = buildSafeWorkerServer();
+    const workerPort = await listen(workerServer);
+    try {
+      const stateFile = path.join(tmpDir, 'worker_iam_state.txt');
+      const bindCallsFile = path.join(tmpDir, 'bind_calls.log');
+      const mockGcloud = path.join(tmpDir, 'gcloud');
+
+      writeFileSync(
+        mockGcloud,
+        `#!/usr/bin/env bash
+set -euo pipefail
+CMD="$*"
+if [[ "$CMD" == "projects describe "* ]]; then
+  echo "123456789012"
+  exit 0
+fi
+if [[ "$CMD" == *"run services describe exam-portal-ingestion-staging"* ]]; then
+  if ! grep -qxF "worker_deployed" "${stateFile}" 2>/dev/null; then
+    echo "NOT_FOUND: Cloud Run service not found" >&2
+    exit 1
+  fi
+  if [[ "$CMD" == *"serviceAccountName"* ]]; then
+    echo "exam-portal-staging-worker-rt@exam-portal-stg-01.iam.gserviceaccount.com"
+  else
+    echo "https://exam-portal-ingestion-staging-12345.asia-south1.run.app"
+  fi
+  exit 0
+fi
+if [[ "$CMD" == *"run services get-iam-policy exam-portal-ingestion-staging"* ]]; then
+  MODE="\${MOCK_IAM_MODE:-normal}"
+  if [ "$MODE" = "public_invoker" ]; then
+    echo '{"bindings":[{"role":"roles/run.invoker","members":["allUsers","serviceAccount:exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com"]}]}'
+    exit 0
+  fi
+  if [ "$MODE" = "verify_missing" ] || [ "$MODE" = "bind_fail" ]; then
+    echo '{"bindings":[]}'
+    exit 0
+  fi
+  if grep -qxF "invoker_bound" "${stateFile}" 2>/dev/null; then
+    echo '{"bindings":[{"role":"roles/run.invoker","members":["serviceAccount:exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com"]}]}'
+  else
+    echo '{"bindings":[]}'
+  fi
+  exit 0
+fi
+if [[ "$CMD" == *"run services add-iam-policy-binding exam-portal-ingestion-staging"* ]]; then
+  if [ "\${MOCK_IAM_MODE:-normal}" = "bind_fail" ]; then
+    echo "PERMISSION_DENIED: cannot update IAM policy" >&2
+    exit 1
+  fi
+  echo "$CMD" >> "${bindCallsFile}"
+  echo "invoker_bound" >> "${stateFile}"
+  exit 0
+fi
+if [[ "$CMD" == *"artifacts repositories describe"* ]]; then
+  if grep -qxF "ar_created" "${stateFile}" 2>/dev/null; then echo "DOCKER"; exit 0; fi
+  echo "NOT_FOUND" >&2; exit 1
+fi
+if [[ "$CMD" == *"artifacts repositories create"* ]]; then echo "ar_created" >> "${stateFile}"; exit 0; fi
+if [[ "$CMD" == *"iam service-accounts describe "* ]]; then
+  SA="$(printf '%s' "$CMD" | awk '{print $4}')"
+  if grep -qxF "sa_\${SA}" "${stateFile}" 2>/dev/null; then exit 0; fi
+  echo "NOT_FOUND" >&2; exit 1
+fi
+if [[ "$CMD" == *"iam service-accounts create "* ]]; then
+  echo "sa_$(printf '%s' "$CMD" | awk '{print $4}')@exam-portal-stg-01.iam.gserviceaccount.com" >> "${stateFile}"
+  exit 0
+fi
+if [[ "$CMD" == *"workload-identity-pools describe "* ]]; then
+  if grep -qxF "wif_pool" "${stateFile}" 2>/dev/null; then echo "ACTIVE"; exit 0; fi
+  echo "NOT_FOUND" >&2; exit 1
+fi
+if [[ "$CMD" == *"workload-identity-pools create "* ]]; then echo "wif_pool" >> "${stateFile}"; exit 0; fi
+if [[ "$CMD" == *"providers describe "* ]]; then
+  if grep -qxF "wif_provider" "${stateFile}" 2>/dev/null; then
+    echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
+    exit 0
+  fi
+  echo "NOT_FOUND" >&2; exit 1
+fi
+if [[ "$CMD" == *"providers create-oidc "* ]]; then echo "wif_provider" >> "${stateFile}"; exit 0; fi
+if [[ "$CMD" == *"secrets describe "* ]]; then
+  SEC="$(printf '%s' "$CMD" | awk '{print $3}')"
+  if grep -qxF "sec_\${SEC}" "${stateFile}" 2>/dev/null; then exit 0; fi
+  echo "NOT_FOUND" >&2; exit 1
+fi
+if [[ "$CMD" == *"secrets create "* ]]; then
+  SEC="$(printf '%s' "$CMD" | awk '{print $3}')"
+  echo "sec_\${SEC}" >> "${stateFile}"; exit 0
+fi
+exit 0
+`,
+        'utf8'
+      );
+      chmodSync(mockGcloud, 0o755);
+
+      const envWithMock = { ...process.env, PATH: `${tmpDir}:${process.env.PATH ?? ''}` };
+
+      // 1. First deployment pre-provisioning: worker does NOT exist yet -> succeeds without broad/public grants
+      execFileSync(
+        'bash',
+        [provisionPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1'],
+        { env: envWithMock, stdio: 'pipe' }
+      );
+      expect(existsSync(bindCallsFile)).toBe(false);
+
+      // 2. Worker deployed -> bind-staging-worker-invoker binds deployer roles/run.invoker and verifies policy
+      appendFileSync(stateFile, 'worker_deployed\n', 'utf8');
+      const firstBindOut = execFileSync(
+        'bash',
+        [
+          bindScriptPath,
+          '--project-id',
+          'exam-portal-stg-01',
+          '--region',
+          'asia-south1',
+          '--deployer-sa',
+          'exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com',
+        ],
+        { env: envWithMock, encoding: 'utf8' }
+      );
+      expect(firstBindOut).toContain('https://exam-portal-ingestion-staging-12345.asia-south1.run.app');
+      expect(readFileSync(bindCallsFile, 'utf8').trim().split('\n')).toHaveLength(1);
+
+      // 3. Authenticated probe succeeds with bearer token after binding
+      const webSrv = buildSafeWebServer();
+      const telSrv = createServer((_req, res) => {
+        res.statusCode = 202;
+        res.end('ok');
+      });
+      const [webPort, telPort] = await Promise.all([listen(webSrv), listen(telSrv)]);
+      try {
+        const probeRes = await runPhase55StagingActivationValidation({
+          profile: 'FULL_STAGING',
+          webBaseUrl: `http://127.0.0.1:${webPort}`,
+          workerBaseUrl: `http://127.0.0.1:${workerPort}`,
+          workerAuthBearerToken: 'oidc-identity-token-for-worker',
+          telemetryWebhookUrl: `http://127.0.0.1:${telPort}/ingest`,
+          expectedCommitSha: 'abc9876',
+          allowLoopbackTestOnly: true,
+        });
+        expect(probeRes.passed).toBe(true);
+        expect(probeRes.checks.workerReady).toBe(true);
+      } finally {
+        await Promise.all([closeServer(webSrv), closeServer(telSrv)]);
+      }
+
+      // 4. Repeat deployment is idempotent and does NOT add duplicate bindings
+      const repeatOut = execFileSync(
+        'bash',
+        [
+          bindScriptPath,
+          '--project-id',
+          'exam-portal-stg-01',
+          '--region',
+          'asia-south1',
+          '--deployer-sa',
+          'exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com',
+        ],
+        { env: envWithMock, encoding: 'utf8' }
+      );
+      expect(repeatOut).toContain('VERIFIED');
+      expect(readFileSync(bindCallsFile, 'utf8').trim().split('\n')).toHaveLength(1);
+
+      // 5. Failure to create or verify binding (public allUsers, missing deployer, or bind failure) MUST fail closed
+      for (const failMode of ['public_invoker', 'verify_missing', 'bind_fail']) {
+        expect(() =>
+          execFileSync(
+            'bash',
+            [
+              bindScriptPath,
+              '--project-id',
+              'exam-portal-stg-01',
+              '--region',
+              'asia-south1',
+              '--deployer-sa',
+              'exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com',
+            ],
+            { env: { ...envWithMock, MOCK_IAM_MODE: failMode }, stdio: 'pipe' }
+          )
+        ).toThrow();
+      }
+    } finally {
+      await closeServer(workerServer);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 20_000);
 
   it('fixes commitShaMatched in stagingVerifier and rejects negative/unapproved web, worker, telemetry, leak, and timeout scenarios', async () => {
     const webOk = buildSafeWebServer();
@@ -577,5 +914,5 @@ exit 0
         closeServer(telOk),
       ]);
     }
-  });
+  }, 15_000);
 });

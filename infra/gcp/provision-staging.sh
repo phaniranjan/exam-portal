@@ -257,20 +257,64 @@ ensure_wif_provider() {
     return 0
   fi
 
-  local existing_condition=""
+  local provider_json=""
   local err_file
   err_file="$(mktemp)"
-  if existing_condition="$(gcloud iam workload-identity-pools providers describe "${provider_id}" \
+  if provider_json="$(gcloud iam workload-identity-pools providers describe "${provider_id}" \
       --location="global" \
       --workload-identity-pool="${pool_id}" \
       --project="${PROJECT_ID}" \
-      --format="value(attributeCondition)" 2>"$err_file")"; then
+      --format="json" 2>"$err_file")"; then
     rm -f "$err_file"
-    if [[ "$existing_condition" != *"assertion.repository=='${GITHUB_REPO}'"* ]] || [[ "$existing_condition" != *"assertion.environment=='staging'"* ]]; then
-      echo "Existing OIDC WIF provider '${provider_id}' has invalid/broad attributeCondition: ${existing_condition}" >&2
-      return 1
-    fi
-    echo "[VERIFIED] OIDC WIF provider verified: ${provider_id}"
+    PROVIDER_JSON="$provider_json" EXPECTED_GITHUB_REPO="${GITHUB_REPO}" node -e '
+      let provider;
+      try {
+        provider = JSON.parse(process.env.PROVIDER_JSON || "");
+      } catch {
+        console.error("Existing OIDC WIF provider describe output was not valid JSON.");
+        process.exit(1);
+      }
+      const expectedRepo = process.env.EXPECTED_GITHUB_REPO;
+      if (provider.state !== "ACTIVE") {
+        console.error("Existing OIDC WIF provider is not ACTIVE (state=" + String(provider.state) + ").");
+        process.exit(1);
+      }
+      const issuerUri = provider.oidc && typeof provider.oidc.issuerUri === "string" ? provider.oidc.issuerUri : "";
+      if (issuerUri !== "https://token.actions.githubusercontent.com") {
+        console.error("Existing OIDC WIF provider has unexpected issuerUri: " + issuerUri);
+        process.exit(1);
+      }
+      const mapping = provider.attributeMapping && typeof provider.attributeMapping === "object" ? provider.attributeMapping : {};
+      if (mapping["google.subject"] !== "assertion.sub") {
+        console.error("Existing OIDC WIF provider missing/invalid google.subject mapping.");
+        process.exit(1);
+      }
+      if (mapping["attribute.repository"] !== "assertion.repository") {
+        console.error("Existing OIDC WIF provider missing/invalid attribute.repository mapping.");
+        process.exit(1);
+      }
+      if (mapping["attribute.environment"] !== "assertion.environment") {
+        console.error("Existing OIDC WIF provider missing/invalid attribute.environment mapping.");
+        process.exit(1);
+      }
+      const rawRepoEnv = typeof mapping["attribute.repo_env"] === "string" ? mapping["attribute.repo_env"].replace(/\s+/g, "") : "";
+      if (
+        rawRepoEnv !== "assertion.repository+\x27:\x27+assertion.environment" &&
+        rawRepoEnv !== "assertion.repository+\":\"+assertion.environment"
+      ) {
+        console.error("Existing OIDC WIF provider missing/invalid attribute.repo_env mapping.");
+        process.exit(1);
+      }
+      const cond = typeof provider.attributeCondition === "string" ? provider.attributeCondition.trim() : "";
+      const exactMatch = cond.match(
+        /^\s*assertion\.repository\s*==\s*([\x27"])([^\x27"]+)\1\s*&&\s*assertion\.environment\s*==\s*([\x27"])staging\3\s*$/
+      );
+      if (!exactMatch || exactMatch[2] !== expectedRepo) {
+        console.error("Existing OIDC WIF provider has invalid or broad attributeCondition: " + cond);
+        process.exit(1);
+      }
+    '
+    echo "[VERIFIED] OIDC WIF provider verified (ACTIVE, issuer, exact condition, attribute mappings): ${provider_id}"
     return 0
   fi
 
@@ -389,32 +433,52 @@ gcloud_exec gcloud iam service-accounts add-iam-policy-binding "${WORKER_RUNTIME
   --role="roles/iam.serviceAccountUser" \
   --project="${PROJECT_ID}"
 
-# 4. Authenticated invocation on IAM-restricted worker service if already deployed (CI OIDC probing).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+# 4. Authenticated invocation on IAM-restricted worker service via shared bind-staging-worker-invoker helper.
+#    If the worker does not exist yet on first provisioning, deploy-staging.yml binds and verifies immediately after worker creation.
 if [ "$DRY_RUN" = true ]; then
-  echo "[DRY-RUN] (when exam-portal-ingestion-staging exists) gcloud run services add-iam-policy-binding exam-portal-ingestion-staging --region=${REGION} --project=${PROJECT_ID} --member=serviceAccount:${DEPLOYER_EMAIL} --role=roles/run.invoker"
-elif gcloud run services describe "exam-portal-ingestion-staging" --region="${REGION}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
-  gcloud_exec gcloud run services add-iam-policy-binding "exam-portal-ingestion-staging" \
-    --region="${REGION}" \
-    --project="${PROJECT_ID}" \
-    --member="serviceAccount:${DEPLOYER_EMAIL}" \
-    --role="roles/run.invoker" >/dev/null
-  echo "[VERIFIED] Worker invoker binding applied for deployer on exam-portal-ingestion-staging"
+  echo "[DRY-RUN] (when exam-portal-ingestion-staging exists) bash scripts/bind-staging-worker-invoker.sh --project-id ${PROJECT_ID} --region ${REGION} --deployer-sa ${DEPLOYER_EMAIL}"
+else
+  local_worker_err="$(mktemp)"
+  if gcloud run services describe "exam-portal-ingestion-staging" --region="${REGION}" --project="${PROJECT_ID}" --format="value(status.url)" >/dev/null 2>"$local_worker_err"; then
+    rm -f "$local_worker_err"
+    bash "${REPO_ROOT}/scripts/bind-staging-worker-invoker.sh" \
+      --project-id "${PROJECT_ID}" \
+      --region "${REGION}" \
+      --deployer-sa "${DEPLOYER_EMAIL}"
+  else
+    worker_err_msg="$(cat "$local_worker_err")"
+    rm -f "$local_worker_err"
+    if is_not_found_error "$worker_err_msg"; then
+      echo "[INFO] Worker service exam-portal-ingestion-staging not yet deployed; deploy-staging.yml binds deployer roles/run.invoker immediately after creation."
+    else
+      echo "Failed to inspect worker Cloud Run service 'exam-portal-ingestion-staging': ${worker_err_msg}" >&2
+      exit 1
+    fi
+  fi
 fi
 
 # Workload Identity Federation scoped strictly to repo_env == <GITHUB_REPO>:staging
 ensure_wif_pool "${WIF_POOL}"
 ensure_wif_provider "${WIF_POOL}" "${WIF_PROVIDER}"
 
-if [ -z "$PROJECT_NUMBER" ]; then
-  if [ "$DRY_RUN" = true ]; then
+if [ "$DRY_RUN" = true ]; then
+  if [ -z "$PROJECT_NUMBER" ]; then
     PROJECT_NUMBER="<PROJECT_NUMBER>"
-  else
-    PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format="value(projectNumber)" | tr -d '[:space:]')"
-    if [[ ! "$PROJECT_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
-      echo "Failed to resolve valid numeric project number for '${PROJECT_ID}' (got '${PROJECT_NUMBER}')." >&2
-      exit 1
-    fi
   fi
+else
+  ACTUAL_PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format="value(projectNumber)" | tr -d '[:space:]')"
+  if [[ ! "$ACTUAL_PROJECT_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Failed to resolve valid numeric project number for '${PROJECT_ID}' (got '${ACTUAL_PROJECT_NUMBER}')." >&2
+    exit 1
+  fi
+  if [ -n "$PROJECT_NUMBER" ] && [ "$PROJECT_NUMBER" != "$ACTUAL_PROJECT_NUMBER" ]; then
+    echo "Supplied --project-number '${PROJECT_NUMBER}' does not match actual GCP project number '${ACTUAL_PROJECT_NUMBER}' for '${PROJECT_ID}'." >&2
+    exit 1
+  fi
+  PROJECT_NUMBER="$ACTUAL_PROJECT_NUMBER"
 fi
 
 WIF_MEMBER="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL}/attribute.repo_env/${GITHUB_REPO}:staging"
