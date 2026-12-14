@@ -220,13 +220,22 @@ jobs:
           docker push "$IMAGE_WEB"
           docker push "$IMAGE_WORKER"
 
+          # Verify bootstrap pre-created both Cloud Run services and established IAM policies;
+          # routine CI uses only service-level roles/run.developer (no run.services.setIamPolicy in CI).
+          gcloud run services describe exam-portal-web-staging --region="$GCP_REGION" --project="$GCP_PROJECT_ID" --format="value(status.url)" >/dev/null
+          bash scripts/bind-staging-worker-invoker.sh \
+            --verify-only \
+            --project-id "$GCP_PROJECT_ID" \
+            --region "$GCP_REGION" \
+            --deployer-sa "exam-portal-staging-deployer@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
+            --worker-rt-sa "exam-portal-staging-worker-rt@${GCP_PROJECT_ID}.iam.gserviceaccount.com"
+
           gcloud run deploy exam-portal-web-staging \
             --image="$IMAGE_WEB" \
             --service-account="exam-portal-staging-web-rt@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
             --region="$GCP_REGION" \
             --project="$GCP_PROJECT_ID" \
             --port=3000 \
-            --allow-unauthenticated \
             --min-instances=1 \
             --max-instances=4 \
             --cpu=1 \
@@ -241,7 +250,6 @@ jobs:
             --region="$GCP_REGION" \
             --project="$GCP_PROJECT_ID" \
             --port=8081 \
-            --no-allow-unauthenticated \
             --no-cpu-throttling \
             --min-instances=1 \
             --max-instances=1 \
@@ -252,6 +260,7 @@ jobs:
             --quiet
 
           bash scripts/bind-staging-worker-invoker.sh \
+            --verify-only \
             --project-id "$GCP_PROJECT_ID" \
             --region "$GCP_REGION" \
             --deployer-sa "exam-portal-staging-deployer@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \

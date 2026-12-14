@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { verifyDeployedStagingEndpoints } from '@/src/infrastructure/deployment/stagingVerifier';
 import { runPhase55StagingActivationValidation } from '@/src/infrastructure/deployment/stagingActivationSuite';
+import { auditStagingIamPosture } from '@/src/infrastructure/deployment/gcpIamAudit';
 
 const repoRoot = process.cwd();
 
@@ -146,6 +147,231 @@ async function closeServer(srv: ReturnType<typeof createServer>): Promise<void> 
   await new Promise<void>((resolve, reject) => srv.close((err) => (err ? reject(err) : resolve())));
 }
 
+function writeStatefulMockGcloud(tmpDir: string, options: {
+  readonly stateFile: string;
+  readonly iamFile: string;
+  readonly bindCallsFile?: string;
+  readonly skipWorkerBootstrapDeploy?: boolean;
+}): string {
+  const mockGcloud = path.join(tmpDir, 'gcloud');
+
+  writeFileSync(
+    mockGcloud,
+    `#!/usr/bin/env bash
+set -euo pipefail
+STATE="${options.stateFile}"
+IAM_FILE="${options.iamFile}"
+CMD="$*"
+
+add_iam() {
+  local line="$1|$2|$3"
+  grep -qxF "$line" "$IAM_FILE" 2>/dev/null || printf '%s\n' "$line" >> "$IAM_FILE"
+}
+
+get_iam() {
+  local target="$1"
+  if [ ! -f "$IAM_FILE" ]; then echo '{"bindings":[]}'; return 0; fi
+  awk -F'|' -v tgt="$target" '
+    $1 == tgt {
+      if (!($2 in seen)) { roles[++rc] = $2; seen[$2] = 1 }
+      m[$2] = (m[$2] ? m[$2] "," : "") "\\"" $3 "\\""
+    }
+    END {
+      printf "{\\"bindings\\":["
+      for (i = 1; i <= rc; i++) {
+        r = roles[i]
+        printf "%s{\\"role\\":\\"%s\\",\\"members\\":[%s]}", (i > 1 ? "," : ""), r, m[r]
+      }
+      print "]}"
+    }
+  ' "$IAM_FILE"
+}
+
+get_flag_val() {
+  local prefix="$1"
+  for a in "\${ARGS[@]}"; do
+    case "$a" in
+      \${prefix}=*) printf '%s' "\${a#*=}"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+ARGS=("$@")
+
+if [ "\${MOCK_GCLOUD_MODE:-ok}" = "perm_denied" ] && [[ "$CMD" == *"artifacts repositories describe"* ]]; then
+  echo "ERROR: (gcloud.artifacts.repositories.describe) PERMISSION_DENIED: Caller does not have permission" >&2
+  exit 1
+fi
+if [ "\${MOCK_GCLOUD_MODE:-ok}" = "bad_wif" ] && [[ "$CMD" == *"providers describe"* ]]; then
+  echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027other/repo\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
+  exit 0
+fi
+if [ "\${MOCK_GCLOUD_MODE:-ok}" = "wif_wrong_issuer" ] && [[ "$CMD" == *"providers describe"* ]]; then
+  echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://evil-oidc.example.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
+  exit 0
+fi
+if [ "\${MOCK_GCLOUD_MODE:-ok}" = "wif_missing_repo_env" ] && [[ "$CMD" == *"providers describe"* ]]; then
+  echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment"}}'
+  exit 0
+fi
+if [ "\${MOCK_GCLOUD_MODE:-ok}" = "wif_bad_repo_mapping" ] && [[ "$CMD" == *"providers describe"* ]]; then
+  echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.actor","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
+  exit 0
+fi
+if [ "\${MOCK_GCLOUD_MODE:-ok}" = "wif_broad_substring" ] && [[ "$CMD" == *"providers describe"* ]]; then
+  echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027 || assertion.repository==\\u0027evil/repo\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
+  exit 0
+fi
+if [ "\${MOCK_GCLOUD_MODE:-ok}" = "wif_inactive" ] && [[ "$CMD" == *"providers describe"* ]]; then
+  echo '{"state":"DISABLED","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
+  exit 0
+fi
+
+if [[ "$CMD" == "projects describe "* ]]; then
+  echo "123456789012"
+  exit 0
+fi
+if [[ "$CMD" == "projects get-iam-policy "* ]]; then
+  echo '{"bindings":[{"role":"roles/owner","members":["user:owner@example.org"]}]}'
+  exit 0
+fi
+
+if [[ "$CMD" == "artifacts repositories describe "* ]]; then
+  if grep -qxF "ar_created" "$STATE" 2>/dev/null; then echo "DOCKER"; exit 0; fi
+  echo "NOT_FOUND: repository not found" >&2; exit 1
+fi
+if [[ "$CMD" == "artifacts repositories create "* ]]; then echo "ar_created" >> "$STATE"; exit 0; fi
+if [[ "$CMD" == "artifacts repositories get-iam-policy "* ]]; then
+  if ! grep -qxF "ar_created" "$STATE" 2>/dev/null; then echo "NOT_FOUND" >&2; exit 1; fi
+  get_iam "ar:\${ARGS[3]}"
+  exit 0
+fi
+if [[ "$CMD" == "artifacts repositories add-iam-policy-binding "* ]]; then
+  ROLE="$(get_flag_val --role)"; MEMBER="$(get_flag_val --member)"
+  add_iam "ar:\${ARGS[3]}" "$ROLE" "$MEMBER"
+  exit 0
+fi
+
+if [[ "$CMD" == "iam service-accounts describe "* ]]; then
+  SA="\${ARGS[3]}"
+  if grep -qxF "sa_\${SA}" "$STATE" 2>/dev/null; then exit 0; fi
+  echo "NOT_FOUND: SA not found" >&2; exit 1
+fi
+if [[ "$CMD" == "iam service-accounts create "* ]]; then
+  echo "sa_\${ARGS[3]}@exam-portal-stg-01.iam.gserviceaccount.com" >> "$STATE"
+  exit 0
+fi
+if [[ "$CMD" == "iam service-accounts get-iam-policy "* ]]; then
+  SA="\${ARGS[3]}"
+  if ! grep -qxF "sa_\${SA}" "$STATE" 2>/dev/null; then echo "NOT_FOUND" >&2; exit 1; fi
+  get_iam "sa:\${SA}"
+  exit 0
+fi
+if [[ "$CMD" == "iam service-accounts add-iam-policy-binding "* ]]; then
+  SA="\${ARGS[3]}"; ROLE="$(get_flag_val --role)"; MEMBER="$(get_flag_val --member)"
+  add_iam "sa:\${SA}" "$ROLE" "$MEMBER"
+  exit 0
+fi
+
+if [[ "$CMD" == "iam workload-identity-pools describe "* ]]; then
+  if grep -qxF "wif_pool" "$STATE" 2>/dev/null; then echo "ACTIVE"; exit 0; fi
+  echo "NOT_FOUND: pool not found" >&2; exit 1
+fi
+if [[ "$CMD" == "iam workload-identity-pools create "* ]]; then echo "wif_pool" >> "$STATE"; exit 0; fi
+if [[ "$CMD" == "iam workload-identity-pools providers describe "* ]]; then
+  if grep -qxF "wif_provider" "$STATE" 2>/dev/null; then
+    echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
+    exit 0
+  fi
+  echo "NOT_FOUND: provider not found" >&2; exit 1
+fi
+if [[ "$CMD" == "iam workload-identity-pools providers create-oidc "* ]]; then echo "wif_provider" >> "$STATE"; exit 0; fi
+
+if [[ "$CMD" == "secrets describe "* ]]; then
+  SEC="\${ARGS[2]}"
+  if grep -qxF "sec_\${SEC}" "$STATE" 2>/dev/null; then exit 0; fi
+  echo "NOT_FOUND: secret not found" >&2; exit 1
+fi
+if [[ "$CMD" == "secrets create "* ]]; then echo "sec_\${ARGS[2]}" >> "$STATE"; exit 0; fi
+if [[ "$CMD" == "secrets get-iam-policy "* ]]; then
+  SEC="\${ARGS[2]}"
+  if ! grep -qxF "sec_\${SEC}" "$STATE" 2>/dev/null; then echo "NOT_FOUND" >&2; exit 1; fi
+  get_iam "sec:\${SEC}"
+  exit 0
+fi
+if [[ "$CMD" == "secrets add-iam-policy-binding "* ]]; then
+  SEC="\${ARGS[2]}"; ROLE="$(get_flag_val --role)"; MEMBER="$(get_flag_val --member)"
+  add_iam "sec:\${SEC}" "$ROLE" "$MEMBER"
+  exit 0
+fi
+
+if [[ "$CMD" == "run deploy "* ]]; then
+  SVC="\${ARGS[2]}"
+  echo "cr_\${SVC}" >> "$STATE"
+  SA="$(get_flag_val --service-account || true)"
+  if [ -n "$SA" ]; then echo "cr_sa_\${SVC}=\${SA}" >> "$STATE"; fi
+  for a in "\${ARGS[@]}"; do
+    if [ "$a" = "--allow-unauthenticated" ]; then
+      add_iam "cr:\${SVC}" "roles/run.invoker" "allUsers"
+    fi
+  done
+  exit 0
+fi
+if [[ "$CMD" == "run services describe "* ]]; then
+  SVC="\${ARGS[3]}"
+  if ! grep -qxF "cr_\${SVC}" "$STATE" 2>/dev/null; then
+    echo "NOT_FOUND: Cloud Run service not found" >&2; exit 1
+  fi
+  if [[ "$CMD" == *"serviceAccountName"* ]]; then
+    if [ "$SVC" = "exam-portal-ingestion-staging" ]; then
+      echo "exam-portal-staging-worker-rt@exam-portal-stg-01.iam.gserviceaccount.com"
+    else
+      echo "exam-portal-staging-web-rt@exam-portal-stg-01.iam.gserviceaccount.com"
+    fi
+  else
+    echo "https://\${SVC}-12345.asia-south1.run.app"
+  fi
+  exit 0
+fi
+if [[ "$CMD" == "run services get-iam-policy "* ]]; then
+  SVC="\${ARGS[3]}"
+  MODE="\${MOCK_IAM_MODE:-normal}"
+  if [ "$SVC" = "exam-portal-ingestion-staging" ]; then
+    if [ "$MODE" = "public_invoker" ]; then
+      echo '{"bindings":[{"role":"roles/run.invoker","members":["allUsers","serviceAccount:exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com"]}]}'
+      exit 0
+    fi
+    if [ "$MODE" = "verify_missing" ] || [ "$MODE" = "bind_fail" ]; then
+      echo '{"bindings":[]}'
+      exit 0
+    fi
+  fi
+  if ! grep -qxF "cr_\${SVC}" "$STATE" 2>/dev/null; then
+    echo "NOT_FOUND: Cloud Run service not found" >&2; exit 1
+  fi
+  get_iam "cr:\${SVC}"
+  exit 0
+fi
+if [[ "$CMD" == "run services add-iam-policy-binding "* ]]; then
+  SVC="\${ARGS[3]}"; ROLE="$(get_flag_val --role)"; MEMBER="$(get_flag_val --member)"
+  if [ "$SVC" = "exam-portal-ingestion-staging" ] && [ "$ROLE" = "roles/run.invoker" ]; then
+    if [ "\${MOCK_IAM_MODE:-normal}" = "bind_fail" ]; then
+      echo "PERMISSION_DENIED: cannot update IAM policy" >&2; exit 1
+    fi
+    ${options.bindCallsFile ? `echo "$CMD" >> "${options.bindCallsFile}"` : ''}
+  fi
+  add_iam "cr:\${SVC}" "$ROLE" "$MEMBER"
+  exit 0
+fi
+exit 0
+`,
+    'utf8'
+  );
+  chmodSync(mockGcloud, 0o755);
+  return mockGcloud;
+}
+
 describe('Phase 5.5 cloud staging provisioning & activation validation (TDD)', () => {
   it('defines secret-free staging inventory & approved service targets allowlist', () => {
     const invPath = path.join(repoRoot, 'infra/staging/staging-inventory.json');
@@ -181,13 +407,17 @@ describe('Phase 5.5 cloud staging provisioning & activation validation (TDD)', (
     expect(scriptSrc).toContain('roles/iam.workloadIdentityUser');
     expect(scriptSrc).toContain('assertion.environment==\'staging\'');
     expect(scriptSrc).toContain('attribute.repo_env');
-    // Least-privilege separation: web & worker have distinct secret bindings; deployer scoped on AR repo + runtime SAs
+    // Least-privilege separation: web & worker have distinct secret bindings; deployer scoped on AR repo, runtime SAs, and Cloud Run services (never project-wide run.developer or tokenCreator)
     expect(scriptSrc).toContain('exam-portal-staging-deployer');
     expect(scriptSrc).toContain('exam-portal-staging-web-rt');
     expect(scriptSrc).toContain('exam-portal-staging-worker-rt');
     expect(scriptSrc).toContain('gcloud artifacts repositories add-iam-policy-binding');
+    expect(scriptSrc).toContain('gcloud run services add-iam-policy-binding');
+    expect(scriptSrc).toContain('scripts/audit-staging-iam.mjs');
+    expect(scriptSrc).not.toMatch(/projects add-iam-policy-binding.*roles\/run\.developer/);
     expect(scriptSrc).not.toMatch(/projects add-iam-policy-binding.*roles\/artifactregistry\.writer/);
     expect(scriptSrc).not.toMatch(/projects add-iam-policy-binding.*roles\/secretmanager/);
+    expect(scriptSrc).not.toMatch(/add-iam-policy-binding.*roles\/iam\.serviceAccountTokenCreator/);
     expect(scriptSrc).not.toContain('principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL}/*');
 
     // Rejects production project ID and unapproved region
@@ -204,119 +434,12 @@ describe('Phase 5.5 cloud staging provisioning & activation validation (TDD)', (
       )
     ).toThrow();
 
-    // Test retry idempotency, permission error failure (Case 12 & 13), and WIF attribute validation with mock gcloud
+    // Test retry idempotency, permission error failure, WIF attribute validation, and IAM audit with stateful mock gcloud
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'p55-gcloud-'));
     try {
       const stateFile = path.join(tmpDir, 'gcloud_state.txt');
-      const mockGcloud = path.join(tmpDir, 'gcloud');
-      writeFileSync(
-        mockGcloud,
-        `#!/usr/bin/env bash
-set -euo pipefail
-STATE="${stateFile}"
-CMD="$*"
-if [ "\${MOCK_GCLOUD_MODE:-ok}" = "perm_denied" ] && [[ "$CMD" == *"artifacts repositories describe"* ]]; then
-  echo "ERROR: (gcloud.artifacts.repositories.describe) PERMISSION_DENIED: Caller does not have permission" >&2
-  exit 1
-fi
-if [ "\${MOCK_GCLOUD_MODE:-ok}" = "bad_wif" ] && [[ "$CMD" == *"providers describe"* ]]; then
-  echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027other/repo\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
-  exit 0
-fi
-if [ "\${MOCK_GCLOUD_MODE:-ok}" = "wif_wrong_issuer" ] && [[ "$CMD" == *"providers describe"* ]]; then
-  echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://evil-oidc.example.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
-  exit 0
-fi
-if [ "\${MOCK_GCLOUD_MODE:-ok}" = "wif_missing_repo_env" ] && [[ "$CMD" == *"providers describe"* ]]; then
-  echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment"}}'
-  exit 0
-fi
-if [ "\${MOCK_GCLOUD_MODE:-ok}" = "wif_bad_repo_mapping" ] && [[ "$CMD" == *"providers describe"* ]]; then
-  echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.actor","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
-  exit 0
-fi
-if [ "\${MOCK_GCLOUD_MODE:-ok}" = "wif_broad_substring" ] && [[ "$CMD" == *"providers describe"* ]]; then
-  echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027 || assertion.repository==\\u0027evil/repo\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
-  exit 0
-fi
-if [ "\${MOCK_GCLOUD_MODE:-ok}" = "wif_inactive" ] && [[ "$CMD" == *"providers describe"* ]]; then
-  echo '{"state":"DISABLED","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
-  exit 0
-fi
-if [[ "$CMD" == "projects describe "* ]]; then
-  echo "123456789012"
-  exit 0
-fi
-if [[ "$CMD" == *"artifacts repositories describe"* ]]; then
-  if grep -qxF "ar_created" "$STATE" 2>/dev/null; then
-    echo "DOCKER"
-    exit 0
-  fi
-  echo "NOT_FOUND: repository not found" >&2
-  exit 1
-fi
-if [[ "$CMD" == *"artifacts repositories create"* ]]; then
-  echo "ar_created" >> "$STATE"
-  exit 0
-fi
-if [[ "$CMD" == *"iam service-accounts describe "* ]]; then
-  SA="$(printf '%s' "$CMD" | awk '{print $4}')"
-  if grep -qxF "sa_\${SA}" "$STATE" 2>/dev/null; then
-    exit 0
-  fi
-  echo "NOT_FOUND: service account does not exist" >&2
-  exit 1
-fi
-if [[ "$CMD" == *"iam service-accounts create "* ]]; then
-  echo "sa_$(printf '%s' "$CMD" | awk '{print $4}')@exam-portal-stg-01.iam.gserviceaccount.com" >> "$STATE"
-  exit 0
-fi
-if [[ "$CMD" == *"workload-identity-pools describe "* ]]; then
-  if grep -qxF "wif_pool" "$STATE" 2>/dev/null; then
-    echo "ACTIVE"
-    exit 0
-  fi
-  echo "NOT_FOUND: pool not found" >&2
-  exit 1
-fi
-if [[ "$CMD" == *"workload-identity-pools create "* ]]; then
-  echo "wif_pool" >> "$STATE"
-  exit 0
-fi
-if [[ "$CMD" == *"providers describe "* ]]; then
-  if grep -qxF "wif_provider" "$STATE" 2>/dev/null; then
-    echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
-    exit 0
-  fi
-  echo "NOT_FOUND: provider not found" >&2
-  exit 1
-fi
-if [[ "$CMD" == *"run services describe "* ]]; then
-  echo "NOT_FOUND: Cloud Run service not yet created" >&2
-  exit 1
-fi
-if [[ "$CMD" == *"providers create-oidc "* ]]; then
-  echo "wif_provider" >> "$STATE"
-  exit 0
-fi
-if [[ "$CMD" == *"secrets describe "* ]]; then
-  SEC="$(printf '%s' "$CMD" | awk '{print $3}')"
-  if grep -qxF "sec_\${SEC}" "$STATE" 2>/dev/null; then
-    exit 0
-  fi
-  echo "NOT_FOUND: secret not found" >&2
-  exit 1
-fi
-if [[ "$CMD" == *"secrets create "* ]]; then
-  SEC="$(printf '%s' "$CMD" | awk '{print $3}')"
-  echo "sec_\${SEC}" >> "$STATE"
-  exit 0
-fi
-exit 0
-`,
-        'utf8'
-      );
-      chmodSync(mockGcloud, 0o755);
+      const iamFile = path.join(tmpDir, 'gcloud_iam.txt');
+      writeStatefulMockGcloud(tmpDir, { stateFile, iamFile });
 
       const mockEnv = { ...process.env, PATH: `${tmpDir}:${process.env.PATH ?? ''}` };
 
@@ -399,7 +522,7 @@ exit 0
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
-  }, 20_000);
+  }, 45_000);
 
   it('resolves deployed commit_sha from checked-out git HEAD (never GITHUB_SHA) across branch and explicit SHA refs', () => {
     const workflowPath = path.join(repoRoot, '.github/workflows/deploy-staging.yml');
@@ -473,125 +596,58 @@ exit 0
 
     const workflowSrc = readFileSync(workflowPath, 'utf8');
     expect(workflowSrc).toContain('scripts/bind-staging-worker-invoker.sh');
-    expect(workflowSrc).toContain('--no-allow-unauthenticated');
+    expect(workflowSrc).toContain('--verify-only');
+    expect(workflowSrc).not.toContain('--allow-unauthenticated');
+    expect(workflowSrc).not.toContain('--no-allow-unauthenticated');
+    expect(workflowSrc).not.toContain('add-iam-policy-binding');
     expect(workflowSrc).toContain('gcloud auth print-identity-token --audiences=');
 
     const provisionSrc = readFileSync(provisionPath, 'utf8');
     expect(provisionSrc).toContain('bind-staging-worker-invoker.sh');
+    expect(provisionSrc).toContain('--no-allow-unauthenticated');
 
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'p55-worker-invoker-'));
     const workerServer = buildSafeWorkerServer();
     const workerPort = await listen(workerServer);
     try {
       const stateFile = path.join(tmpDir, 'worker_iam_state.txt');
+      const iamFile = path.join(tmpDir, 'worker_iam_bindings.txt');
       const bindCallsFile = path.join(tmpDir, 'bind_calls.log');
-      const mockGcloud = path.join(tmpDir, 'gcloud');
-
-      writeFileSync(
-        mockGcloud,
-        `#!/usr/bin/env bash
-set -euo pipefail
-CMD="$*"
-if [[ "$CMD" == "projects describe "* ]]; then
-  echo "123456789012"
-  exit 0
-fi
-if [[ "$CMD" == *"run services describe exam-portal-ingestion-staging"* ]]; then
-  if ! grep -qxF "worker_deployed" "${stateFile}" 2>/dev/null; then
-    echo "NOT_FOUND: Cloud Run service not found" >&2
-    exit 1
-  fi
-  if [[ "$CMD" == *"serviceAccountName"* ]]; then
-    echo "exam-portal-staging-worker-rt@exam-portal-stg-01.iam.gserviceaccount.com"
-  else
-    echo "https://exam-portal-ingestion-staging-12345.asia-south1.run.app"
-  fi
-  exit 0
-fi
-if [[ "$CMD" == *"run services get-iam-policy exam-portal-ingestion-staging"* ]]; then
-  MODE="\${MOCK_IAM_MODE:-normal}"
-  if [ "$MODE" = "public_invoker" ]; then
-    echo '{"bindings":[{"role":"roles/run.invoker","members":["allUsers","serviceAccount:exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com"]}]}'
-    exit 0
-  fi
-  if [ "$MODE" = "verify_missing" ] || [ "$MODE" = "bind_fail" ]; then
-    echo '{"bindings":[]}'
-    exit 0
-  fi
-  if grep -qxF "invoker_bound" "${stateFile}" 2>/dev/null; then
-    echo '{"bindings":[{"role":"roles/run.invoker","members":["serviceAccount:exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com"]}]}'
-  else
-    echo '{"bindings":[]}'
-  fi
-  exit 0
-fi
-if [[ "$CMD" == *"run services add-iam-policy-binding exam-portal-ingestion-staging"* ]]; then
-  if [ "\${MOCK_IAM_MODE:-normal}" = "bind_fail" ]; then
-    echo "PERMISSION_DENIED: cannot update IAM policy" >&2
-    exit 1
-  fi
-  echo "$CMD" >> "${bindCallsFile}"
-  echo "invoker_bound" >> "${stateFile}"
-  exit 0
-fi
-if [[ "$CMD" == *"artifacts repositories describe"* ]]; then
-  if grep -qxF "ar_created" "${stateFile}" 2>/dev/null; then echo "DOCKER"; exit 0; fi
-  echo "NOT_FOUND" >&2; exit 1
-fi
-if [[ "$CMD" == *"artifacts repositories create"* ]]; then echo "ar_created" >> "${stateFile}"; exit 0; fi
-if [[ "$CMD" == *"iam service-accounts describe "* ]]; then
-  SA="$(printf '%s' "$CMD" | awk '{print $4}')"
-  if grep -qxF "sa_\${SA}" "${stateFile}" 2>/dev/null; then exit 0; fi
-  echo "NOT_FOUND" >&2; exit 1
-fi
-if [[ "$CMD" == *"iam service-accounts create "* ]]; then
-  echo "sa_$(printf '%s' "$CMD" | awk '{print $4}')@exam-portal-stg-01.iam.gserviceaccount.com" >> "${stateFile}"
-  exit 0
-fi
-if [[ "$CMD" == *"workload-identity-pools describe "* ]]; then
-  if grep -qxF "wif_pool" "${stateFile}" 2>/dev/null; then echo "ACTIVE"; exit 0; fi
-  echo "NOT_FOUND" >&2; exit 1
-fi
-if [[ "$CMD" == *"workload-identity-pools create "* ]]; then echo "wif_pool" >> "${stateFile}"; exit 0; fi
-if [[ "$CMD" == *"providers describe "* ]]; then
-  if grep -qxF "wif_provider" "${stateFile}" 2>/dev/null; then
-    echo '{"state":"ACTIVE","oidc":{"issuerUri":"https://token.actions.githubusercontent.com"},"attributeCondition":"assertion.repository==\\u0027phaniranjan/exam-portal\\u0027 && assertion.environment==\\u0027staging\\u0027","attributeMapping":{"google.subject":"assertion.sub","attribute.repository":"assertion.repository","attribute.environment":"assertion.environment","attribute.repo_env":"assertion.repository+\\u0027:\\u0027+assertion.environment"}}'
-    exit 0
-  fi
-  echo "NOT_FOUND" >&2; exit 1
-fi
-if [[ "$CMD" == *"providers create-oidc "* ]]; then echo "wif_provider" >> "${stateFile}"; exit 0; fi
-if [[ "$CMD" == *"secrets describe "* ]]; then
-  SEC="$(printf '%s' "$CMD" | awk '{print $3}')"
-  if grep -qxF "sec_\${SEC}" "${stateFile}" 2>/dev/null; then exit 0; fi
-  echo "NOT_FOUND" >&2; exit 1
-fi
-if [[ "$CMD" == *"secrets create "* ]]; then
-  SEC="$(printf '%s' "$CMD" | awk '{print $3}')"
-  echo "sec_\${SEC}" >> "${stateFile}"; exit 0
-fi
-exit 0
-`,
-        'utf8'
-      );
-      chmodSync(mockGcloud, 0o755);
+      writeStatefulMockGcloud(tmpDir, { stateFile, iamFile, bindCallsFile });
 
       const envWithMock = { ...process.env, PATH: `${tmpDir}:${process.env.PATH ?? ''}` };
 
-      // 1. First deployment pre-provisioning: worker does NOT exist yet -> succeeds without broad/public grants
+      // 1. Before worker bootstrap exists, bind-staging-worker-invoker fails closed (NOT_FOUND)
+      expect(() =>
+        execFileSync(
+          'bash',
+          [
+            bindScriptPath,
+            '--verify-only',
+            '--project-id',
+            'exam-portal-stg-01',
+            '--region',
+            'asia-south1',
+            '--deployer-sa',
+            'exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com',
+          ],
+          { env: envWithMock, stdio: 'pipe' }
+        )
+      ).toThrow();
+
+      // 2. Owner bootstrap via provision-staging.sh creates worker (--no-allow-unauthenticated) and binds deployer roles/run.invoker strictly
       execFileSync(
         'bash',
         [provisionPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1'],
         { env: envWithMock, stdio: 'pipe' }
       );
-      expect(existsSync(bindCallsFile)).toBe(false);
+      expect(readFileSync(bindCallsFile, 'utf8').trim().split('\n')).toHaveLength(1);
 
-      // 2. Worker deployed -> bind-staging-worker-invoker binds deployer roles/run.invoker and verifies policy
-      appendFileSync(stateFile, 'worker_deployed\n', 'utf8');
-      const firstBindOut = execFileSync(
+      const verifyBindOut = execFileSync(
         'bash',
         [
           bindScriptPath,
+          '--verify-only',
           '--project-id',
           'exam-portal-stg-01',
           '--region',
@@ -601,8 +657,7 @@ exit 0
         ],
         { env: envWithMock, encoding: 'utf8' }
       );
-      expect(firstBindOut).toContain('https://exam-portal-ingestion-staging-12345.asia-south1.run.app');
-      expect(readFileSync(bindCallsFile, 'utf8').trim().split('\n')).toHaveLength(1);
+      expect(verifyBindOut).toContain('https://exam-portal-ingestion-staging-12345.asia-south1.run.app');
 
       // 3. Authenticated probe succeeds with bearer token after binding
       const webSrv = buildSafeWebServer();
@@ -915,4 +970,292 @@ exit 0
       ]);
     }
   }, 15_000);
+
+  it('audits resource-level & inherited project IAM drift fail-closed (unexpected principals, public access, excess secrets, conditional abuse, pre-mutation block)', () => {
+    const baseInput = {
+      projectId: 'exam-portal-stg-01',
+      projectNumber: '123456789012',
+      githubRepo: 'phaniranjan/exam-portal',
+      region: 'asia-south1',
+      artifactRepo: 'exam-portal-staging',
+      projectPolicy: {
+        bindings: [
+          { role: 'roles/owner', members: ['user:owner@example.org'] },
+          {
+            role: 'roles/secretmanager.serviceAgent',
+            members: ['serviceAccount:service-123456789012@gcp-sa-secretmanager.iam.gserviceaccount.com'],
+            condition: { title: 'managed-default', expression: 'request.time < timestamp("2099-01-01T00:00:00Z")' },
+          },
+          {
+            role: 'roles/run.serviceAgent',
+            members: ['serviceAccount:service-123456789012@serverless-robot-prod.iam.gserviceaccount.com'],
+          },
+          {
+            role: 'roles/editor',
+            members: ['serviceAccount:123456789012@cloudservices.gserviceaccount.com'],
+          },
+        ],
+      },
+      artifactRepoPolicy: {
+        bindings: [
+          {
+            role: 'roles/artifactregistry.writer',
+            members: ['serviceAccount:exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com'],
+          },
+        ],
+      },
+      serviceAccountPolicies: {
+        deployer: {
+          bindings: [
+            {
+              role: 'roles/iam.workloadIdentityUser',
+              members: [
+                'principalSet://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/github-staging-pool/attribute.repo_env/phaniranjan/exam-portal:staging',
+              ],
+            },
+          ],
+        },
+        webRuntime: {
+          bindings: [
+            {
+              role: 'roles/iam.serviceAccountUser',
+              members: ['serviceAccount:exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com'],
+            },
+          ],
+        },
+        workerRuntime: {
+          bindings: [
+            {
+              role: 'roles/iam.serviceAccountUser',
+              members: ['serviceAccount:exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com'],
+            },
+          ],
+        },
+      },
+      secretPolicies: {
+        'staging-supabase-service-role-key': {
+          bindings: [
+            {
+              role: 'roles/secretmanager.secretAccessor',
+              members: [
+                'serviceAccount:exam-portal-staging-web-rt@exam-portal-stg-01.iam.gserviceaccount.com',
+                'serviceAccount:exam-portal-staging-worker-rt@exam-portal-stg-01.iam.gserviceaccount.com',
+              ],
+            },
+          ],
+        },
+        'staging-student-session-secret': {
+          bindings: [
+            {
+              role: 'roles/secretmanager.secretAccessor',
+              members: ['serviceAccount:exam-portal-staging-web-rt@exam-portal-stg-01.iam.gserviceaccount.com'],
+            },
+          ],
+        },
+        'staging-observability-bearer-token': {
+          bindings: [
+            {
+              role: 'roles/secretmanager.secretAccessor',
+              members: ['serviceAccount:exam-portal-staging-web-rt@exam-portal-stg-01.iam.gserviceaccount.com'],
+            },
+          ],
+        },
+        'staging-ingestion-database-url': {
+          bindings: [
+            {
+              role: 'roles/secretmanager.secretAccessor',
+              members: ['serviceAccount:exam-portal-staging-worker-rt@exam-portal-stg-01.iam.gserviceaccount.com'],
+            },
+          ],
+        },
+        'staging-gemini-api-key': {
+          bindings: [
+            {
+              role: 'roles/secretmanager.secretAccessor',
+              members: ['serviceAccount:exam-portal-staging-worker-rt@exam-portal-stg-01.iam.gserviceaccount.com'],
+            },
+          ],
+        },
+      },
+      cloudRunPolicies: {
+        web: {
+          bindings: [
+            { role: 'roles/run.invoker', members: ['allUsers'] },
+            {
+              role: 'roles/run.developer',
+              members: ['serviceAccount:exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com'],
+            },
+          ],
+        },
+        worker: {
+          bindings: [
+            {
+              role: 'roles/run.invoker',
+              members: ['serviceAccount:exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com'],
+            },
+            {
+              role: 'roles/run.developer',
+              members: ['serviceAccount:exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com'],
+            },
+          ],
+        },
+      },
+    };
+
+    // 1. Clean baseline with Google-managed service agents (even with condition) & temporary shared key passes
+    const cleanRes = auditStagingIamPosture(baseInput, { mode: 'postProvision' });
+    expect(cleanRes.passed).toBe(true);
+    expect(cleanRes.findings).toEqual([]);
+
+    // 2. Unexpected principal on Artifact Registry
+    const unexpectedAr = auditStagingIamPosture(
+      {
+        ...baseInput,
+        artifactRepoPolicy: {
+          bindings: [
+            {
+              role: 'roles/artifactregistry.writer',
+              members: [
+                'serviceAccount:exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com',
+                'user:stranger@example.org',
+              ],
+            },
+          ],
+        },
+      },
+      { mode: 'preMutation' }
+    );
+    expect(unexpectedAr.passed).toBe(false);
+    expect(unexpectedAr.findings[0]?.member).toBe('user:stranger@example.org');
+
+    // 3. Public access on private worker service
+    const publicWorker = auditStagingIamPosture(
+      {
+        ...baseInput,
+        cloudRunPolicies: {
+          ...baseInput.cloudRunPolicies,
+          worker: {
+            bindings: [{ role: 'roles/run.invoker', members: ['allUsers'] }],
+          },
+        },
+      },
+      { mode: 'preMutation' }
+    );
+    expect(publicWorker.passed).toBe(false);
+    expect(publicWorker.findings.some((f) => f.member === 'allUsers')).toBe(true);
+
+    // 4. Excess secret access (worker granted student-session secret)
+    const excessSecret = auditStagingIamPosture(
+      {
+        ...baseInput,
+        secretPolicies: {
+          ...baseInput.secretPolicies,
+          'staging-student-session-secret': {
+            bindings: [
+              {
+                role: 'roles/secretmanager.secretAccessor',
+                members: [
+                  'serviceAccount:exam-portal-staging-web-rt@exam-portal-stg-01.iam.gserviceaccount.com',
+                  'serviceAccount:exam-portal-staging-worker-rt@exam-portal-stg-01.iam.gserviceaccount.com',
+                ],
+              },
+            ],
+          },
+        },
+      },
+      { mode: 'preMutation' }
+    );
+    expect(excessSecret.passed).toBe(false);
+    expect(excessSecret.findings.some((f) => f.resource.includes('staging-student-session-secret'))).toBe(true);
+
+    // 5. Inherited project-level secretAccessor & run.developer drift
+    const inheritedProjectDrift = auditStagingIamPosture(
+      {
+        ...baseInput,
+        projectPolicy: {
+          bindings: [
+            ...(baseInput.projectPolicy.bindings ?? []),
+            { role: 'roles/secretmanager.secretAccessor', members: ['serviceAccount:other-sa@exam-portal-stg-01.iam.gserviceaccount.com'] },
+            { role: 'roles/run.developer', members: ['serviceAccount:exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com'] },
+          ],
+        },
+      },
+      { mode: 'preMutation' }
+    );
+    expect(inheritedProjectDrift.passed).toBe(false);
+    expect(inheritedProjectDrift.findings.length).toBeGreaterThanOrEqual(2);
+
+    // 6. Unexpected conditional binding on sensitive secret role must NOT bypass audit
+    const conditionalSecretDrift = auditStagingIamPosture(
+      {
+        ...baseInput,
+        projectPolicy: {
+          bindings: [
+            ...(baseInput.projectPolicy.bindings ?? []),
+            {
+              role: 'roles/secretmanager.secretAccessor',
+              members: ['user:temp-contractor@example.org'],
+              condition: { title: 'temp-debug', expression: 'request.time < timestamp("2027-01-01T00:00:00Z")' },
+            },
+          ],
+        },
+      },
+      { mode: 'preMutation' }
+    );
+    expect(conditionalSecretDrift.passed).toBe(false);
+    expect(conditionalSecretDrift.findings.some((f) => f.member === 'user:temp-contractor@example.org')).toBe(true);
+
+    // 7. End-to-end pre-mutation failure in provision-staging.sh MUST abort BEFORE mutating any IAM binding
+    const provisionPath = path.join(repoRoot, 'infra/gcp/provision-staging.sh');
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'p55-iam-audit-'));
+    try {
+      const iamMutationsFile = path.join(tmpDir, 'iam_mutations.log');
+      const mockGcloud = path.join(tmpDir, 'gcloud');
+      writeFileSync(
+        mockGcloud,
+        `#!/usr/bin/env bash
+set -euo pipefail
+CMD="$*"
+if [[ "$CMD" == "projects describe "* ]]; then echo "123456789012"; exit 0; fi
+if [[ "$CMD" == "projects get-iam-policy "* ]]; then
+  if [ "\${MOCK_AUDIT_MODE:-clean}" = "inherited_run_dev" ]; then
+    echo '{"bindings":[{"role":"roles/run.developer","members":["serviceAccount:exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com"]}]}'
+  else
+    echo '{"bindings":[{"role":"roles/owner","members":["user:owner@example.org"]}]}'
+  fi
+  exit 0
+fi
+if [[ "$CMD" == *"add-iam-policy-binding"* ]]; then
+  echo "$CMD" >> "${iamMutationsFile}"
+  exit 0
+fi
+if [[ "$CMD" == *"get-iam-policy"* ]]; then
+  echo '{"bindings":[]}'
+  exit 0
+fi
+if [[ "$CMD" == *"describe "* ]]; then
+  echo "NOT_FOUND: not found" >&2
+  exit 1
+fi
+exit 0
+`,
+        'utf8'
+      );
+      chmodSync(mockGcloud, 0o755);
+
+      expect(() =>
+        execFileSync(
+          'bash',
+          [provisionPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1'],
+          {
+            env: { ...process.env, PATH: `${tmpDir}:${process.env.PATH ?? ''}`, MOCK_AUDIT_MODE: 'inherited_run_dev' },
+            stdio: 'pipe',
+          }
+        )
+      ).toThrow();
+      expect(existsSync(iamMutationsFile)).toBe(false);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });
