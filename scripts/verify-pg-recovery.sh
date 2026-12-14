@@ -87,10 +87,19 @@ if [ "$DUMP_BYTES" -le 0 ]; then
   exit 1
 fi
 
+RESTORE_SQL="$WORK_DIR/${SOURCE_DB}_restore.sql"
+pg_restore --no-owner -f "$RESTORE_SQL" "$DUMP_FILE"
+
+SERVER_VERSION_NUM="$(psql -h "$PG_HOST" -U "$PG_USER" -d postgres -t -A -v ON_ERROR_STOP=1 -c "SHOW server_version_num;")"
+if [ "${SERVER_VERSION_NUM:-0}" -lt 170000 ]; then
+  grep -v '^SET transaction_timeout = ' "$RESTORE_SQL" > "${RESTORE_SQL}.filtered"
+  mv "${RESTORE_SQL}.filtered" "$RESTORE_SQL"
+fi
+
 psql -h "$PG_HOST" -U "$PG_USER" -d postgres -v ON_ERROR_STOP=1 \
   -c "CREATE DATABASE \"$TARGET_DB\" TEMPLATE template0;"
 
-pg_restore -h "$PG_HOST" -U "$PG_USER" -d "$TARGET_DB" --no-owner --exit-on-error "$DUMP_FILE"
+psql -h "$PG_HOST" -U "$PG_USER" -d "$TARGET_DB" -v ON_ERROR_STOP=1 -f "$RESTORE_SQL" >/dev/null
 
 AFTER_METRICS="$(collect_metrics "$TARGET_DB")"
 
