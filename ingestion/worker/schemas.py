@@ -27,8 +27,12 @@ class ExtractedQuestionPayload(BaseModel):
     suggested_explanation: Optional[str] = None
     passage_text: Optional[str] = None
     language_code: Literal["en", "hi", "bilingual_en_hi"] = "en"
+    suggested_subject_slug: Optional[str] = None
+    suggested_section_label: Optional[str] = None
     suggested_topic_label: Optional[str] = None
     suggested_difficulty: Optional[Literal["easy", "medium", "difficult"]] = None
+    spans_page_boundary: bool = False
+    continues_from_question_number: Optional[int] = Field(default=None, ge=1, le=500)
     confidence_score: float = Field(..., ge=0.0, le=1.0)
     has_diagram: bool = False
     diagram_bbox: Optional[DiagramBoundingBox] = None
@@ -36,4 +40,5 @@ class ExtractedQuestionPayload(BaseModel):
 
 class PageExtractionResult(BaseModel):
     pdf_kind: Literal["DIGITAL", "SCANNED", "MIXED", "UNKNOWN"] = "UNKNOWN"
+    has_incomplete_trailing_fragment: bool = False
     questions: List[ExtractedQuestionPayload] = Field(default_factory=list)

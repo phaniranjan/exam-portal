@@ -11,8 +11,10 @@ from worker.schemas import PageExtractionResult
 EXTRACTION_SYSTEM_INSTRUCTION = (
     "You are a careful examination digitization assistant for Indian school entrance tests "
     "(AISSEE and JNVST Class 6 & 9). Extract single-choice multiple-choice questions faithfully "
-    "from the rendered page image. Format math using KaTeX-compatible LaTeX ($...$ inline, $$...$$ display). "
-    "Output normalized [ymin, xmin, ymax, xmax] bounding boxes on a 0-1000 scale when a diagram is present. "
+    "from the rendered page image without merging questions across page breaks. Format math using "
+    "KaTeX-compatible LaTeX ($...$ inline, $$...$$ display). Output normalized [ymin, xmin, ymax, xmax] "
+    "bounding boxes on a 0-1000 scale when a diagram is present. Include advisory suggested_subject_slug, "
+    "suggested_section_label, and spans_page_boundary flags only when directly supported by the page. "
     "Report conservative confidence_score values and leave suggested_correct_option null unless explicitly printed on the page."
 )
 

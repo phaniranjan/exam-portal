@@ -241,4 +241,116 @@ describe('Phase 3.0 PDF Ingestion Domain (TDD)', () => {
     });
     expect(ok.nextStatus).toBe('APPROVED');
   });
+
+  it('keeps drafts with blocking validation errors available for human edit/reject while blocking approval and promotion until resolved', async () => {
+    const cm = makeStaff(['content_manager'], 'staff-cm-1');
+    const reviewer = makeStaff(['reviewer'], 'staff-rev-1');
+
+    const invalidLatexDraft = makeDraft({
+      questionText: 'Evaluate $\\frac{1}{2$',
+      suggestedCorrectOption: 'A',
+      extractionFlags: ['INVALID_LATEX'],
+      validationErrors: [
+        {
+          code: 'UNBALANCED_LATEX_BRACES',
+          severity: 'error',
+          message: 'Unbalanced braces inside math expression.',
+        },
+      ],
+    });
+
+    // Remains available for content manager edit & reviewer rejection
+    const edited = validateExtractedDraftReviewTransition({
+      draft: invalidLatexDraft,
+      action: 'edit',
+      actor: cm,
+      reviewNotes: 'Fixing LaTeX brace',
+    });
+    expect(edited.nextStatus).toBe('EDITED');
+
+    // Cannot be approved by reviewer while blocking error remains unresolved
+    expect(() =>
+      validateExtractedDraftReviewTransition({
+        draft: invalidLatexDraft,
+        action: 'approve',
+        actor: reviewer,
+      })
+    ).toThrow(InvalidAdminInputError);
+
+    // Unrelated edit on a draft with persisted non-content or content blocking error MUST still fail approval
+    const unrelatedEditedDuplicate = makeDraft({
+      reviewStatus: 'EDITED',
+      suggestedTopicLabel: 'Number Series',
+      validationErrors: [
+        {
+          code: 'DUPLICATE_QUESTION_NUMBER',
+          severity: 'error',
+          message: 'Duplicate question number 1 within section mathematics.',
+        },
+      ],
+    });
+    expect(() =>
+      validateExtractedDraftReviewTransition({
+        draft: unrelatedEditedDuplicate,
+        action: 'approve',
+        actor: reviewer,
+      })
+    ).toThrow(InvalidAdminInputError);
+
+    // Unsafe or mismatched LaTeX constructs in stem/options/explanation must also fail approval
+    const unsafeLatexDraft = makeDraft({
+      reviewStatus: 'EDITED',
+      questionText: 'Click $\\href{https://evil.example}{link}$ or $$\\begin{matrix} a \\end{pmatrix}$$',
+    });
+    expect(() =>
+      validateExtractedDraftReviewTransition({
+        draft: unsafeLatexDraft,
+        action: 'approve',
+        actor: reviewer,
+      })
+    ).toThrow(InvalidAdminInputError);
+
+    // Fixing malformed content while preserving any unrelated non-content blocking error
+    const { recomputeExtractedDraftValidation } = await import('@/src/domain/admin/ingestion');
+    const partiallyFixed = recomputeExtractedDraftValidation(
+      makeDraft({
+        questionText: 'What is $\\frac{1}{2} + \\frac{1}{4}$?',
+        extractionFlags: ['INVALID_LATEX', 'DUPLICATE_QUESTION_NUMBER'],
+        validationErrors: [
+          { code: 'UNBALANCED_LATEX_BRACES', severity: 'error', message: 'Old broken latex' },
+          { code: 'DUPLICATE_QUESTION_NUMBER', severity: 'error', message: 'Duplicate Q1' },
+        ],
+      })
+    );
+    expect(partiallyFixed.extractionFlags).not.toContain('INVALID_LATEX');
+    expect(partiallyFixed.extractionFlags).toContain('DUPLICATE_QUESTION_NUMBER');
+    expect(
+      partiallyFixed.validationErrors.some(
+        (e) => (e as { code?: string }).code === 'UNBALANCED_LATEX_BRACES'
+      )
+    ).toBe(false);
+    expect(
+      partiallyFixed.validationErrors.some(
+        (e) => (e as { code?: string }).code === 'DUPLICATE_QUESTION_NUMBER'
+      )
+    ).toBe(true);
+
+    // Fully resolving malformed math allows approval after validation is refreshed
+    const fullyFixed = recomputeExtractedDraftValidation(
+      makeDraft({
+        questionText: 'Price is \\$50 and $$\\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}$$ + $\\left(x\\right)$.',
+        extractionFlags: ['INVALID_LATEX', 'UNBALANCED_LATEX_BRACES'],
+        validationErrors: [
+          { code: 'UNBALANCED_LATEX_BRACES', severity: 'error', message: 'Old broken latex' },
+        ],
+      })
+    );
+    expect(fullyFixed.validationErrors).toEqual([]);
+    const approvedAfterFix = validateExtractedDraftReviewTransition({
+      draft: { ...fullyFixed, reviewStatus: 'EDITED' },
+      action: 'approve',
+      actor: reviewer,
+    });
+    expect(approvedAfterFix.nextStatus).toBe('APPROVED');
+  });
 });

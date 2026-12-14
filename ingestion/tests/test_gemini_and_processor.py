@@ -1213,3 +1213,403 @@ def test_stalled_final_heartbeat_in_verify_keeps_scheduler_stopped_and_joins_cle
     assert e2e_db.completed_calls == []
     assert e2e_db.failed_calls[0]["error_code"] == "HEARTBEAT_TIMEOUT"
     assert _active_heartbeat_threads() == []
+
+
+def test_worker_propagates_mixed_pdf_document_validation_scan_metrics_and_preserves_blocking_drafts() -> None:
+    from worker.schemas import PageExtractionResult, ExtractedQuestionPayload
+
+    pdf_bytes = b"%PDF-1.7\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+
+    db = FakeDb(
+        {
+            "job": {"id": "job-doc-val", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-doc-val",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2024/mixed.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+                "supportedTaxonomy": [
+                    {"subjectSlug": "mathematics", "subjectName": "Mathematics", "sectionName": "Mathematics"}
+                ],
+            },
+        }
+    )
+
+    class MixedTwoPageExtractor:
+        def extract_page(self, **kwargs: Any) -> PageExtractionResult:
+            page_num = int(kwargs["page_number"])
+            if page_num == 1:
+                return PageExtractionResult(
+                    pdf_kind="DIGITAL",
+                    questions=[
+                        ExtractedQuestionPayload(
+                            question_number=1,
+                            question_text=r"Broken latex $\frac{1}{2$",
+                            options={"A": "1", "B": "2", "C": "3", "D": "4"},
+                            suggested_correct_option="A",
+                            suggested_subject_slug="Mathematics",
+                            suggested_section_label="Mathematics",
+                            confidence_score=0.96,
+                        )
+                    ],
+                )
+            return PageExtractionResult(
+                pdf_kind="SCANNED",
+                questions=[
+                    ExtractedQuestionPayload(
+                        question_number=3,
+                        question_text="Q3 after gap in Mathematics",
+                        options={"A": "10", "B": "20", "C": "30", "D": "40"},
+                        suggested_correct_option="B",
+                        suggested_subject_slug="unknown-branch",
+                        suggested_section_label="Mathematics",
+                        spans_page_boundary=True,
+                        confidence_score=0.91,
+                    )
+                ],
+            )
+
+    def render_page(_raw: bytes, page_num: int, _dpi: int) -> Image.Image:
+        if page_num == 1:
+            return Image.new("RGB", (1600, 2200), color="white")
+        # Low-resolution blank scanned page on page 2
+        return Image.new("RGB", (500, 600), color="white")
+
+    proc = IngestionWorkerProcessor(
+        db=db,
+        storage=FakeStorage(pdf_bytes),
+        extractor=MixedTwoPageExtractor(),
+        heartbeat_interval_seconds=0.5,
+        heartbeat_timeout_seconds=0.5,
+        count_pages_fn=lambda _raw: 2,
+        render_page_fn=render_page,
+    )
+    res = proc.process_next_job()
+    assert res is not None
+    assert res["job"]["status"] == "EXTRACTED"
+    assert len(db.completed_calls) == 1
+    completed = db.completed_calls[0]
+    assert completed["pdf_kind"] == "MIXED"
+    summary = completed["extraction_summary"]
+    assert summary["blockingErrorCount"] >= 1
+    assert summary["warningCount"] >= 1
+    assert summary["pdfKindBreakdown"]["pageCounts"]["DIGITAL"] == 1
+    assert summary["pdfKindBreakdown"]["pageCounts"]["SCANNED"] == 1
+    assert len(completed["extracted_questions"]) == 2
+    q1, q3 = completed["extracted_questions"]
+    assert "INVALID_LATEX" in q1["extractionFlags"]
+    assert any(e["severity"] == "error" for e in q1["validationErrors"])
+    assert "LOW_SCAN_RESOLUTION" in q3["extractionFlags"]
+    assert "QUESTION_NUMBER_GAP" in q3["extractionFlags"]
+    assert "PAGE_BOUNDARY_CONTINUATION" in q3["extractionFlags"]
+    assert "UNKNOWN_TAXONOMY_TAG" in q3["extractionFlags"]
+    assert q3["rawExtraction"]["advisoryTaxonomy"]["rawSubjectSlug"] == "unknown-branch"
+
+
+def test_heartbeat_state_machine_abort_before_during_render_boundary_and_shutdown() -> None:
+    import threading
+    from worker.processor import _JobLeaseSession
+    from worker.schemas import PageExtractionResult
+
+    pdf_bytes = b"%PDF-1.7\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+
+    # 1. Abort before page 1 renders (requested inside storage download)
+    rendered_before: List[int] = []
+    db_before = FakeDb(
+        {
+            "job": {"id": "job-abort-before", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-abort-before",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/before.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+
+    class AbortOnDownloadStorage(FakeStorage):
+        def __init__(self, raw: bytes, proc_holder: Dict[str, Any]) -> None:
+            super().__init__(raw)
+            self._proc_holder = proc_holder
+
+        def download_private_object(self, bucket: str, object_path: str) -> bytes:
+            self._proc_holder["proc"].request_abort("cancelled", "Cancelled before rendering")
+            return super().download_private_object(bucket, object_path)
+
+    holder_before: Dict[str, Any] = {}
+    proc_before = IngestionWorkerProcessor(
+        db=db_before,
+        storage=AbortOnDownloadStorage(pdf_bytes, holder_before),
+        extractor=GeminiPageExtractor(
+            api_key="k",
+            client=FakeInteractionsClient({"pdf_kind": "DIGITAL", "questions": []}),
+        ),
+        count_pages_fn=lambda _raw: 2,
+        render_page_fn=lambda _r, p, _d: (rendered_before.append(p) or Image.new("RGB", (200, 200))),
+    )
+    holder_before["proc"] = proc_before
+    res_before = proc_before.process_next_job()
+    assert res_before is not None
+    assert res_before.get("cancelled") is True
+    assert rendered_before == []
+    assert db_before.completed_calls == []
+
+    # 2. Abort during page 1 rendering stops before Gemini extraction and page 2
+    rendered_during: List[int] = []
+    db_during = FakeDb(
+        {
+            "job": {"id": "job-abort-render", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-abort-render",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/render.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+    extractor_called = False
+
+    class NeverExtract:
+        def extract_page(self, **_kwargs: Any) -> PageExtractionResult:
+            nonlocal extractor_called
+            extractor_called = True
+            return PageExtractionResult(pdf_kind="DIGITAL", questions=[])
+
+    holder_during: Dict[str, Any] = {}
+
+    def abort_during_render(_r: bytes, p: int, _d: int) -> Image.Image:
+        rendered_during.append(p)
+        holder_during["proc"].request_abort("cancelled", "Cancelled during render")
+        return Image.new("RGB", (200, 200))
+
+    proc_during = IngestionWorkerProcessor(
+        db=db_during,
+        storage=FakeStorage(pdf_bytes),
+        extractor=NeverExtract(),
+        count_pages_fn=lambda _raw: 2,
+        render_page_fn=abort_during_render,
+    )
+    holder_during["proc"] = proc_during
+    res_during = proc_during.process_next_job()
+    assert res_during is not None
+    assert rendered_during == [1]
+    assert extractor_called is False
+    assert db_during.completed_calls == []
+
+    # 3. Abort at page boundary (after page 1 extraction finishes, before page 2 renders)
+    rendered_boundary: List[int] = []
+    db_boundary = FakeDb(
+        {
+            "job": {"id": "job-abort-boundary", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-abort-boundary",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/boundary.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+    holder_boundary: Dict[str, Any] = {}
+
+    class AbortAtEndOfPage1Extractor:
+        def extract_page(self, **kwargs: Any) -> PageExtractionResult:
+            holder_boundary["proc"].request_abort("cancelled", "Cancelled at page boundary")
+            return PageExtractionResult(pdf_kind="DIGITAL", questions=[])
+
+    proc_boundary = IngestionWorkerProcessor(
+        db=db_boundary,
+        storage=FakeStorage(pdf_bytes),
+        extractor=AbortAtEndOfPage1Extractor(),
+        count_pages_fn=lambda _raw: 2,
+        render_page_fn=lambda _r, p, _d: (rendered_boundary.append(p) or Image.new("RGB", (200, 200))),
+    )
+    holder_boundary["proc"] = proc_boundary
+    res_boundary = proc_boundary.process_next_job()
+    assert res_boundary is not None
+    assert rendered_boundary == [1]
+    assert db_boundary.completed_calls == []
+
+    # 4. State machine unit test: abort during active heartbeat & shutdown while beat in flight
+    beat_in_flight = threading.Event()
+    release_beat = threading.Event()
+
+    class ControlledBeatDb(FakeDb):
+        def heartbeat_job(self, job_id: str, worker_id: str, lease_seconds: int = 300) -> Dict[str, Any]:
+            beat_in_flight.set()
+            release_beat.wait(timeout=2.0)
+            return {"ok": True, "status": "PROCESSING"}
+
+    sm_db = ControlledBeatDb({"job": {"id": "job-sm", "attempt_count": 1}, "sourceDocument": {}})
+    session = _JobLeaseSession(
+        db=sm_db,
+        job_id="job-sm",
+        worker_id="worker-sm",
+        lease_seconds=60,
+        heartbeat_interval_seconds=0.01,
+        heartbeat_timeout_seconds=0.5,
+    )
+    session.start()
+    try:
+        assert beat_in_flight.wait(timeout=2.0)
+        session.request_abort("cancelled", "Abort during in-flight heartbeat")
+        release_beat.set()
+        assert session.ensure_healthy_at_boundary() is False
+        assert session.verify_and_stop_before_complete() is False
+    finally:
+        release_beat.set()
+        session.close()
+    assert _active_heartbeat_threads() == []
+
+
+def test_abort_and_lease_loss_precedence_over_processing_exceptions() -> None:
+    import threading
+    from worker.gemini_extractor import GeminiMissingOutputError
+    from worker.schemas import PageExtractionResult
+    from worker.validators import InvalidPdfArtifactError
+
+    pdf_bytes = b"%PDF-1.7\n%%EOF"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+
+    # 1. Abort during rendering followed by a secondary rendering exception -> cancellation wins over RENDER_ERROR
+    render_holder: Dict[str, Any] = {}
+    db_render_abort = FakeDb(
+        {
+            "job": {"id": "job-render-abort-exc", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-render-abort-exc",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/render-abort.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+
+    def abort_then_throw_render(_raw: bytes, _page: int, _dpi: int) -> Image.Image:
+        render_holder["proc"].request_abort("cancelled", "Cancelled before secondary render error")
+        raise RuntimeError("Poppler interrupted after cancel")
+
+    proc_render_abort = IngestionWorkerProcessor(
+        db=db_render_abort,
+        storage=FakeStorage(pdf_bytes),
+        extractor=GeminiPageExtractor(
+            api_key="k",
+            client=FakeInteractionsClient({"pdf_kind": "DIGITAL", "questions": []}),
+        ),
+        count_pages_fn=lambda _raw: 2,
+        render_page_fn=abort_then_throw_render,
+    )
+    render_holder["proc"] = proc_render_abort
+    res_render_abort = proc_render_abort.process_next_job()
+    assert res_render_abort is not None
+    assert res_render_abort.get("cancelled") is True
+    assert res_render_abort.get("reason") == "cancelled"
+    assert db_render_abort.failed_calls == []
+    assert db_render_abort.completed_calls == []
+
+    # 2. Lease loss during extraction followed by an extraction exception -> leaseLost wins over GEMINI error
+    extract_started = threading.Event()
+    beat_finished_or_in_flight = threading.Event()
+
+    class StealAndRaceDb(FakeDb):
+        def heartbeat_job(self, job_id: str, worker_id: str, lease_seconds: int = 300) -> Dict[str, Any]:
+            if extract_started.is_set():
+                beat_finished_or_in_flight.set()
+                return {"ok": False, "status": "PROCESSING"}
+            return {"ok": True, "status": "PROCESSING"}
+
+    db_lease_exc = StealAndRaceDb(
+        {
+            "job": {"id": "job-lease-exc", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-lease-exc",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/lease-exc.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+
+    class FailAfterStealExtractor:
+        def extract_page(self, **_kwargs: Any) -> PageExtractionResult:
+            extract_started.set()
+            assert beat_finished_or_in_flight.wait(timeout=2.0)
+            raise GeminiMissingOutputError("Stream aborted mid-response")
+
+    proc_lease_exc = IngestionWorkerProcessor(
+        db=db_lease_exc,
+        storage=FakeStorage(pdf_bytes),
+        extractor=FailAfterStealExtractor(),
+        heartbeat_interval_seconds=0.01,
+        heartbeat_timeout_seconds=0.5,
+        count_pages_fn=lambda _raw: 1,
+        render_page_fn=lambda _r, _p, _d: Image.new("RGB", (200, 200), color="white"),
+    )
+    res_lease_exc = proc_lease_exc.process_next_job()
+    assert res_lease_exc is not None
+    assert res_lease_exc.get("cancelled") is True
+    assert res_lease_exc.get("leaseLost") is True
+    assert db_lease_exc.failed_calls == []
+    assert db_lease_exc.completed_calls == []
+
+    # 3. Heartbeat failure overlapping with PDF page-count/download failure -> HEARTBEAT_FAILURE wins over INVALID_PDF
+    inspect_entered = threading.Event()
+    hb_failing = threading.Event()
+
+    class FailingHbOverPdfDb(FakeDb):
+        def heartbeat_job(self, job_id: str, worker_id: str, lease_seconds: int = 300) -> Dict[str, Any]:
+            if inspect_entered.is_set():
+                hb_failing.set()
+                raise ConnectionError("Heartbeat DB link lost")
+            return {"ok": True, "status": "PROCESSING"}
+
+    db_hb_overlap = FailingHbOverPdfDb(
+        {
+            "job": {"id": "job-hb-pdf-overlap", "attempt_count": 1},
+            "sourceDocument": {
+                "id": "doc-hb-pdf-overlap",
+                "storage_bucket": "exam-source-pdfs",
+                "storage_object_path": "aissee/6/2023/hb-pdf.pdf",
+                "sha256_checksum": sha,
+                "target_class": 6,
+                "language_code": "en",
+            },
+        }
+    )
+
+    def inspect_then_invalid_pdf(_raw: bytes) -> int:
+        inspect_entered.set()
+        assert hb_failing.wait(timeout=2.0)
+        raise InvalidPdfArtifactError("Truncated read due to aborted job")
+
+    proc_hb_overlap = IngestionWorkerProcessor(
+        db=db_hb_overlap,
+        storage=FakeStorage(pdf_bytes),
+        extractor=GeminiPageExtractor(
+            api_key="k",
+            client=FakeInteractionsClient({"pdf_kind": "DIGITAL", "questions": []}),
+        ),
+        heartbeat_interval_seconds=0.01,
+        heartbeat_timeout_seconds=0.5,
+        count_pages_fn=inspect_then_invalid_pdf,
+        render_page_fn=lambda _r, _p, _d: Image.new("RGB", (200, 200), color="white"),
+    )
+    res_hb_overlap = proc_hb_overlap.process_next_job()
+    assert res_hb_overlap is not None
+    assert len(db_hb_overlap.failed_calls) == 1
+    assert db_hb_overlap.failed_calls[0]["error_code"] == "HEARTBEAT_FAILURE"
+    assert db_hb_overlap.completed_calls == []
+    assert _active_heartbeat_threads() == []

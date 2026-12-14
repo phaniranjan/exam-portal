@@ -21,6 +21,7 @@ import {
   type QuestionVersionRecord,
 } from '@/src/domain/admin';
 import {
+  assertNoBlockingExtractionErrors,
   classifySourceDocumentDuplicate,
   INGESTION_MAX_BATCH_PDF_BYTES,
   INGESTION_MAX_FILES_PER_BATCH,
@@ -28,6 +29,7 @@ import {
   isLowConfidenceDraft,
   PRIVATE_INGESTION_ARTIFACTS_BUCKET,
   PRIVATE_SOURCE_PDF_BUCKET,
+  recomputeExtractedDraftValidation,
   summarizeExtractionQuality,
   validateAndNormalizeIngestionUploadInput,
   validateExtractedDraftReviewTransition,
@@ -120,6 +122,8 @@ export interface AdminIngestionRepository {
     readonly approvedAt: string | null;
     readonly reviewNotes: string | null;
     readonly edits?: Record<string, unknown> | null;
+    readonly extractionFlags?: readonly string[];
+    readonly validationErrors?: readonly unknown[];
   }): Promise<ExtractedQuestionDraftRecord>;
   promoteApprovedDraftToBank(input: {
     readonly actorUserId: string;
@@ -374,7 +378,8 @@ export class AdminIngestionService {
     } = {}
   ): Promise<AdminExtractionDraftQueueDto> {
     assertStaffCapability(principal, 'view_admin_portal');
-    const drafts = await this.repo.listExtractedDrafts(filter);
+    const rawDrafts = await this.repo.listExtractedDrafts(filter);
+    const drafts = rawDrafts.map((d) => recomputeExtractedDraftValidation(d));
     const sorted = [...drafts].sort((a, b) => {
       const aLow = isLowConfidenceDraft(a) ? 0 : 1;
       const bLow = isLowConfidenceDraft(b) ? 0 : 1;
@@ -429,29 +434,53 @@ export class AdminIngestionService {
       throw new AdminNotFoundError(`Extracted draft "${draftId}" was not found.`);
     }
 
+    const sanitizedEdits = sanitizeClientDraftEdits(input.edits);
+
     const candidateDraft: ExtractedQuestionDraftRecord =
-      input.action === 'edit' && input.edits
+      input.action === 'edit' && sanitizedEdits
         ? {
             ...existing,
             questionText:
-              typeof input.edits.questionText === 'string' && input.edits.questionText.trim()
-                ? input.edits.questionText.trim()
+              typeof sanitizedEdits.questionText === 'string' && sanitizedEdits.questionText.trim()
+                ? sanitizedEdits.questionText.trim()
                 : existing.questionText,
+            options:
+              sanitizedEdits.options &&
+              typeof sanitizedEdits.options === 'object' &&
+              !Array.isArray(sanitizedEdits.options)
+                ? (sanitizedEdits.options as Record<string, string>)
+                : existing.options,
             suggestedCorrectOption:
-              typeof input.edits.suggestedCorrectOption === 'string'
-                ? input.edits.suggestedCorrectOption.trim().toUpperCase() || null
-                : existing.suggestedCorrectOption,
+              typeof sanitizedEdits.suggestedCorrectOption === 'string'
+                ? sanitizedEdits.suggestedCorrectOption.trim().toUpperCase() || null
+                : sanitizedEdits.suggestedCorrectOption === null
+                  ? null
+                  : existing.suggestedCorrectOption,
+            suggestedExplanation:
+              typeof sanitizedEdits.suggestedExplanation === 'string'
+                ? sanitizedEdits.suggestedExplanation.trim() || null
+                : sanitizedEdits.suggestedExplanation === null
+                  ? null
+                  : existing.suggestedExplanation,
+            suggestedTopicLabel:
+              typeof sanitizedEdits.suggestedTopicLabel === 'string'
+                ? sanitizedEdits.suggestedTopicLabel.trim() || null
+                : sanitizedEdits.suggestedTopicLabel === null
+                  ? null
+                  : existing.suggestedTopicLabel,
           }
         : existing;
 
+    const reconciledCandidate = recomputeExtractedDraftValidation(candidateDraft);
+
     const transition = validateExtractedDraftReviewTransition({
-      draft: candidateDraft,
+      draft: reconciledCandidate,
       action: input.action,
       actor: principal,
       reviewNotes: input.reviewNotes,
     });
 
-    return this.repo.reviewExtractedDraft({
+    const updated = await this.repo.reviewExtractedDraft({
       draftId: transition.draftId,
       actorUserId: principal.id,
       actorRole: transition.actorRole as 'admin' | 'content_manager' | 'reviewer',
@@ -462,8 +491,12 @@ export class AdminIngestionService {
       approvedBy: transition.approvedBy,
       approvedAt: transition.approvedAt,
       reviewNotes: transition.reviewNotes,
-      edits: input.edits,
+      edits: sanitizedEdits,
+      extractionFlags: reconciledCandidate.extractionFlags,
+      validationErrors: reconciledCandidate.validationErrors,
     });
+
+    return recomputeExtractedDraftValidation(updated);
   }
 
   async promoteApprovedDraft(
@@ -489,6 +522,7 @@ export class AdminIngestionService {
     if (!draft) {
       throw new AdminNotFoundError(`Extracted draft "${draftId}" was not found.`);
     }
+    assertNoBlockingExtractionErrors(draft);
     const sourceDoc = await this.repo.findSourceDocumentById(draft.sourceDocumentId);
     if (!sourceDoc) {
       throw new AdminNotFoundError('Source document for draft was not found.');
@@ -510,4 +544,23 @@ export class AdminIngestionService {
       difficulty: input.difficulty ?? null,
     });
   }
+}
+
+const FORBIDDEN_CLIENT_EDIT_KEYS = new Set(['validationerrors', 'extractionflags']);
+
+function sanitizeClientDraftEdits(
+  edits: Record<string, unknown> | null | undefined
+): Record<string, unknown> | null | undefined {
+  if (!edits || typeof edits !== 'object' || Array.isArray(edits)) {
+    return edits;
+  }
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(edits)) {
+    const normalizedKey = key.replace(/[^a-z0-9]/gi, '').toLowerCase();
+    if (FORBIDDEN_CLIENT_EDIT_KEYS.has(normalizedKey)) {
+      continue;
+    }
+    sanitized[key] = value;
+  }
+  return sanitized;
 }
