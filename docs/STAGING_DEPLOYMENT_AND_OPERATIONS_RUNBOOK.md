@@ -13,9 +13,9 @@
    `bash scripts/apply-staging-migrations.sh --db-url "$STAGING_MIGRATION_DB_URL"`
    *(Supported Migration SQL Subset: migrations MUST execute cleanly inside one atomic `BEGIN; ... COMMIT;` block with at most one optional leading `BEGIN;` and one optional trailing `COMMIT;`. Non-transactional statements — including `CONCURRENTLY` indexes, `VACUUM`, `CLUSTER`, `ALTER SYSTEM`, `CREATE/DROP DATABASE`, `ALTER TYPE ... ADD VALUE`, and mid-file `BEGIN`/`COMMIT`/`ROLLBACK` — are rejected fail-closed by `src/infrastructure/db/migrationSqlValidator.ts`.)*
 4. Trigger `.github/workflows/deploy-staging.yml` with `git_ref=<commit_sha>` and `deploy_provider=gcp_cloud_run`.
-5. Run post-deploy endpoint & security verification against exact commit SHA:
-   `node scripts/verify-deployed-staging.mjs --url "$STAGING_APP_ORIGIN" --commit-sha "<commit_sha>"`
-6. Confirm ingestion worker `/health` (`200`) and `/ready` (`200` after first cycle) on port `8081`.
+5. Run post-deploy endpoint & security verification against exact commit SHA (`--profile FULL_STAGING` when `STAGING_WORKER_URL` and `OBSERVABILITY_WEBHOOK_URL` are present, or `--profile WEB_ONLY` otherwise):
+   `node scripts/run-phase55-staging-validation.mjs --profile FULL_STAGING --url "$STAGING_APP_ORIGIN" --worker-url "$STAGING_WORKER_URL" --telemetry-url "$OBSERVABILITY_WEBHOOK_URL" --commit-sha "<commit_sha>"`
+6. Confirm IAM-authenticated ingestion worker `/health` (`200`) and `/ready` (`200` and `ready: true`) on port `8081` using a Cloud Run OIDC identity token (`gcloud auth print-identity-token --audiences="$STAGING_WORKER_URL"`).
 
 ---
 
@@ -38,7 +38,7 @@
 - **Staging Teardown Procedure:**
   1. Disable external ingress / delete staging Cloud Run services (`exam-portal-web-staging`, `exam-portal-ingestion-staging`).
   2. Export any retained anonymous test telemetry logs if needed, then delete the staging Supabase project and private storage buckets (`exam-source-pdfs`, `exam-ingestion-artifacts`).
-  3. Remove the staging origin from `load-tests/config/approved-targets.json` and revoke staging GitHub environment secrets.
+  3. Remove the staging origins from `load-tests/config/approved-targets.json` and `infra/staging/approved-service-targets.json`, and revoke staging GitHub environment secrets.
 
 ---
 

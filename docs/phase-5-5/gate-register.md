@@ -1,0 +1,12 @@
+# Phase 5.5 — Gate & Outstanding Decision Register
+
+> No gate is marked complete without live evidence. Engineering/CI automation passes are strictly separated from cloud provisioning, live performance, managed PITR, and legal/pilot gates.
+
+| Gate / Decision ID | Description | Engineering / CI Evidence | Cloud / External Evidence | Current Gate Status | Required Action to Close |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **OD-ARCH-01** | Cloud Provider, Billing, Region (`asia-south1`/`ap-south-1`), Pooling & IAM (`ADR-008`) | `IMPLEMENTED` (`provision-staging.sh`, architecture & cost doc) | None (`0` cloud accounts/secrets provisioned) | **`BLOCKED`** *(Open)* | Account owner approves billing/budget & runs `infra/gcp/provision-staging.sh` + Supabase Pro setup. |
+| **OD-TEST-01** | Formal Load Tooling Selection & Real `100`-VU Cloud Validation | `CI_VALIDATED` (`k6` scripts, `liveRunner.ts`, `100`-VU local simulation) | **`NOT_MEASURED`** | **`BLOCKED`** *(Open)* | Provision staging, run `baseline_100` (`100` VUs) via `load-test-manual.yml`, capture p50/p95/p99 & pool metrics. |
+| **OD-TEST-02** | Real `500`-VU Staging Acceptance Validation & Approved Staging Target | `CI_VALIDATED` (`500`-VU orchestrator & fail-closed guards; `approvedStagingTargets: []`) | **`NOT_MEASURED`** | **`BLOCKED`** *(Open)* | Register staging origin via PR after `100`-VU passes, then execute `mvp_acceptance_500` (`500` VUs). |
+| **OD-OPS-01** | Managed Cloud PITR (`RPO`/`RTO`), External Telemetry Sink & On-Call Escalation | `CI_VALIDATED` (`verify-pg-recovery.sh`, webhook exporter, alert rules, `/ready` probes) | **`NOT_MEASURED`** | **`BLOCKED`** *(Open)* | Provision telemetry receiver, enable managed PITR, execute isolated PITR restore drill, assign L1/L2 operators. |
+| **OD-SEC-01** | Security, Privacy & Independent Review / Pen-Test Approval | `CI_VALIDATED` (`verify:bundle`, PG16 RLS, Playwright `@smoke`, pinned Secret Manager versions) | **`NOT_APPROVED`** *(staging headers/RLS & pentest unexecuted)* | **`NOT_APPROVED`** *(Open)* | Revalidate Phase 5.3/5.5 controls on live HTTPS staging, scan container images, complete external security review. |
+| **OD-PRD-01** | Production Readiness, Legal/DPDP Child-Privacy Consent & Closed Pilot Gate | Technical no-ads, consent gating, and PIN controls `CI_VALIDATED` | **`NOT_APPROVED`** | **`NOT_APPROVED`** *(Open)* | Complete all staging/PITR/500-VU/security gates + formal DPDP legal review + Phase 4 content exit verification. |
