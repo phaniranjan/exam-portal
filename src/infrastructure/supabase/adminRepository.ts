@@ -1629,8 +1629,13 @@ export class SupabaseAdminIngestionRepository implements AdminIngestionRepositor
     readonly approvedAt: string | null;
     readonly reviewNotes: string | null;
     readonly edits?: Record<string, unknown> | null;
+    readonly extractionFlags?: readonly string[];
+    readonly validationErrors?: readonly unknown[];
   }): Promise<ExtractedQuestionDraftRecord> {
     const client = this.getClient('Apply human review transition on extracted_question draft atomically');
+    // Server-derived input.extractionFlags and input.validationErrors are accepted
+    // on the repository contract; PostgreSQL RPC persistence will include those
+    // columns once an additive Phase 4.1 migration extends admin_review_extracted_question_tx.
     const { data, error } = await client.rpc('admin_review_extracted_question_tx', {
       p_actor_user_id: input.actorUserId,
       p_actor_role: input.actorRole,

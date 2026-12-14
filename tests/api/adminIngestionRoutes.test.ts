@@ -204,6 +204,8 @@ function createIngestionWorld() {
         approvedBy: input.approvedBy,
         approvedAt: input.approvedAt,
         reviewNotes: input.reviewNotes,
+        extractionFlags: input.extractionFlags ?? curr.extractionFlags,
+        validationErrors: input.validationErrors ?? curr.validationErrors,
       };
       return drafts[idx]!;
     },
@@ -836,6 +838,66 @@ describe('Phase 3.0 Admin Ingestion API Routes (TDD)', () => {
     expect(fixMathRes.status).toBe(200);
     const fixedBody = await fixMathRes.json();
     expect(fixedBody.draft.validationErrors).toEqual([]);
+
+    // Reading the draft directly from the repository confirms persisted validation state was updated
+    const persistedAfterFix = world.drafts.find((d) => d.id === 'draft-blocked-1');
+    expect(persistedAfterFix?.validationErrors).toEqual([]);
+    expect(persistedAfterFix?.extractionFlags).toEqual([]);
+
+    // Client-supplied validation metadata cannot bypass server recomputation
+    world.drafts[0] = {
+      ...world.drafts[0]!,
+      reviewStatus: 'PENDING',
+      questionText: 'Broken $\\frac{1}{2$',
+      extractionFlags: ['INVALID_LATEX'],
+      validationErrors: [
+        { code: 'UNBALANCED_LATEX_BRACES', severity: 'error', message: 'Broken brace' },
+      ],
+    };
+    await world.adminIngestionService.reviewDraft(
+      {
+        id: CM_ID,
+        accountType: 'staff',
+        email: 'cm@example.com',
+        displayName: 'CM',
+        accountStatus: 'active',
+        roles: ['content_manager'],
+      },
+      {
+        draftId: 'draft-blocked-1',
+        action: 'edit',
+        edits: {
+          suggestedTopicLabel: 'Algebra',
+          validationErrors: [],
+          extractionFlags: [],
+        },
+        reviewNotes: 'Forged validation override attempt',
+      }
+    );
+    const persistedAfterForgery = world.drafts.find((d) => d.id === 'draft-blocked-1');
+    expect(persistedAfterForgery?.extractionFlags).toContain('INVALID_LATEX');
+    expect(
+      persistedAfterForgery?.validationErrors.some(
+        (e) => (e as { severity?: string }).severity === 'error'
+      )
+    ).toBe(true);
+
+    // Fix malformed math again cleanly before final four-eyes approval assertion
+    await patchDraft(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/drafts/draft-blocked-1', {
+        method: 'PATCH',
+        headers: {
+          origin: 'http://localhost:3000',
+          cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-cm`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          questionText: 'Compute $\\frac{1}{2}$ + $\\left(\\frac{1}{4}\\right)$',
+          reviewNotes: 'Restored valid LaTeX',
+        }),
+      }),
+      { params: Promise.resolve({ draftId: 'draft-blocked-1' }) }
+    );
 
     const approveAfterFixRes = await reviewDraft(
       new NextRequest('http://localhost:3000/api/admin/ingestion/drafts/draft-blocked-1/review', {

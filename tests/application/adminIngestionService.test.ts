@@ -510,4 +510,155 @@ describe('Phase 3.0 AdminIngestionService (TDD)', () => {
     ).rejects.toThrow(AdminPayloadTooLargeError);
     expect(uploadSpy).not.toHaveBeenCalled();
   });
+
+  it('reconciles validationErrors and extractionFlags before repository persistence and strips client overrides', async () => {
+    const { AdminIngestionService } = await import(
+      '@/src/application/services/adminIngestionService'
+    );
+
+    const persistedDrafts: ExtractedQuestionDraftRecord[] = [
+      {
+        id: 'draft-reconcile-1',
+        batchId: 'batch-1',
+        sourceDocumentId: 'doc-1',
+        ingestionJobId: 'job-1',
+        extractionOrigin: 'AUTO_EXTRACTED',
+        sourcePage: 1,
+        questionNumber: 5,
+        pageImagePath: 'artifacts/doc-1/p1.png',
+        bbox: null,
+        croppedDiagramPath: null,
+        rawExtractionJson: { q: 5 },
+        questionText: 'Compute $\\frac{1}{2$',
+        options: { A: '1/2', B: '1/3', C: '1/4', D: '1/5' },
+        suggestedCorrectOption: 'A',
+        suggestedMarks: 3,
+        suggestedNegativeMarks: 0,
+        suggestedExplanation: 'Half',
+        passageText: null,
+        languageCode: 'en',
+        suggestedSubjectId: mathSubject.id,
+        suggestedSectionId: mathSection.id,
+        suggestedTopicLabel: 'Fractions',
+        suggestedDifficulty: 'easy',
+        confidenceScore: 0.9,
+        textFingerprint: 'fp-reconcile-1',
+        nearDuplicateCandidateIds: [],
+        extractionFlags: ['INVALID_LATEX'],
+        validationErrors: [
+          { code: 'UNBALANCED_LATEX_BRACES', message: 'Unbalanced braces in question text' },
+        ],
+        reviewStatus: 'PENDING',
+        preparedBy: 'staff-cm-1',
+        reviewedBy: null,
+        approvedBy: null,
+        reviewNotes: null,
+        reviewedAt: null,
+        approvedAt: null,
+        promotedQuestionId: null,
+        promotedQuestionVersionId: null,
+        createdAt: '2026-12-13T06:00:00.000Z',
+        updatedAt: '2026-12-13T06:00:00.000Z',
+      },
+    ];
+
+    const reviewSpy = vi.fn(async (input: {
+      readonly draftId: string;
+      readonly nextStatus: ExtractedQuestionDraftRecord['reviewStatus'];
+      readonly preparedBy: string;
+      readonly reviewedBy: string | null;
+      readonly approvedBy: string | null;
+      readonly approvedAt: string | null;
+      readonly reviewNotes: string | null;
+      readonly edits?: Record<string, unknown> | null;
+      readonly extractionFlags?: readonly string[];
+      readonly validationErrors?: readonly unknown[];
+    }) => {
+      const idx = persistedDrafts.findIndex((d) => d.id === input.draftId);
+      const curr = persistedDrafts[idx]!;
+      const next: ExtractedQuestionDraftRecord = {
+        ...curr,
+        questionText:
+          typeof input.edits?.questionText === 'string' && input.edits.questionText.trim()
+            ? input.edits.questionText.trim()
+            : curr.questionText,
+        extractionFlags: input.extractionFlags ? [...input.extractionFlags] : curr.extractionFlags,
+        validationErrors: input.validationErrors
+          ? (input.validationErrors as ExtractedQuestionDraftRecord['validationErrors'])
+          : curr.validationErrors,
+        reviewStatus: input.nextStatus,
+        preparedBy: input.preparedBy,
+        reviewedBy: input.reviewedBy,
+        approvedBy: input.approvedBy,
+        approvedAt: input.approvedAt,
+        reviewNotes: input.reviewNotes,
+      };
+      persistedDrafts[idx] = next;
+      return next;
+    });
+
+    const service = new AdminIngestionService(
+      {
+        findExamById: async () => aisseeExam,
+        findSubjectById: async () => mathSubject,
+        findExamSectionById: async () => mathSection,
+        findSourceDocumentsByChecksum: async () => [],
+        findSourceDocumentById: async () => null,
+        listIngestionBatches: async () => [],
+        findIngestionBatchDetail: async () => null,
+        createBatchDocumentAndJob: async () => {
+          throw new Error('Unused');
+        },
+        controlIngestionJob: async () => {
+          throw new Error('Unused');
+        },
+        listExtractedDrafts: async () => [...persistedDrafts],
+        findExtractedDraftById: async (id) => persistedDrafts.find((d) => d.id === id) ?? null,
+        reviewExtractedDraft: reviewSpy,
+        promoteApprovedDraftToBank: async () => {
+          throw new Error('Unused');
+        },
+      },
+      {
+        uploadPrivatePdf: async () => undefined,
+        createSignedReadUrl: async () => null,
+      }
+    );
+
+    const editor = makePrincipal({ id: 'staff-cm-2', roles: ['content_manager'] });
+
+    // Forged client validationErrors/extractionFlags must be stripped and cannot clear real errors
+    await service.reviewDraft(editor, {
+      draftId: 'draft-reconcile-1',
+      action: 'edit',
+      reviewNotes: 'Forged metadata attempt',
+      edits: {
+        suggestedExplanation: 'Updated note only',
+        validationErrors: [],
+        extractionFlags: [],
+      },
+    });
+    expect(reviewSpy).toHaveBeenCalledTimes(1);
+    const firstRepoInput = reviewSpy.mock.calls[0]?.[0];
+    expect(firstRepoInput?.edits).not.toHaveProperty('validationErrors');
+    expect(firstRepoInput?.edits).not.toHaveProperty('extractionFlags');
+    expect(firstRepoInput?.validationErrors).toHaveLength(1);
+    expect(persistedDrafts[0]?.validationErrors).toHaveLength(1);
+
+    // Fixing malformed math resolves validationErrors & updates persisted repository record atomically
+    await service.reviewDraft(editor, {
+      draftId: 'draft-reconcile-1',
+      action: 'edit',
+      reviewNotes: 'Fixed LaTeX closing brace',
+      edits: {
+        questionText: 'Compute $\\frac{1}{2}$',
+      },
+    });
+    expect(reviewSpy).toHaveBeenCalledTimes(2);
+    const secondRepoInput = reviewSpy.mock.calls[1]?.[0];
+    expect(secondRepoInput?.validationErrors).toEqual([]);
+    expect(secondRepoInput?.extractionFlags).toEqual([]);
+    expect(persistedDrafts[0]?.validationErrors).toEqual([]);
+    expect(persistedDrafts[0]?.extractionFlags).toEqual([]);
+  });
 });
