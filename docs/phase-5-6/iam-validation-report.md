@@ -18,6 +18,7 @@
 3. **Organization & Folder Ancestor Inheritance (`ancestorAuditStatus`):**
    - `auditStagingIamPosture()` accepts inspected `ancestorPolicies` (`{ resource, inspectable, policy }`).
    - Returns **`INSPECTED_FAIL`** on inherited public/broad/staging grants (`roles/owner`, `roles/editor`, `roles/secretmanager.*`, `roles/run.*`, `roles/artifactregistry.*`, `roles/iam.*`, `roles/resourcemanager.*`), **`INSPECTED_PASS`** only when all ancestor policies are inspectable and clean, and **`UNVERIFIED_LIMITATION`** whenever ancestor policies cannot be inspected (preventing false verification claims).
+   - **Important Security Boundary:** **`UNVERIFIED_LIMITATION` is NOT equivalent to an IAM security pass.** Local Vitest coverage establishes evaluator behavior only—not the actual GCP hierarchy posture. Before live activation, organization and folder ancestor policies **must** be inspected wherever the account permits, and any remaining uninspectable scope **must** be explicitly recorded in the security sign-off.
 
 ---
 

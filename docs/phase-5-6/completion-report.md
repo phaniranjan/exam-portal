@@ -1,8 +1,7 @@
 # Phase 5.6 — Live Cloud Staging Activation & Deployment Completion Report
 
 **Branch:** `feat/phase5-6-live-staging-activation` (from `main` `7ef83024c2d751b6790e1dcbc32148fd936ff572`, PR #49 merged)  
-**Engineering Readiness / Local & CI Validation:** **`IMPLEMENTED` & `CI_VALIDATED`**  
-**Live Cloud Provisioning, Deployment, IAM Audit, Supabase Activation & Validation:** **`BLOCKED` / `NOT_MEASURED`**  
+**Overall Phase 5.6 Status:** **`Engineering readiness complete; live activation blocked`** (`IMPLEMENTED` & `CI_VALIDATED`; live cloud provisioning, deployment, IAM, PITR & performance **`BLOCKED` / `NOT_MEASURED`**)  
 **Production Launch & Closed Student Pilot:** **`NOT_APPROVED`**
 
 ---
@@ -24,14 +23,18 @@
 5. **Live Validation Results:**
    - **`NOT_MEASURED` / `BLOCKED`.** `npm run phase56:preflight` returned `"status": "BLOCKED"`, `"evidenceLevel": "NONE_LIVE_BLOCKED"` across 8 missing external prerequisites. Local loopback and Vitest checks validate code correctness only and are strictly excluded from live staging evidence.
 6. **IAM & Security Findings:**
-   - Direct project deny-by-default evaluator, service-level `roles/run.developer`, WIF drift checks, secret separation, and ancestor policy auditing are **`CI_VALIDATED`**. Live GCP project, resource, and organization/folder IAM audits remain **`BLOCKED`** / **`UNVERIFIED_LIMITATION`**. Worker temporary access to `staging-supabase-service-role-key` for Storage REST is explicitly retained pending owner approval and a separate S3/signed-URL follow-up.
+   - Direct project deny-by-default evaluator, service-level `roles/run.developer`, WIF drift checks, secret separation, and ancestor policy auditing are **`CI_VALIDATED`**.
+   - Live GCP project, resource, and organization/folder IAM audits remain **`BLOCKED`** / **`UNVERIFIED_LIMITATION`**. **`UNVERIFIED_LIMITATION` is not equivalent to an IAM security pass**: local tests verify evaluator behavior only, not the actual GCP hierarchy posture. Live activation must require inspecting organization and folder policies wherever account permissions permit and explicitly recording any remaining uninspectable scope.
+   - Worker temporary access to `staging-supabase-service-role-key` for Storage REST is explicitly retained pending owner approval and a separate S3/signed-URL follow-up.
 7. **Actual & Estimated Costs:**
    - **Actual live spend:** **`$0.00/mo`**.
    - **Estimated monthly ceiling once approved:** **~\$33–\$69/mo** baseline (scaled cleanly when idle) or **~\$133–\$169/mo** during active PITR add-on windows (`docs/phase-5-6/cost-validation-report.md`).
 8. **CI Results:**
    - Local regression (`bash -n`, `provision-staging.sh --dry-run`, `typecheck`, `lint`, full Vitest suite, `test:load:smoke`, standalone `next build`, `verify:bundle`, `pytest`, `phase56:preflight`) and GitHub Actions PR Validation (`Static Checks`, `Unit Tests`, `Build and Security`, `PostgreSQL Migration & RLS Integration`, `Python Ingestion Worker Tests`, `Critical Browser Smoke Tests`, `Typecheck, Lint, Test, and Build`) verified on PR branch HEAD.
-9. **Remaining Blocked Gates (`docs/phase-5-6/gate-register.md`):**
+9. **Remaining Blocked Gates & Next Phase (`docs/phase-5-6/gate-register.md`):**
    - `OD-ARCH-01`, `OD-OPS-01`, `OD-TEST-01`, `OD-TEST-02`: **`BLOCKED`** / **`NOT_MEASURED`**.
    - `OD-SEC-01`, `OD-PRD-01`: **`NOT_APPROVED`**.
+   - **Next Practical Action:** Obtain owner approvals for cloud provider, project, region, monthly billing ceiling, Supabase project/region, and the temporary worker `service_role` credential exception. Until then, do **not** populate live target allowlists or attempt deployment.
+   - **Gated Follow-On (`Phase 5.7 — Live Staging Performance, Recovery & Resilience Validation`):** Begins **only** after Phase 5.6 external activation prerequisites are genuinely satisfied; required evidence is live `100`-VU baseline, live `500`-VU acceptance, managed PITR restore + RPO/RTO measurements, and live external telemetry delivery (not another layer of local simulation).
 10. **PR Status:**
     - Branch `feat/phase5-6-live-staging-activation`, targeting `main`, kept **`OPEN`** for review (never auto-merged).
