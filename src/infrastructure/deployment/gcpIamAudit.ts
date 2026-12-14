@@ -14,6 +14,17 @@ export interface GcpIamPolicy {
   readonly bindings?: readonly GcpIamBinding[];
 }
 
+export interface AncestorIamPolicyInput {
+  readonly resource: string;
+  readonly inspectable: boolean;
+  readonly policy?: GcpIamPolicy | null;
+}
+
+export type AncestorAuditStatus =
+  | 'INSPECTED_PASS'
+  | 'INSPECTED_FAIL'
+  | 'UNVERIFIED_LIMITATION';
+
 export interface GcpIamAuditInput {
   readonly projectId: string;
   readonly projectNumber: string;
@@ -21,6 +32,7 @@ export interface GcpIamAuditInput {
   readonly region: string;
   readonly artifactRepo: string;
   readonly approvedProjectAdmins?: readonly string[];
+  readonly ancestorPolicies?: readonly AncestorIamPolicyInput[];
   readonly projectPolicy: GcpIamPolicy;
   readonly artifactRepoPolicy?: GcpIamPolicy | null;
   readonly serviceAccountPolicies?: {
@@ -53,6 +65,7 @@ export interface GcpIamAuditResult {
   readonly findings: readonly GcpIamAuditFinding[];
   readonly temporaryExceptions: readonly string[];
   readonly scopeBoundary: string;
+  readonly ancestorAuditStatus: AncestorAuditStatus;
 }
 
 interface ExpectedManagedBinding {
@@ -468,6 +481,56 @@ export function auditStagingIamPosture(
     { allowedManagedBindings: runAgentManaged }
   );
 
+  const ancestorEntries = input.ancestorPolicies ?? [];
+  let ancestorAuditStatus: AncestorAuditStatus = 'UNVERIFIED_LIMITATION';
+  let ancestorFailed = false;
+  let allAncestorsInspectable = ancestorEntries.length > 0;
+
+  if (ancestorEntries.length > 0) {
+    for (const anc of ancestorEntries) {
+      if (!anc.inspectable || !anc.policy) {
+        allAncestorsInspectable = false;
+        continue;
+      }
+      for (const binding of anc.policy.bindings ?? []) {
+        const role = String(binding.role || '');
+        const conditionTitle =
+          binding.condition?.title ?? (binding.condition ? '<conditional>' : undefined);
+        const disallowedInheritedRole =
+          role === 'roles/owner' ||
+          role === 'roles/editor' ||
+          /^roles\/resourcemanager\./i.test(role) ||
+          /^roles\/secretmanager\./i.test(role) ||
+          /^roles\/run\./i.test(role) ||
+          /^roles\/artifactregistry\./i.test(role) ||
+          /^roles\/iam\./i.test(role);
+
+        for (const member of binding.members ?? []) {
+          if (
+            PUBLIC_MEMBERS.has(member) ||
+            member.startsWith('principalSet://') ||
+            stagingManagedPrincipals.has(member) ||
+            disallowedInheritedRole
+          ) {
+            ancestorFailed = true;
+            findings.push({
+              resource: anc.resource,
+              role,
+              member,
+              ...(conditionTitle ? { conditionTitle } : {}),
+              reason: `Inherited ancestor IAM binding '${member}' for '${role}' on ${anc.resource} violates least-privilege staging isolation.`,
+            });
+          }
+        }
+      }
+    }
+    if (ancestorFailed) {
+      ancestorAuditStatus = 'INSPECTED_FAIL';
+    } else if (allAncestorsInspectable) {
+      ancestorAuditStatus = 'INSPECTED_PASS';
+    }
+  }
+
   return {
     passed: findings.length === 0,
     mode: options.mode,
@@ -476,5 +539,6 @@ export function auditStagingIamPosture(
       'staging-supabase-service-role-key shared between exam-portal-staging-web-rt and exam-portal-staging-worker-rt pending PrivateSupabaseStorageClient scoped Storage credentials follow-up.',
     ],
     scopeBoundary: AUDIT_SCOPE_BOUNDARY,
+    ancestorAuditStatus,
   };
 }
