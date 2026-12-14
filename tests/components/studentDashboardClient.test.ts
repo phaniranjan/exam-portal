@@ -154,4 +154,40 @@ describe('Phase 2.4 StudentDashboardClient rendering & states (TDD)', () => {
     expect(loginHtml).toContain('Student Username');
     expect(loginHtml).toContain('6-Digit PIN');
   });
+
+  it('integrates unified performance KPIs, top learning priority CTA, and recent activities on the dashboard with graceful error isolation', async () => {
+    const { default: StudentDashboardClient } = await import(
+      '@/components/dashboard/StudentDashboardClient'
+    );
+
+    const dashboard: StudentDashboardDto = {
+      serverTime: '2026-12-14T08:00:00.000Z',
+      profile: {
+        id: 'stu-1',
+        displayName: 'Aarav Sharma',
+        targetClass: 6,
+        accountStatus: 'active',
+        sessionStatus: 'active',
+        sessionExpiresAt: '2026-12-14T11:00:00.000Z',
+      },
+      activeAttempt: null,
+      availableExaminations: [],
+      expiredUnfinalizedCount: 0,
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(StudentDashboardClient, {
+        initialDashboard: dashboard,
+        initialSubjectAnalyticsError: 'Subject analytics unavailable',
+        initialUnifiedAnalyticsError: 'Unified performance unavailable',
+        initialLearningPlanError: 'Learning plan unavailable',
+      })
+    );
+
+    expect(html).toContain('Performance &amp; Learning Overview');
+    expect(html).toContain('Unified performance unavailable');
+    expect(html).toContain('Learning plan unavailable');
+    expect(html).toContain('Available Examinations');
+    expect(html).toContain('/learning-plan');
+  });
 });
