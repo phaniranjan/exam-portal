@@ -35,6 +35,7 @@ import {
   PracticeSessionExpiredError,
   PracticeSessionNotFoundError,
 } from '@/src/application/services/studentPracticeSessionService';
+import { InvalidUnifiedAnalyticsFilterError } from '@/src/application/services/unifiedStudentAnalyticsService';
 import { InvalidResponseError } from '@/src/domain/assessment';
 
 export function toSubmissionErrorResponse(err: unknown): NextResponse {
@@ -76,7 +77,8 @@ export function toSubmissionErrorResponse(err: unknown): NextResponse {
     err instanceof InvalidAttemptInputError ||
     err instanceof InvalidResponseError ||
     err instanceof InvalidBookmarkInputError ||
-    err instanceof InvalidPracticeSessionInputError
+    err instanceof InvalidPracticeSessionInputError ||
+    err instanceof InvalidUnifiedAnalyticsFilterError
   ) {
     return NextResponse.json({ error: err.message }, { status: 400 });
   }
