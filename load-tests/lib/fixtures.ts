@@ -356,7 +356,7 @@ export function buildSyntheticSeedSql(input: {
 
     const answerKeyRows = paperFixture.questions.map(
       (q, idx) =>
-        `(${sqlLiteral(answerKeyIds[idx]!)}, ${sqlLiteral(q.id)}, ${sqlLiteral(questionVersionIds[idx]!)}, 1, true, 'A', ${q.marks}, ${q.negativeMarks}, 'Synthetic explanation', now())`
+        `(${sqlLiteral(answerKeyIds[idx]!)}, ${sqlLiteral(q.id)}, ${sqlLiteral(questionVersionIds[idx]!)}, 1, true, 'A', ${q.marks}, ${q.negativeMarks}, 'Synthetic explanation')`
     );
 
     const paperQuestionRows = paperFixture.questions.map(
@@ -368,7 +368,7 @@ export function buildSyntheticSeedSql(input: {
       passageSql,
       `INSERT INTO public.questions (id, paper_id, passage_id, section, question_number, question_text, diagram_url, options, correct_option, marks, negative_marks, explanation) VALUES\n  ${questionRows.join(',\n  ')};`,
       `INSERT INTO public.question_versions (id, question_id, version_number, exam_id, target_class, subject_id, section_id, section_name, topic_label, difficulty, question_type, origin_source, lifecycle_status, passage_id, question_text, options, diagram_url, origin_year, prepared_by, reviewed_by, approved_by, published_by, approved_at, published_at) VALUES\n  ${versionRows.join(',\n  ')};`,
-      `INSERT INTO public.question_answer_keys (id, question_id, question_version_id, revision_number, is_current, correct_option, marks, negative_marks, explanation, approved_at) VALUES\n  ${answerKeyRows.join(',\n  ')};`,
+      `INSERT INTO public.question_answer_keys (id, question_id, question_version_id, revision_number, is_current, correct_option, marks, negative_marks, explanation) VALUES\n  ${answerKeyRows.join(',\n  ')};`,
       `INSERT INTO public.test_paper_questions (paper_id, question_id, question_version_id, question_number, section_id, section_name, subject_id, topic_label, difficulty, marks, negative_marks) VALUES\n  ${paperQuestionRows.join(',\n  ')};`
     );
   }
