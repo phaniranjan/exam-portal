@@ -984,7 +984,10 @@ describe('Phase 5.5 cloud staging provisioning & activation validation (TDD)', (
           {
             role: 'roles/secretmanager.serviceAgent',
             members: ['serviceAccount:service-123456789012@gcp-sa-secretmanager.iam.gserviceaccount.com'],
-            condition: { title: 'managed-default', expression: 'request.time < timestamp("2099-01-01T00:00:00Z")' },
+          },
+          {
+            role: 'roles/artifactregistry.serviceAgent',
+            members: ['serviceAccount:service-123456789012@gcp-sa-artifactregistry.iam.gserviceaccount.com'],
           },
           {
             role: 'roles/run.serviceAgent',
@@ -1102,10 +1105,11 @@ describe('Phase 5.5 cloud staging provisioning & activation validation (TDD)', (
       },
     };
 
-    // 1. Clean baseline with Google-managed service agents (even with condition) & temporary shared key passes
+    // 1. Clean baseline with exact Google-managed service agents & temporary shared key passes and documents org/folder boundary
     const cleanRes = auditStagingIamPosture(baseInput, { mode: 'postProvision' });
     expect(cleanRes.passed).toBe(true);
     expect(cleanRes.findings).toEqual([]);
+    expect(cleanRes.scopeBoundary).toMatch(/organization.*folder|org.*folder/i);
 
     // 2. Unexpected principal on Artifact Registry
     const unexpectedAr = auditStagingIamPosture(
@@ -1204,6 +1208,69 @@ describe('Phase 5.5 cloud staging provisioning & activation validation (TDD)', (
     );
     expect(conditionalSecretDrift.passed).toBe(false);
     expect(conditionalSecretDrift.findings.some((f) => f.member === 'user:temp-contractor@example.org')).toBe(true);
+
+    // 6b. Reject unexpected Google-managed service-agent roles (e.g. cloudsql.client, arbitrary .serviceAgent, or wrong agent->role pair)
+    const unexpectedAgentRole = auditStagingIamPosture(
+      {
+        ...baseInput,
+        projectPolicy: {
+          bindings: [
+            ...(baseInput.projectPolicy.bindings ?? []),
+            {
+              role: 'roles/cloudsql.client',
+              members: ['serviceAccount:service-123456789012@serverless-robot-prod.iam.gserviceaccount.com'],
+            },
+            {
+              role: 'roles/compute.serviceAgent',
+              members: ['serviceAccount:service-123456789012@gcp-sa-secretmanager.iam.gserviceaccount.com'],
+            },
+            {
+              role: 'roles/run.serviceAgent',
+              members: ['serviceAccount:service-123456789012@gcp-sa-secretmanager.iam.gserviceaccount.com'],
+            },
+          ],
+        },
+      },
+      { mode: 'preMutation' }
+    );
+    expect(unexpectedAgentRole.passed).toBe(false);
+    expect(unexpectedAgentRole.findings.length).toBeGreaterThanOrEqual(3);
+
+    // 6c. Reject unexpected condition on an otherwise allowed Google-managed service-agent binding (project & resource level)
+    const unexpectedAgentCondition = auditStagingIamPosture(
+      {
+        ...baseInput,
+        projectPolicy: {
+          bindings: [
+            { role: 'roles/owner', members: ['user:owner@example.org'] },
+            {
+              role: 'roles/secretmanager.serviceAgent',
+              members: ['serviceAccount:service-123456789012@gcp-sa-secretmanager.iam.gserviceaccount.com'],
+              condition: { title: 'unexpected-cond', expression: 'request.time < timestamp("2099-01-01T00:00:00Z")' },
+            },
+          ],
+        },
+        secretPolicies: {
+          ...baseInput.secretPolicies,
+          'staging-gemini-api-key': {
+            bindings: [
+              {
+                role: 'roles/secretmanager.secretAccessor',
+                members: ['serviceAccount:exam-portal-staging-worker-rt@exam-portal-stg-01.iam.gserviceaccount.com'],
+              },
+              {
+                role: 'roles/secretmanager.serviceAgent',
+                members: ['serviceAccount:service-123456789012@gcp-sa-secretmanager.iam.gserviceaccount.com'],
+                condition: { title: 'unexpected-secret-cond', expression: 'true' },
+              },
+            ],
+          },
+        },
+      },
+      { mode: 'preMutation' }
+    );
+    expect(unexpectedAgentCondition.passed).toBe(false);
+    expect(unexpectedAgentCondition.findings.length).toBeGreaterThanOrEqual(2);
 
     // 7. End-to-end pre-mutation failure in provision-staging.sh MUST abort BEFORE mutating any IAM binding
     const provisionPath = path.join(repoRoot, 'infra/gcp/provision-staging.sh');

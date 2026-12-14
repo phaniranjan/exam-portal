@@ -51,52 +51,90 @@ export interface GcpIamAuditResult {
   readonly mode: 'preMutation' | 'postProvision';
   readonly findings: readonly GcpIamAuditFinding[];
   readonly temporaryExceptions: readonly string[];
+  readonly scopeBoundary: string;
+}
+
+interface ExpectedManagedBinding {
+  readonly role: string;
+  readonly member: string;
+  readonly expectedConditionExpression: string | null;
 }
 
 const PUBLIC_MEMBERS = new Set(['allUsers', 'allAuthenticatedUsers']);
 
-function isGoogleManagedServiceAgent(member: string, projectNumber: string): boolean {
+const AUDIT_SCOPE_BOUNDARY =
+  'Audits direct GCP project and resource IAM policies only; does not prove absence of organization- or folder-level inherited IAM bindings, which must be audited separately where applicable.';
+
+function looksLikeGoogleManagedAgent(member: string, projectNumber: string): boolean {
   if (!member.startsWith('serviceAccount:')) {
     return false;
   }
   const email = member.slice('serviceAccount:'.length);
-  const serviceAgentPrefix = `service-${projectNumber}@`;
-  if (
-    email.startsWith(serviceAgentPrefix) &&
-    /^service-[0-9]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/i.test(email)
-  ) {
-    return true;
+  return (
+    email.startsWith(`service-${projectNumber}@`) ||
+    email === `${projectNumber}@cloudservices.gserviceaccount.com`
+  );
+}
+
+function getExpectedProjectManagedBindings(projectNumber: string): readonly ExpectedManagedBinding[] {
+  // Exact mapping for APIs enabled by infra/gcp/provision-staging.sh:
+  // - run.googleapis.com -> serverless-robot-prod / roles/run.serviceAgent
+  // - artifactregistry.googleapis.com -> gcp-sa-artifactregistry / roles/artifactregistry.serviceAgent
+  // - secretmanager.googleapis.com -> gcp-sa-secretmanager / roles/secretmanager.serviceAgent
+  // - Google APIs service agent -> @cloudservices.gserviceaccount.com / roles/editor
+  return [
+    {
+      role: 'roles/run.serviceAgent',
+      member: `serviceAccount:service-${projectNumber}@serverless-robot-prod.iam.gserviceaccount.com`,
+      expectedConditionExpression: null,
+    },
+    {
+      role: 'roles/artifactregistry.serviceAgent',
+      member: `serviceAccount:service-${projectNumber}@gcp-sa-artifactregistry.iam.gserviceaccount.com`,
+      expectedConditionExpression: null,
+    },
+    {
+      role: 'roles/secretmanager.serviceAgent',
+      member: `serviceAccount:service-${projectNumber}@gcp-sa-secretmanager.iam.gserviceaccount.com`,
+      expectedConditionExpression: null,
+    },
+    {
+      role: 'roles/editor',
+      member: `serviceAccount:${projectNumber}@cloudservices.gserviceaccount.com`,
+      expectedConditionExpression: null,
+    },
+  ];
+}
+
+function evaluateManagedBindingMatch(
+  allowedBindings: readonly ExpectedManagedBinding[],
+  role: string,
+  member: string,
+  condition: GcpIamCondition | null | undefined
+): 'allowed' | 'condition_mismatch' | 'not_allowed' {
+  const match = allowedBindings.find((entry) => entry.role === role && entry.member === member);
+  if (!match) {
+    return 'not_allowed';
   }
-  return email === `${projectNumber}@cloudservices.gserviceaccount.com`;
+  if (match.expectedConditionExpression === null) {
+    return condition ? 'condition_mismatch' : 'allowed';
+  }
+  const actualExpr = condition?.expression?.trim() ?? null;
+  return actualExpr === match.expectedConditionExpression ? 'allowed' : 'condition_mismatch';
 }
 
 function isSensitiveProjectRole(role: string): boolean {
   return (
+    /\.serviceAgent$/i.test(role) ||
     /^roles\/secretmanager\./i.test(role) ||
     /^roles\/run\./i.test(role) ||
     /^roles\/artifactregistry\./i.test(role) ||
+    /^roles\/cloudsql\./i.test(role) ||
     role === 'roles/iam.workloadIdentityUser' ||
     role === 'roles/iam.serviceAccountUser' ||
     role === 'roles/iam.serviceAccountTokenCreator' ||
     role === 'roles/iam.serviceAccountOpenIdTokenCreator' ||
     role === 'roles/iam.serviceAccountAdmin'
-  );
-}
-
-function isAllowedGoogleManagedProjectBinding(
-  role: string,
-  member: string,
-  projectNumber: string
-): boolean {
-  if (!isGoogleManagedServiceAgent(member, projectNumber)) {
-    return false;
-  }
-  if (/\.serviceAgent$/i.test(role) || role === 'roles/cloudsql.client') {
-    return true;
-  }
-  return (
-    member === `serviceAccount:${projectNumber}@cloudservices.gserviceaccount.com` &&
-    role === 'roles/editor'
   );
 }
 
@@ -108,10 +146,9 @@ function auditResourcePolicy(
   resourceLabel: string,
   policy: GcpIamPolicy | null | undefined,
   allowlist: ExpectedRoleAllowlist,
-  projectNumber: string,
   mode: 'preMutation' | 'postProvision',
   findings: GcpIamAuditFinding[],
-  options: { readonly allowServiceAgentRoles?: ReadonlySet<string> } = {}
+  options: { readonly allowedManagedBindings?: readonly ExpectedManagedBinding[] } = {}
 ): void {
   if (!policy) {
     if (mode === 'postProvision') {
@@ -128,16 +165,32 @@ function auditResourcePolicy(
   const seenMembersByRole = new Map<string, Set<string>>();
   for (const binding of policy.bindings ?? []) {
     const role = String(binding.role || '');
-    const conditionTitle = binding.condition?.title ?? (binding.condition ? '<conditional>' : undefined);
+    const conditionTitle =
+      binding.condition?.title ?? (binding.condition ? '<conditional>' : undefined);
     const hasCondition = Boolean(binding.condition);
     const allowedMembers = allowlist[role];
 
     for (const member of binding.members ?? []) {
-      if (
-        options.allowServiceAgentRoles?.has(role) &&
-        isGoogleManagedServiceAgent(member, projectNumber)
-      ) {
-        continue;
+      if (options.allowedManagedBindings) {
+        const managedEval = evaluateManagedBindingMatch(
+          options.allowedManagedBindings,
+          role,
+          member,
+          binding.condition
+        );
+        if (managedEval === 'allowed') {
+          continue;
+        }
+        if (managedEval === 'condition_mismatch') {
+          findings.push({
+            resource: resourceLabel,
+            role,
+            member,
+            ...(conditionTitle ? { conditionTitle } : {}),
+            reason: `Unexpected or mismatched conditional IAM binding on Google-managed agent '${member}' for '${role}' on ${resourceLabel}.`,
+          });
+          continue;
+        }
       }
 
       if (!allowedMembers || !allowedMembers.has(member)) {
@@ -202,11 +255,13 @@ export function auditStagingIamPosture(
   const workerRtMember = `serviceAccount:exam-portal-staging-worker-rt@${projectId}.iam.gserviceaccount.com`;
   const stagingManagedPrincipals = new Set([deployerMember, webRtMember, workerRtMember]);
   const expectedWifPrincipal = `principalSet://iam.googleapis.com/projects/${projectNumber}/locations/global/workloadIdentityPools/github-staging-pool/attribute.repo_env/${githubRepo}:staging`;
+  const expectedProjectManaged = getExpectedProjectManagedBindings(projectNumber);
 
-  // 1. Inherited Project-Level IAM Audit (always fail-closed on excess project grants)
+  // 1. Direct Project-Level IAM Audit (always fail-closed on unexpected/excess/conditional grants)
   for (const binding of input.projectPolicy.bindings ?? []) {
     const role = String(binding.role || '');
-    const conditionTitle = binding.condition?.title ?? (binding.condition ? '<conditional>' : undefined);
+    const conditionTitle =
+      binding.condition?.title ?? (binding.condition ? '<conditional>' : undefined);
 
     for (const member of binding.members ?? []) {
       if (PUBLIC_MEMBERS.has(member) || member.startsWith('principalSet://')) {
@@ -220,10 +275,6 @@ export function auditStagingIamPosture(
         continue;
       }
 
-      if (isAllowedGoogleManagedProjectBinding(role, member, projectNumber)) {
-        continue;
-      }
-
       if (stagingManagedPrincipals.has(member)) {
         findings.push({
           resource: `project:${projectId}`,
@@ -232,6 +283,49 @@ export function auditStagingIamPosture(
           ...(conditionTitle ? { conditionTitle } : {}),
           reason: `Staging identity '${member}' must not hold project-level role '${role}'; use narrow resource/service bindings.`,
         });
+        continue;
+      }
+
+      const managedEval = evaluateManagedBindingMatch(
+        expectedProjectManaged,
+        role,
+        member,
+        binding.condition
+      );
+      if (managedEval === 'allowed') {
+        continue;
+      }
+      if (managedEval === 'condition_mismatch') {
+        findings.push({
+          resource: `project:${projectId}`,
+          role,
+          member,
+          ...(conditionTitle ? { conditionTitle } : {}),
+          reason: `Unexpected or mismatched conditional binding on Google-managed agent '${member}' for '${role}'.`,
+        });
+        continue;
+      }
+      if (looksLikeGoogleManagedAgent(member, projectNumber)) {
+        findings.push({
+          resource: `project:${projectId}`,
+          role,
+          member,
+          ...(conditionTitle ? { conditionTitle } : {}),
+          reason: `Unexpected role '${role}' on Google-managed service agent '${member}'.`,
+        });
+        continue;
+      }
+
+      if (role === 'roles/owner') {
+        if (binding.condition) {
+          findings.push({
+            resource: `project:${projectId}`,
+            role,
+            member,
+            ...(conditionTitle ? { conditionTitle } : {}),
+            reason: `Unexpected conditional project owner binding for '${member}'.`,
+          });
+        }
         continue;
       }
 
@@ -254,10 +348,17 @@ export function auditStagingIamPosture(
     {
       'roles/artifactregistry.writer': new Set([deployerMember]),
     },
-    projectNumber,
     options.mode,
     findings,
-    { allowServiceAgentRoles: new Set(['roles/artifactregistry.serviceAgent']) }
+    {
+      allowedManagedBindings: [
+        {
+          role: 'roles/artifactregistry.serviceAgent',
+          member: `serviceAccount:service-${projectNumber}@gcp-sa-artifactregistry.iam.gserviceaccount.com`,
+          expectedConditionExpression: null,
+        },
+      ],
+    }
   );
 
   // 3. Service Accounts (deployer WIF, web-rt impersonation, worker-rt impersonation)
@@ -267,7 +368,6 @@ export function auditStagingIamPosture(
     {
       'roles/iam.workloadIdentityUser': new Set([expectedWifPrincipal]),
     },
-    projectNumber,
     options.mode,
     findings
   );
@@ -278,7 +378,6 @@ export function auditStagingIamPosture(
     {
       'roles/iam.serviceAccountUser': new Set([deployerMember]),
     },
-    projectNumber,
     options.mode,
     findings
   );
@@ -289,7 +388,6 @@ export function auditStagingIamPosture(
     {
       'roles/iam.serviceAccountUser': new Set([deployerMember]),
     },
-    projectNumber,
     options.mode,
     findings
   );
@@ -310,14 +408,29 @@ export function auditStagingIamPosture(
       {
         'roles/secretmanager.secretAccessor': expectedMembers,
       },
-      projectNumber,
       options.mode,
       findings,
-      { allowServiceAgentRoles: new Set(['roles/secretmanager.serviceAgent']) }
+      {
+        allowedManagedBindings: [
+          {
+            role: 'roles/secretmanager.serviceAgent',
+            member: `serviceAccount:service-${projectNumber}@gcp-sa-secretmanager.iam.gserviceaccount.com`,
+            expectedConditionExpression: null,
+          },
+        ],
+      }
     );
   }
 
   // 5. Cloud Run Services (service-level developer + explicit public/private invoker isolation)
+  const runAgentManaged: readonly ExpectedManagedBinding[] = [
+    {
+      role: 'roles/run.serviceAgent',
+      member: `serviceAccount:service-${projectNumber}@serverless-robot-prod.iam.gserviceaccount.com`,
+      expectedConditionExpression: null,
+    },
+  ];
+
   auditResourcePolicy(
     `cloudRun:exam-portal-web-staging`,
     input.cloudRunPolicies?.web,
@@ -325,10 +438,9 @@ export function auditStagingIamPosture(
       'roles/run.invoker': new Set(['allUsers']),
       'roles/run.developer': new Set([deployerMember]),
     },
-    projectNumber,
     options.mode,
     findings,
-    { allowServiceAgentRoles: new Set(['roles/run.serviceAgent']) }
+    { allowedManagedBindings: runAgentManaged }
   );
 
   auditResourcePolicy(
@@ -338,10 +450,9 @@ export function auditStagingIamPosture(
       'roles/run.invoker': new Set([deployerMember]),
       'roles/run.developer': new Set([deployerMember]),
     },
-    projectNumber,
     options.mode,
     findings,
-    { allowServiceAgentRoles: new Set(['roles/run.serviceAgent']) }
+    { allowedManagedBindings: runAgentManaged }
   );
 
   return {
@@ -351,5 +462,6 @@ export function auditStagingIamPosture(
     temporaryExceptions: [
       'staging-supabase-service-role-key shared between exam-portal-staging-web-rt and exam-portal-staging-worker-rt pending PrivateSupabaseStorageClient scoped Storage credentials follow-up.',
     ],
+    scopeBoundary: AUDIT_SCOPE_BOUNDARY,
   };
 }
