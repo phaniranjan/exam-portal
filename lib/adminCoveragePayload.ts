@@ -95,6 +95,12 @@ const FORBIDDEN_ACTOR_IMPERSONATION_KEYS = [
   'verified_by',
   'expectedQuestionCountVerifiedBy',
   'expected_question_count_verified_by',
+  'attestedBy',
+  'attested_by',
+  'expectedQuestionCountAttestedBy',
+  'expected_question_count_attested_by',
+  'expectedQuestionCountPdfCompared',
+  'expected_question_count_pdf_compared',
   'classificationVerifiedBy',
   'classification_verified_by',
   'preparedBy',
@@ -120,6 +126,7 @@ function assertSafeAdminMutationObject(raw: unknown): Record<string, unknown> {
 
 export function parseExpectedQuestionCountBody(raw: unknown): {
   readonly expectedQuestionCount: number | null;
+  readonly sourcePdfCompared: boolean;
 } {
   const body = assertSafeAdminMutationObject(raw);
   if (
@@ -128,7 +135,19 @@ export function parseExpectedQuestionCountBody(raw: unknown): {
   ) {
     throw new InvalidAdminInputError('expectedQuestionCount must be an integer or null.');
   }
-  return { expectedQuestionCount: body.expectedQuestionCount };
+  if (body.sourcePdfCompared !== undefined && typeof body.sourcePdfCompared !== 'boolean') {
+    throw new InvalidAdminInputError('sourcePdfCompared must be a boolean.');
+  }
+  const sourcePdfCompared = body.sourcePdfCompared === true;
+  if (body.expectedQuestionCount !== null && !sourcePdfCompared) {
+    throw new InvalidAdminInputError(
+      'Explicit confirmation (sourcePdfCompared: true) that expectedQuestionCount was compared against the source PDF is required.'
+    );
+  }
+  return {
+    expectedQuestionCount: body.expectedQuestionCount,
+    sourcePdfCompared: body.expectedQuestionCount !== null && sourcePdfCompared,
+  };
 }
 
 export function parseVerifyClassificationBody(raw: unknown): {

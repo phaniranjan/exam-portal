@@ -225,13 +225,26 @@ describe('Phase 4.2 Admin Coverage & Readiness API Routes (Red -> Green TDD)', (
     mockCoverageService.setDocumentExpectedQuestionCount.mockResolvedValueOnce({
       sourceDocumentId: 'doc-1',
       expectedQuestionCount: 125,
+      sourcePdfCompared: true,
+      attestedBy: ADMIN.id,
+      attestedAt: '2026-12-14T10:00:00.000Z',
       verifiedAt: '2026-12-14T10:00:00.000Z',
     });
-    const okPatch = await PATCH(
+    const missingAttestPatch = await PATCH(
       new NextRequest('http://localhost:3000/api/admin/ingestion/documents/doc-1/expected-questions', {
         method: 'PATCH',
         headers: { origin: 'http://localhost:3000', 'content-type': 'application/json' },
         body: JSON.stringify({ expectedQuestionCount: 125 }),
+      }),
+      { params: Promise.resolve({ documentId: 'doc-1' }) }
+    );
+    expect(missingAttestPatch.status).toBe(400);
+
+    const okPatch = await PATCH(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/documents/doc-1/expected-questions', {
+        method: 'PATCH',
+        headers: { origin: 'http://localhost:3000', 'content-type': 'application/json' },
+        body: JSON.stringify({ expectedQuestionCount: 125, sourcePdfCompared: true }),
       }),
       { params: Promise.resolve({ documentId: 'doc-1' }) }
     );

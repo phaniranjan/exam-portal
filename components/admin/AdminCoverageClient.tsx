@@ -88,6 +88,7 @@ export default function AdminCoverageClient({
   const [sortBy, setSortBy] = useState(initialCoverage?.filters.sortBy ?? 'year_desc');
 
   const [expectedInput, setExpectedInput] = useState('');
+  const [pdfComparedChecked, setPdfComparedChecked] = useState(false);
   const [mutationFeedback, setMutationFeedback] = useState<string | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
 
@@ -155,6 +156,7 @@ export default function AdminCoverageClient({
           ? String(firstDoc.expectedQuestionCount)
           : ''
       );
+      setPdfComparedChecked(false);
     } catch {
       setMutationError('Network error while loading readiness details.');
     } finally {
@@ -171,12 +173,21 @@ export default function AdminCoverageClient({
       setMutationError('Expected question count must be an integer between 1 and 500.');
       return;
     }
+    if (parsed !== null && !pdfComparedChecked) {
+      setMutationError(
+        'Please confirm you compared the actual source PDF pages before saving the expected question count.'
+      );
+      return;
+    }
 
     try {
       const res = await fetch(`/api/admin/ingestion/documents/${docId}/expected-questions`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ expectedQuestionCount: parsed }),
+        body: JSON.stringify({
+          expectedQuestionCount: parsed,
+          sourcePdfCompared: parsed !== null ? pdfComparedChecked : false,
+        }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -701,12 +712,17 @@ export default function AdminCoverageClient({
                         </div>
                         <div className="text-slate-600">
                           {doc.pdfKind} · {doc.ingestionStatus} · Pages: {doc.pageCount ?? 'N/A'} ·
-                          Expected Questions: {doc.expectedQuestionCount ?? 'UNMEASURED'} · Copyright:{' '}
-                          {doc.copyrightVerified ? 'Verified' : 'Unverified'}
+                          Expected Questions: {doc.expectedQuestionCount ?? 'UNMEASURED'} ·{' '}
+                          {doc.expectedQuestionCountPdfCompared
+                            ? `PDF Attested${doc.expectedQuestionCountAttestedAt ? ` (${doc.expectedQuestionCountAttestedAt.slice(0, 10)})` : ''}`
+                            : doc.expectedQuestionCount !== null
+                              ? 'PDF Attestation Missing'
+                              : 'Unattested'}{' '}
+                          · Copyright: {doc.copyrightVerified ? 'Verified' : 'Unverified'}
                         </div>
                       </div>
                       {canManageIngestion && (
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <input
                             type="number"
                             min={1}
@@ -714,9 +730,21 @@ export default function AdminCoverageClient({
                             aria-label="Verified expected question count"
                             placeholder="Expected count"
                             value={expectedInput}
-                            onChange={(e) => setExpectedInput(e.target.value)}
-                            className="w-32 rounded border border-slate-300 px-2 py-1 text-xs"
+                            onChange={(e) => {
+                              setExpectedInput(e.target.value);
+                              setPdfComparedChecked(false);
+                            }}
+                            className="w-28 rounded border border-slate-300 px-2 py-1 text-xs"
                           />
+                          <label className="inline-flex items-center gap-1.5 text-slate-700">
+                            <input
+                              type="checkbox"
+                              checked={pdfComparedChecked}
+                              onChange={(e) => setPdfComparedChecked(e.target.checked)}
+                              className="h-3.5 w-3.5 rounded border-slate-300"
+                            />
+                            <span>Compared with source PDF</span>
+                          </label>
                           <button
                             type="button"
                             onClick={() => handleSaveExpectedCount(doc.id)}

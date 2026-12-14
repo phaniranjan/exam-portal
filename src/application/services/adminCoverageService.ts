@@ -55,9 +55,13 @@ export interface AdminCoverageRepository {
     readonly actorRole: 'admin' | 'content_manager';
     readonly sourceDocumentId: string;
     readonly expectedQuestionCount: number | null;
+    readonly sourcePdfCompared: boolean;
   }): Promise<{
     readonly sourceDocumentId: string;
     readonly expectedQuestionCount: number | null;
+    readonly sourcePdfCompared: boolean;
+    readonly attestedBy: string | null;
+    readonly attestedAt: string | null;
     readonly verifiedAt: string | null;
   }>;
   verifyExtractedClassificationTx(input: {
@@ -191,10 +195,14 @@ export class AdminCoverageService {
   async setDocumentExpectedQuestionCount(
     principal: AdminPrincipal,
     documentId: string,
-    expectedQuestionCount: number | null
+    expectedQuestionCount: number | null,
+    sourcePdfCompared = false
   ): Promise<{
     readonly sourceDocumentId: string;
     readonly expectedQuestionCount: number | null;
+    readonly sourcePdfCompared: boolean;
+    readonly attestedBy: string | null;
+    readonly attestedAt: string | null;
     readonly verifiedAt: string | null;
   }> {
     assertStaffCapability(principal, 'manage_ingestion');
@@ -212,6 +220,11 @@ export class AdminCoverageService {
         'expectedQuestionCount must be an integer between 1 and 500 (or null).'
       );
     }
+    if (expectedQuestionCount !== null && sourcePdfCompared !== true) {
+      throw new InvalidAdminInputError(
+        'Explicit confirmation that the expected question count was compared against the source PDF is required.'
+      );
+    }
 
     const actorRole = pickPrimaryStaffRole(principal, 'manage_ingestion') as
       | 'admin'
@@ -221,6 +234,7 @@ export class AdminCoverageService {
       actorRole,
       sourceDocumentId: cleanDocId,
       expectedQuestionCount,
+      sourcePdfCompared: expectedQuestionCount !== null && sourcePdfCompared === true,
     });
   }
 

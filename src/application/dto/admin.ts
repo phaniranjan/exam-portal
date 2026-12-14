@@ -213,6 +213,9 @@ export interface AdminCoverageSourceDocumentDetail {
   readonly pageCount: number | null;
   readonly expectedQuestionCount: number | null;
   readonly expectedQuestionCountVerifiedAt: string | null;
+  readonly expectedQuestionCountPdfCompared?: boolean;
+  readonly expectedQuestionCountAttestedBy?: string | null;
+  readonly expectedQuestionCountAttestedAt?: string | null;
   readonly sha256Checksum: string;
   readonly reprocessRevision: number;
   readonly copyrightVerified: boolean;

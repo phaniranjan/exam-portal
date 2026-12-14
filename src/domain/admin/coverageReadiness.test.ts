@@ -40,6 +40,7 @@ function makeBaseRow(overrides: Partial<CoverageMatrixInputRow> = {}): CoverageM
     ingestionStatus: 'EXTRACTED',
     copyrightVerified: true,
     expectedQuestionCount: 125,
+    expectedQuestionCountPdfCompared: true,
     extractedQuestionCount: 125,
     draftPendingCount: 0,
     draftInReviewCount: 0,
@@ -405,5 +406,26 @@ describe('Phase 4.2 Content Coverage & Readiness Domain Rules (Red -> Green TDD)
     });
     const evalApprovedUnpublished = evaluateCoverageItemReadiness(approvedNotPublishedPaper);
     expect(evalApprovedUnpublished.historicalPlayback.status).toBe('PENDING_REVIEW');
+  });
+
+  it('treats numeric expectedQuestionCount without PDF comparison attestation as UNMEASURED, never verified', () => {
+    const unattested = makeBaseRow({
+      expectedQuestionCount: 125,
+      expectedQuestionCountPdfCompared: false,
+      extractedQuestionCount: 125,
+    });
+    const evaluated = evaluateCoverageItemReadiness(unattested);
+    expect(evaluated.gates.extractionCompleteness.status).toBe('UNMEASURED');
+    expect(evaluated.gates.extractionCompleteness.reason).toBe('EXPECTED_QUESTION_COUNT_UNATTESTED');
+    expect(evaluated.metrics.expectedQuestions).toEqual({
+      state: 'UNMEASURED',
+      value: null,
+      reason: 'EXPECTED_QUESTION_COUNT_UNATTESTED',
+    });
+    expect(evaluated.metrics.missingQuestions).toEqual({
+      state: 'UNMEASURED',
+      value: null,
+      reason: 'EXPECTED_QUESTION_COUNT_UNATTESTED',
+    });
   });
 });
