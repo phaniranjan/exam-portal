@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import {
   assertBodyUserIdMatchesActor,
+  assertSameOriginForCookieMutation,
   authenticateRequest,
+  readBoundedJsonBody,
 } from '@/lib/authServer';
 import { isDemoFallbackAllowed } from '@/lib/examService';
 import { mockQuestions, mockTestPaper } from '@/lib/mockData';
@@ -97,12 +99,9 @@ function scoreUnpersistedDevDemo(responses: Record<string, string>, paperId: str
 
 export async function POST(req: NextRequest) {
   try {
-    let body: Partial<SubmitTestRequestBody>;
-    try {
-      body = (await req.json()) as Partial<SubmitTestRequestBody>;
-    } catch {
-      return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
-    }
+    assertSameOriginForCookieMutation(req);
+
+    const body = await readBoundedJsonBody<Partial<SubmitTestRequestBody>>(req, 256 * 1024);
 
     const paperId = typeof body.paperId === 'string' ? body.paperId.trim() : '';
     const attemptId = typeof body.attemptId === 'string' ? body.attemptId.trim() : '';
@@ -114,13 +113,19 @@ export async function POST(req: NextRequest) {
     if (!isSupabaseServerConfigured()) {
       if (isDemoFallbackAllowed()) {
         if (!paperId) {
-          return NextResponse.json({ error: 'paperId is required.' }, { status: 400 });
+          return NextResponse.json(
+            { error: 'paperId is required.' },
+            { status: 400, headers: { 'Cache-Control': 'no-store' } }
+          );
         }
-        return NextResponse.json(scoreUnpersistedDevDemo(responses, paperId), { status: 200 });
+        return NextResponse.json(scoreUnpersistedDevDemo(responses, paperId), {
+          status: 200,
+          headers: { 'Cache-Control': 'no-store' },
+        });
       }
       return NextResponse.json(
         { error: 'Submission service is not configured.' },
-        { status: 503 }
+        { status: 503, headers: { 'Cache-Control': 'no-store' } }
       );
     }
 
@@ -131,7 +136,7 @@ export async function POST(req: NextRequest) {
     if (!attemptId) {
       return NextResponse.json(
         { error: 'attemptId is required; start an attempt via POST /api/attempts first.' },
-        { status: 400 }
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
       );
     }
 
@@ -142,7 +147,7 @@ export async function POST(req: NextRequest) {
     if (!idempotencyKey) {
       return NextResponse.json(
         { error: 'Idempotency-Key header or idempotencyKey is required.' },
-        { status: 400 }
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
       );
     }
 
@@ -157,7 +162,10 @@ export async function POST(req: NextRequest) {
       paletteStatus: body.paletteStatus,
     });
 
-    return NextResponse.json(review, { status: 200 });
+    return NextResponse.json(review, {
+      status: 200,
+      headers: { 'Cache-Control': 'no-store' },
+    });
   } catch (err) {
     return toSubmissionErrorResponse(err);
   }

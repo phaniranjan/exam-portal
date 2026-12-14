@@ -5,6 +5,7 @@ import {
   exchangeGuardianOAuthCode,
   GUARDIAN_PKCE_COOKIE,
   readGuardianPkceVerifierCookie,
+  resolveCanonicalAppOrigin,
   sanitizeRedirectPath,
   setGuardianSessionCookies,
   verifyGuardianEmailOtp,
@@ -24,7 +25,7 @@ export async function GET(req: NextRequest) {
     if (!isSupabaseServerConfigured()) {
       return NextResponse.json(
         { error: 'Guardian authentication service is not configured.' },
-        { status: 503 }
+        { status: 503, headers: { 'Cache-Control': 'no-store' } }
       );
     }
 
@@ -39,7 +40,7 @@ export async function GET(req: NextRequest) {
       if (!SUPPORTED_EMAIL_OTP_TYPES.has(otpTypeParam as EmailOtpConfirmationType)) {
         const res = NextResponse.json(
           { error: 'Unsupported or missing email confirmation verification type.' },
-          { status: 400 }
+          { status: 400, headers: { 'Cache-Control': 'no-store' } }
         );
         clearGuardianSessionCookies(res);
         return res;
@@ -53,7 +54,7 @@ export async function GET(req: NextRequest) {
       if (!codeVerifier) {
         const res = NextResponse.json(
           { error: 'Missing PKCE verifier for confirmation callback.' },
-          { status: 400 }
+          { status: 400, headers: { 'Cache-Control': 'no-store' } }
         );
         clearGuardianSessionCookies(res);
         return res;
@@ -63,7 +64,7 @@ export async function GET(req: NextRequest) {
     } else {
       const res = NextResponse.json(
         { error: 'Missing confirmation token_hash or authorization code.' },
-        { status: 400 }
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
       );
       clearGuardianSessionCookies(res);
       return res;
@@ -72,7 +73,7 @@ export async function GET(req: NextRequest) {
     if (!loginResult.emailVerified) {
       const res = NextResponse.json(
         { error: 'Verified email possession is required before guardian onboarding.' },
-        { status: 403 }
+        { status: 403, headers: { 'Cache-Control': 'no-store' } }
       );
       clearGuardianSessionCookies(res);
       return res;
@@ -87,8 +88,11 @@ export async function GET(req: NextRequest) {
     });
 
     const safeNext = sanitizeRedirectPath(req.nextUrl.searchParams.get('next'), '/guardian');
-    const redirectUrl = new URL(safeNext, req.url);
-    const res = NextResponse.redirect(redirectUrl, { status: 307 });
+    const redirectUrl = new URL(safeNext, resolveCanonicalAppOrigin(req));
+    const res = NextResponse.redirect(redirectUrl, {
+      status: 307,
+      headers: { 'Cache-Control': 'no-store' },
+    });
 
     setGuardianSessionCookies(res, {
       accessToken: loginResult.accessToken,

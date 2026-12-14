@@ -56,7 +56,7 @@ export async function POST(req: NextRequest) {
         expiresAt: rotated.expiresAt,
         student: rotated.student,
       },
-      { status: 200 }
+      { status: 200, headers: { 'Cache-Control': 'no-store' } }
     );
     setStudentSessionCookie(res, rotated.rawSessionToken, rotated.expiresAt);
     return res;

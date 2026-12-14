@@ -71,6 +71,10 @@ bash tests/db/test_migration_016_mock_start_races.sh
 bash tests/db/test_migration_020_practice_races.sh
 bash tests/db/test_migration_022_review_locks.sh
 
+psql -h "$PG_HOST" -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+  -f tests/db/test_phase5_3_rls_and_integrity.sql
+bash tests/db/test_phase5_3_recovery_drill.sh
+
 set +e
 stderr_output=$(psql -h "$PG_HOST" -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
   -f tests/db/test_commit_question_without_key_fails.sql 2>&1)

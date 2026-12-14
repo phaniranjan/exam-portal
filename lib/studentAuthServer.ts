@@ -4,8 +4,13 @@ import { NextResponse } from 'next/server';
 import {
   AuthenticationError,
   AuthorizationError,
+  CsrfForbiddenError,
+  InvalidJsonBodyError,
+  PayloadTooLargeError,
   readCookieValue,
 } from '@/lib/authServer';
+import { recordOperationalEvent } from '@/lib/operationalObservability';
+import { sanitizeErrorForLog } from '@/lib/safeLogging';
 import { isServiceRoleConfigured, isSupabaseServerConfigured } from '@/lib/supabaseServer';
 import type { StudentPrincipalDto } from '@/src/application/dto/studentAuth';
 import {
@@ -196,61 +201,76 @@ export async function authenticateStudentRequest(
   return service.validateStudentSession(rawToken.trim());
 }
 
+function noStoreJson(
+  body: Record<string, unknown>,
+  status: number,
+  extraHeaders?: Record<string, string>
+): NextResponse {
+  return NextResponse.json(body, {
+    status,
+    headers: { 'Cache-Control': 'no-store', ...(extraHeaders ?? {}) },
+  });
+}
+
 export function toStudentAuthErrorResponse(err: unknown): NextResponse {
   if (err instanceof StudentAuthConfigurationError) {
-    return NextResponse.json({ error: err.message }, { status: 503 });
+    return noStoreJson({ error: err.message }, 503);
   }
   if (err instanceof RateLimitExceededError) {
-    return NextResponse.json(
+    recordOperationalEvent({ category: 'rate_limited', detail: sanitizeErrorForLog(err) });
+    return noStoreJson(
       { error: err.message, retryAfterSeconds: err.retryAfterSeconds },
-      {
-        status: 429,
-        headers: { 'Retry-After': String(Math.max(1, err.retryAfterSeconds)) },
-      }
+      429,
+      { 'Retry-After': String(Math.max(1, err.retryAfterSeconds)) }
     );
   }
   if (err instanceof StudentLockoutError) {
-    return NextResponse.json(
-      { error: err.message, lockedUntil: err.lockedUntil },
-      { status: 423 }
-    );
+    recordOperationalEvent({ category: 'lockout', detail: sanitizeErrorForLog(err) });
+    return noStoreJson({ error: err.message, lockedUntil: err.lockedUntil }, 423);
   }
-  if (
-    err instanceof StudentInvalidCredentialsError ||
-    err instanceof StudentSessionInvalidError ||
-    err instanceof AuthenticationError
-  ) {
-    return NextResponse.json({ error: err.message }, { status: 401 });
+  if (err instanceof StudentSessionInvalidError) {
+    recordOperationalEvent({ category: 'session_revoked_or_invalid', detail: sanitizeErrorForLog(err) });
+    return noStoreJson({ error: err.message }, 401);
+  }
+  if (err instanceof StudentInvalidCredentialsError || err instanceof AuthenticationError) {
+    recordOperationalEvent({ category: 'auth_failure', detail: sanitizeErrorForLog(err) });
+    return noStoreJson({ error: err.message }, 401);
+  }
+  if (err instanceof CsrfForbiddenError) {
+    recordOperationalEvent({ category: 'csrf_blocked', detail: sanitizeErrorForLog(err) });
+    return noStoreJson({ error: err.message }, 403);
   }
   if (err instanceof StudentPinResetRequiredError) {
-    return NextResponse.json(
-      { error: err.message, code: 'PIN_RESET_REQUIRED' },
-      { status: 403 }
-    );
+    return noStoreJson({ error: err.message, code: 'PIN_RESET_REQUIRED' }, 403);
   }
   if (
     err instanceof AuthorizationError ||
     err instanceof StudentAuthForbiddenError
   ) {
-    return NextResponse.json({ error: err.message }, { status: 403 });
+    recordOperationalEvent({ category: 'auth_failure', detail: sanitizeErrorForLog(err) });
+    return noStoreJson({ error: err.message }, 403);
+  }
+  if (err instanceof PayloadTooLargeError) {
+    recordOperationalEvent({ category: 'payload_too_large', detail: sanitizeErrorForLog(err) });
+    return noStoreJson({ error: err.message }, 413);
   }
   if (err instanceof StudentCredentialConflictError) {
-    return NextResponse.json({ error: err.message }, { status: 409 });
+    return noStoreJson({ error: err.message }, 409);
   }
   if (
     err instanceof InvalidStudentAuthInputError ||
     err instanceof CredentialPolicyError ||
-    err instanceof InvalidIdentityInputError
+    err instanceof InvalidIdentityInputError ||
+    err instanceof InvalidJsonBodyError
   ) {
-    return NextResponse.json({ error: err.message }, { status: 400 });
+    return noStoreJson({ error: err.message }, 400);
   }
 
-  console.error(
-    '[student-auth-api] Unexpected error:',
-    err instanceof Error ? err.message : 'Unknown error'
-  );
-  return NextResponse.json(
+  const safeMsg = sanitizeErrorForLog(err);
+  recordOperationalEvent({ category: 'unexpected_server_error', detail: safeMsg });
+  console.error('[student-auth-api] Unexpected error:', safeMsg);
+  return noStoreJson(
     { error: 'An unexpected error occurred while processing student authentication.' },
-    { status: 500 }
+    500
   );
 }

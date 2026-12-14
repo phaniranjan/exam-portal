@@ -24,7 +24,7 @@ export async function GET(req: NextRequest) {
         deviceLabel: validated.deviceLabel,
         student: validated.student,
       },
-      { status: 200 }
+      { status: 200, headers: { 'Cache-Control': 'no-store' } }
     );
   } catch (err) {
     return toStudentAuthErrorResponse(err);

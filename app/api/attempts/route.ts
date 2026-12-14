@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import {
   assertBodyClaimedUserIdMatchesActor,
   assertSameOriginForCookieMutation,
+  readBoundedJsonBody,
 } from '@/lib/authServer';
 import { authenticateStudentRequest } from '@/lib/studentAuthServer';
 import { isServiceRoleConfigured, isSupabaseServerConfigured } from '@/lib/supabaseServer';
@@ -30,15 +31,7 @@ export async function POST(req: NextRequest) {
 
     const actor = await authenticateStudentRequest(req);
 
-    let body: Partial<StartAttemptRequestBody>;
-    try {
-      body = (await req.json()) as Partial<StartAttemptRequestBody>;
-    } catch {
-      return NextResponse.json(
-        { error: 'Invalid JSON request body.' },
-        { status: 400, headers: { 'Cache-Control': 'no-store' } }
-      );
-    }
+    const body = await readBoundedJsonBody<Partial<StartAttemptRequestBody>>(req, 64 * 1024);
 
     assertBodyClaimedUserIdMatchesActor(actor.student.id, body);
 

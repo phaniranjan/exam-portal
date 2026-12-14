@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { assertSameOriginForCookieMutation } from '@/lib/authServer';
+import { assertSameOriginForCookieMutation, readBoundedJsonBody } from '@/lib/authServer';
 import {
   createStudentAuthService,
   extractClientIp,
@@ -23,19 +23,14 @@ export async function POST(req: NextRequest) {
       throw new StudentAuthConfigurationError();
     }
 
-    let body: StudentLoginBody;
-    try {
-      body = (await req.json()) as StudentLoginBody;
-    } catch {
-      return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
-    }
+    const body = await readBoundedJsonBody<StudentLoginBody>(req, 16 * 1024);
 
     const username = typeof body.username === 'string' ? body.username : '';
     const pin = typeof body.pin === 'string' ? body.pin : '';
     if (!username.trim() || !pin) {
       return NextResponse.json(
         { error: 'username and pin are required.' },
-        { status: 400 }
+        { status: 400, headers: { 'Cache-Control': 'no-store' } }
       );
     }
 
@@ -59,7 +54,7 @@ export async function POST(req: NextRequest) {
         expiresAt: issued.expiresAt,
         student: issued.student,
       },
-      { status: 200 }
+      { status: 200, headers: { 'Cache-Control': 'no-store' } }
     );
     setStudentSessionCookie(res, issued.rawSessionToken, issued.expiresAt);
     return res;

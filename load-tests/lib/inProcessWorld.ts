@@ -273,8 +273,65 @@ export async function createInProcessSimulationWorld(input: {
         };
       });
     },
-    async setStudentCredentialsTx() {
-      throw new Error('Not used in CBT load simulation');
+    async setStudentCredentialsTx(input) {
+      return mutex.runExclusive(() => {
+        const ts = nowIso();
+        const studentConsents = consents.get(input.studentUserId) ?? [];
+        const guardianHasLink = studentConsents.some(
+          (c) => c.guardianUserId === input.guardianUserId && c.consentStatus === 'granted'
+        );
+        if (!guardianHasLink) {
+          throw new Error('Guardian ownership verification failed.');
+        }
+
+        let existingEntry: { state: StudentCredentialState; pinHash: string } | undefined;
+        let oldKey: string | undefined;
+        for (const [key, value] of credentials.entries()) {
+          if (value.state.studentUserId === input.studentUserId) {
+            existingEntry = value;
+            oldKey = key;
+            break;
+          }
+        }
+        if (!existingEntry || !oldKey) {
+          throw new Error('Student credential record not found.');
+        }
+
+        const updatedState: StudentCredentialState = {
+          ...existingEntry.state,
+          username: input.username,
+          pinUpdatedAt: ts,
+          pinResetRequired: input.pinResetRequired,
+          failedPinAttempts: 0,
+          lockedUntil: null,
+        };
+        if (oldKey !== input.username) {
+          credentials.delete(oldKey);
+        }
+        credentials.set(input.username, {
+          state: updatedState,
+          pinHash: input.pinHash,
+        });
+
+        let revokedSessionCount = 0;
+        for (const [hash, session] of sessionsByHash.entries()) {
+          if (session.userId === input.studentUserId && !session.revokedAt) {
+            sessionsByHash.set(hash, {
+              ...session,
+              revokedAt: ts,
+              revokedReason: 'PIN_RESET',
+            });
+            revokedSessionCount += 1;
+          }
+        }
+
+        const account = profiles.get(input.studentUserId);
+        return {
+          credential: updatedState,
+          revokedSessionCount,
+          accountStatus: account?.accountStatus,
+        };
+      });
     },
     async guardianUnlockStudentTx() {
       throw new Error('Not used in CBT load simulation');
@@ -332,8 +389,22 @@ export async function createInProcessSimulationWorld(input: {
     async rotateStudentSessionTx() {
       throw new Error('Not used in CBT smoke simulation');
     },
-    async revokeStudentSessionByHashTx() {
-      return { sessionRevoked: true, alreadyExpiredOrRevoked: false };
+    async revokeStudentSessionByHashTx({ tokenHash, reason }) {
+      return mutex.runExclusive(() => {
+        const existing = sessionsByHash.get(tokenHash);
+        if (!existing) {
+          return { sessionRevoked: false, alreadyExpiredOrRevoked: true };
+        }
+        if (existing.revokedAt || Date.parse(nowIso()) >= Date.parse(existing.expiresAt)) {
+          return { sessionRevoked: false, alreadyExpiredOrRevoked: true };
+        }
+        sessionsByHash.set(tokenHash, {
+          ...existing,
+          revokedAt: nowIso(),
+          revokedReason: reason ?? 'LOGOUT',
+        });
+        return { sessionRevoked: true, alreadyExpiredOrRevoked: false };
+      });
     },
   };
 

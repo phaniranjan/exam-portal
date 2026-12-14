@@ -72,7 +72,12 @@ export function sanitizeRedirectPath(
     return fallback;
   }
   const trimmed = candidate.trim();
-  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) {
+  if (
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\') ||
+    /[\x00-\x1f\x7f]/.test(trimmed)
+  ) {
     return fallback;
   }
   return trimmed;
@@ -115,6 +120,22 @@ export function clearGuardianSessionCookies(res: NextResponse): void {
       maxAge: 0,
     });
   }
+}
+
+export function resolveCanonicalAppOrigin(req: Request): string {
+  const configured =
+    process.env.APP_ORIGIN?.trim() || process.env.NEXT_PUBLIC_APP_URL?.trim();
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore invalid configured URL and fallback to request origin.
+    }
+  }
+  return new URL(req.url).origin;
 }
 
 export function setGuardianPkceVerifierCookie(res: NextResponse, codeVerifier: string): void {
