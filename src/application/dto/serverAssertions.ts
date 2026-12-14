@@ -50,6 +50,24 @@ const FORBIDDEN_LEARNING_PLAN_KEYS = new Set([
   'ai_confidence_score',
 ]);
 
+const FORBIDDEN_INGESTION_REPORT_KEYS = new Set([
+  ...FORBIDDEN_STUDENT_PAYLOAD_KEYS,
+  'suggestedCorrectOption',
+  'suggested_correct_option',
+  'suggestedExplanation',
+  'suggested_explanation',
+  'rawExtractionJson',
+  'raw_extraction_json',
+  'storageObjectPath',
+  'storage_object_path',
+  'signedPageImageUrl',
+  'signedDiagramUrl',
+  'pageImagePath',
+  'page_image_path',
+  'croppedDiagramPath',
+  'cropped_diagram_path',
+]);
+
 function assertNoForbiddenKeys(
   value: unknown,
   forbiddenKeys: ReadonlySet<string>,
@@ -105,4 +123,12 @@ export function assertSafeStudentPayload(value: unknown, currentPath = 'root'): 
  */
 export function assertSafeLearningPlanPayload(value: unknown, currentPath = 'root'): void {
   assertNoForbiddenKeys(value, FORBIDDEN_LEARNING_PLAN_KEYS, currentPath);
+}
+
+/**
+ * Enforces zero leakage of answer keys, raw Gemini extraction JSON, private storage paths,
+ * signed URLs, or credentials on ingestion quality reports and audit timelines.
+ */
+export function assertSafeIngestionReportPayload(value: unknown, currentPath = 'root'): void {
+  assertNoForbiddenKeys(value, FORBIDDEN_INGESTION_REPORT_KEYS, currentPath);
 }

@@ -489,4 +489,199 @@ describe('SupabaseAdminRepository RBAC & atomic RPC boundary (TDD)', () => {
       hasPreviousPage: true,
     });
   });
+
+  it('forwards Phase 4.1.2 validation metadata and expectedUpdatedAt to review RPC and reads quality/audit RPCs cleanly', async () => {
+    const { AdminConflictError, InvalidAdminInputError } = await import('@/src/domain/admin');
+    const { SupabaseAdminIngestionRepository } = await import(
+      '@/src/infrastructure/supabase/adminRepository'
+    );
+
+    const repo = new SupabaseAdminIngestionRepository(STAFF_ID);
+
+    mockRpcHandler = async (fn, params) => {
+      if (fn === 'admin_review_extracted_question_tx') {
+        if (params.p_expected_updated_at === '1999-01-01T00:00:00.000Z') {
+          return { data: null, error: { code: '40001', message: 'Stale draft revision conflict' } };
+        }
+        return {
+          data: [
+            {
+              id: params.p_draft_id,
+              batch_id: 'b-1',
+              source_document_id: 'doc-1',
+              ingestion_job_id: 'job-1',
+              extraction_origin: 'AUTO_EXTRACTED',
+              source_page: 1,
+              question_number: 1,
+              page_image_path: 'doc-1/p1.png',
+              bbox_json: null,
+              cropped_diagram_path: null,
+              raw_extraction_json: {},
+              question_text: 'Updated $\\frac{1}{2}$',
+              options: { A: '1/2', B: '1/3', C: '1/4', D: '1/5' },
+              suggested_correct_option: 'A',
+              suggested_marks: 1,
+              suggested_negative_marks: 0,
+              suggested_explanation: null,
+              passage_text: null,
+              language_code: 'en',
+              suggested_subject_id: null,
+              suggested_section_id: null,
+              suggested_topic_label: null,
+              suggested_difficulty: null,
+              confidence_score: 0.9,
+              text_fingerprint: null,
+              near_duplicate_candidate_ids: [],
+              extraction_flags: [],
+              validation_errors: [],
+              review_status: 'EDITED',
+              prepared_by: STAFF_ID,
+              submitted_by: null,
+              submitted_at: null,
+              reviewed_by: null,
+              approved_by: null,
+              answer_key_verified_by: null,
+              answer_key_verified_at: null,
+              validation_reconciled_at: '2026-12-14T06:00:00.000Z',
+              review_notes: null,
+              reviewed_at: null,
+              approved_at: null,
+              promoted_question_id: null,
+              promoted_question_version_id: null,
+              created_at: '2026-12-14T05:00:00.000Z',
+              updated_at: '2026-12-14T06:00:00.000Z',
+            },
+          ],
+          error: null,
+        };
+      }
+      if (fn === 'admin_get_ingestion_quality_report') {
+        if (params.p_batch_id === 'not-a-uuid') {
+          return { data: null, error: { code: '22P02', message: 'invalid input syntax for type uuid' } };
+        }
+        return {
+          data: {
+            summary: {
+              lineageStrategy: 'CHECKSUM_EXAM_CLASS_YEAR',
+              totalSourceDocuments: 2,
+              deduplicatedDocumentCount: 1,
+              supersededReprocessCount: 1,
+              totalPagesProcessed: 10,
+              totalExtractedQuestions: 5,
+              questionsPerPage: 0.5,
+              pagesWithZeroQuestionsCount: 0,
+              blockingErrorCount: 0,
+              draftsWithBlockingErrorsCount: 0,
+              advisoryWarningCount: 1,
+              flagCounts: {},
+              validationCodeCounts: {},
+              pdfKindDistribution: { DIGITAL: 1, SCANNED: 0, MIXED: 0, UNKNOWN: 0 },
+              lowLegibilityPageCount: 0,
+              lowLegibilityQuestionCount: 0,
+              diagramReviewRequiredCount: 0,
+              unknownTaxonomyCount: 0,
+              withSuggestedAnswerCount: 5,
+              missingAnswerKeyCount: 0,
+              humanVerifiedAnswerKeyCount: 2,
+              aiSuggestedAnswerEligibleCount: 5,
+              answerKeyMismatchCount: 1,
+              unresolvedAnswerKeyReviewCount: 3,
+              duplicateMetricsStatus: 'CANDIDATES_ONLY',
+              nearDuplicateCandidateCount: 0,
+              confirmedDuplicateCount: null,
+              falsePositiveDuplicateCount: null,
+              duplicateRate: null,
+              pendingCount: 3,
+              editedCount: 0,
+              inReviewCount: 0,
+              approvedCount: 2,
+              rejectedCount: 0,
+              promotedCount: 0,
+              fourEyesApprovedCount: 2,
+              fourEyesCompletionRate: 0.4,
+              draftsBlockedByValidationCount: 0,
+              awaitingSecondReviewerCount: 3,
+              averageReviewTurnaroundSeconds: 120,
+              medianReviewTurnaroundSeconds: 120,
+            },
+            breakdowns: [],
+          },
+          error: null,
+        };
+      }
+      if (fn === 'admin_list_ingestion_audit_events') {
+        return {
+          data: [
+            {
+              event_id: 'crh:ev-1',
+              event_source: 'content_review_history',
+              action: 'APPROVED',
+              actor_user_id: STAFF_ID,
+              actor_role: 'reviewer',
+              actor_display_name: 'Admin User',
+              target_type: 'extracted_question',
+              target_id: 'draft-1',
+              batch_id: 'b-1',
+              batch_name: 'Batch 1',
+              source_document_id: 'doc-1',
+              document_filename: 'paper.pdf',
+              exam_id: 'exam-1',
+              exam_name: 'AISSEE',
+              target_class: 6,
+              question_number: 1,
+              source_page: 1,
+              notes: 'Verified',
+              metadata_json: {},
+              created_at: '2026-12-14T06:00:00.123456Z',
+            },
+          ],
+          error: null,
+        };
+      }
+      return { data: [], error: null };
+    };
+
+    const edited = await repo.reviewExtractedDraft({
+      draftId: 'draft-1',
+      actorUserId: STAFF_ID,
+      actorRole: 'content_manager',
+      action: 'edit',
+      nextStatus: 'EDITED',
+      preparedBy: STAFF_ID,
+      reviewedBy: null,
+      approvedBy: null,
+      approvedAt: null,
+      reviewNotes: null,
+      edits: { questionText: 'Updated $\\frac{1}{2}$' },
+      extractionFlags: [],
+      validationErrors: [],
+      expectedUpdatedAt: '2026-12-14T05:00:00.000Z',
+    });
+    expect(edited.validationReconciledAt).toBe('2026-12-14T06:00:00.000Z');
+    expect(rpcCalls[0]?.params.p_expected_updated_at).toBe('2026-12-14T05:00:00.000Z');
+
+    await expect(
+      repo.reviewExtractedDraft({
+        draftId: 'draft-1',
+        actorUserId: STAFF_ID,
+        actorRole: 'content_manager',
+        action: 'edit',
+        nextStatus: 'EDITED',
+        preparedBy: STAFF_ID,
+        reviewedBy: null,
+        approvedBy: null,
+        approvedAt: null,
+        reviewNotes: null,
+        expectedUpdatedAt: '1999-01-01T00:00:00.000Z',
+      })
+    ).rejects.toThrow(AdminConflictError);
+
+    await expect(
+      repo.getQualityReport({ batchId: 'not-a-uuid', scope: 'batch', breakdownLimit: 10 })
+    ).rejects.toThrow(InvalidAdminInputError);
+
+    const events = await repo.listAuditEvents({ limit: 10 });
+    expect(events).toHaveLength(1);
+    expect(events[0]?.eventId).toBe('crh:ev-1');
+  });
 });

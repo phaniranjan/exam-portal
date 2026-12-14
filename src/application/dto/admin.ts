@@ -11,10 +11,14 @@ import type {
   StaffRole,
 } from '@/src/domain/admin';
 import type {
+  DetailedIngestionQualitySummary,
   ExtractedQuestionDraftRecord,
   ExtractionQualitySummary,
+  IngestionAuditEventRecord,
   IngestionBatchRecord,
   IngestionJobRecord,
+  IngestionQualityBreakdownRow,
+  IngestionQualityReportScope,
   SourceDocumentRecord,
 } from '@/src/domain/admin/ingestion';
 
@@ -107,6 +111,29 @@ export interface AdminExtractionDraftQueueDto {
   readonly principal: AdminPrincipalDto;
   readonly qualitySummary: ExtractionQualitySummary;
   readonly items: readonly AdminExtractionDraftQueueItemDto[];
+}
+
+export interface AdminIngestionQualityReportDto {
+  readonly principal: AdminPrincipalDto;
+  readonly scope: IngestionQualityReportScope;
+  readonly filters: {
+    readonly batchId: string | null;
+    readonly sourceDocumentId: string | null;
+    readonly examId: string | null;
+    readonly targetClass: 6 | 9 | null;
+    readonly from: string | null;
+    readonly to: string | null;
+  };
+  readonly generatedAt: string;
+  readonly summary: DetailedIngestionQualitySummary;
+  readonly breakdowns: readonly IngestionQualityBreakdownRow[];
+}
+
+export interface AdminIngestionAuditHistoryDto {
+  readonly principal: AdminPrincipalDto;
+  readonly items: readonly IngestionAuditEventRecord[];
+  readonly nextCursor: string | null;
+  readonly hasMore: boolean;
 }
 
 import type {

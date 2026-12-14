@@ -3,10 +3,16 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   AdminExtractionDraftQueueDto,
+  AdminIngestionAuditHistoryDto,
   AdminIngestionOverviewDto,
+  AdminIngestionQualityReportDto,
   AdminPrincipalDto,
   AdminTaxonomyOverviewDto,
 } from '@/src/application/dto/admin';
+import {
+  DUPLICATE_METRICS_LIMITATION_NOTE,
+  LINEAGE_LIMITATION_NOTE,
+} from '@/src/domain/admin/ingestion';
 
 vi.mock('next/link', () => ({
   default: ({
@@ -161,10 +167,120 @@ describe('Phase 3.0 AdminIngestionClient UI (TDD)', () => {
       ],
     };
 
+    const qualityReport: AdminIngestionQualityReportDto = {
+      principal: staffPrincipal,
+      scope: 'batch',
+      filters: {
+        batchId: null,
+        sourceDocumentId: null,
+        examId: null,
+        targetClass: null,
+        from: null,
+        to: null,
+      },
+      generatedAt: '2026-12-14T06:00:00.000Z',
+      summary: {
+        lineageStrategy: 'CHECKSUM_EXAM_CLASS_YEAR',
+        lineageLimitationNote: LINEAGE_LIMITATION_NOTE,
+        totalSourceDocuments: 2,
+        deduplicatedDocumentCount: 2,
+        supersededReprocessCount: 0,
+        totalPagesProcessed: 12,
+        totalExtractedQuestions: 1,
+        questionsPerPage: 0.08,
+        pagesWithZeroQuestionsCount: 1,
+        blockingErrorCount: 1,
+        draftsWithBlockingErrorsCount: 1,
+        advisoryWarningCount: 0,
+        flagCounts: { INVALID_LATEX: 1 },
+        validationCodeCounts: { UNBALANCED_LATEX_BRACES: 1 },
+        pdfKindDistribution: { DIGITAL: 0, SCANNED: 2, MIXED: 0, UNKNOWN: 0 },
+        lowLegibilityPageCount: 1,
+        lowLegibilityQuestionCount: 0,
+        diagramReviewRequiredCount: 0,
+        unknownTaxonomyCount: 0,
+        withSuggestedAnswerCount: 1,
+        missingAnswerKeyCount: 0,
+        humanVerifiedAnswerKeyCount: 0,
+        aiSuggestedAnswerEligibleCount: 1,
+        answerKeyMismatchCount: 0,
+        unresolvedAnswerKeyReviewCount: 1,
+        duplicateMetricsStatus: 'CANDIDATES_ONLY',
+        duplicateMetricsLimitationNote: DUPLICATE_METRICS_LIMITATION_NOTE,
+        nearDuplicateCandidateCount: 0,
+        confirmedDuplicateCount: null,
+        falsePositiveDuplicateCount: null,
+        duplicateRate: null,
+        pendingCount: 1,
+        editedCount: 0,
+        inReviewCount: 0,
+        approvedCount: 0,
+        rejectedCount: 0,
+        promotedCount: 0,
+        fourEyesApprovedCount: 0,
+        fourEyesCompletionRate: 0,
+        draftsBlockedByValidationCount: 1,
+        awaitingSecondReviewerCount: 0,
+        averageReviewTurnaroundSeconds: null,
+        medianReviewTurnaroundSeconds: null,
+      },
+      breakdowns: [
+        {
+          scopeKey: 'batch-1',
+          label: 'AISSEE 2022–2023 Scans',
+          batchId: 'batch-1',
+          sourceDocumentId: null,
+          examId: 'exam-1',
+          examName: 'AISSEE',
+          targetClass: 6,
+          reprocessRevision: null,
+          documentCount: 2,
+          totalPagesProcessed: 12,
+          totalExtractedQuestions: 1,
+          draftsWithBlockingErrorsCount: 1,
+          humanVerifiedAnswerKeyCount: 0,
+          approvedOrPromotedCount: 0,
+          rejectedCount: 0,
+        },
+      ],
+    };
+
+    const auditHistory: AdminIngestionAuditHistoryDto = {
+      principal: staffPrincipal,
+      items: [
+        {
+          eventId: 'crh:ev-1',
+          eventSource: 'content_review_history',
+          action: 'AUTO_EXTRACTED',
+          actorUserId: 'staff-cm-1',
+          actorRole: 'system_worker',
+          actorDisplayName: 'Content Manager',
+          targetType: 'extracted_question',
+          targetId: 'draft-1',
+          batchId: 'batch-1',
+          batchName: 'AISSEE 2022–2023 Scans',
+          sourceDocumentId: 'doc-1',
+          documentFilename: 'aissee_2023.pdf',
+          examId: 'exam-1',
+          examName: 'AISSEE',
+          targetClass: 6,
+          questionNumber: 1,
+          sourcePage: 1,
+          notes: 'Extracted draft for review.',
+          metadata: {},
+          createdAt: '2026-12-13T05:20:00.000Z',
+        },
+      ],
+      nextCursor: null,
+      hasMore: false,
+    };
+
     const html = renderToStaticMarkup(
       React.createElement(AdminIngestionClient, {
         initialOverview: overview,
         initialDraftQueue: draftQueue,
+        initialQualityReport: qualityReport,
+        initialAuditHistory: auditHistory,
         taxonomy,
       })
     );
@@ -174,6 +290,9 @@ describe('Phase 3.0 AdminIngestionClient UI (TDD)', () => {
     expect(html).toContain('COMPLETED_WITH_FAILURES');
     expect(html).toContain('Approve (4-Eyes)');
     expect(html).toContain('INVALID_LATEX');
+    expect(html).toContain('Export Quality CSV');
+    expect(html).toContain('Lifecycle &amp; Operational Audit Timeline');
+    expect(html).toContain('Edit Draft');
     expect(html).not.toContain('correct_option');
     expect(html).not.toContain('question_answer_keys');
   });

@@ -27,6 +27,7 @@ export async function PATCH(
       action: 'edit',
       edits: parsed.edits,
       reviewNotes: parsed.reviewNotes,
+      expectedUpdatedAt: parsed.expectedUpdatedAt,
     });
 
     return NextResponse.json(
