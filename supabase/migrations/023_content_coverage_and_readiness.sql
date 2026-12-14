@@ -796,7 +796,8 @@ BEGIN
           'paperPublishedBy', cr.paper_published_by,
           'linkedSourceDocumentsCount', cr.linked_source_documents_count,
           'pdfKind', cr.pdf_kind,
-          'sourceFilename', cr.source_filename,
+          'sourceFilename', cr.source_filename
+        ) || jsonb_build_object(
           'sha256Checksum', cr.sha256_checksum,
           'ingestionStatus', cr.ingestion_status,
           'copyrightVerified', cr.copyright_verified,
