@@ -12,6 +12,14 @@ on:
           - smoke
           - baseline_100
           - mvp_acceptance_500
+      network_mode:
+        description: "Network simulation mode (shared_nat_school | distributed_clients)"
+        required: true
+        default: "shared_nat_school"
+        type: choice
+        options:
+          - shared_nat_school
+          - distributed_clients
       target_env:
         description: "Explicit non-production target (ci_ephemeral | staging). Production is blocked."
         required: true
@@ -21,7 +29,7 @@ on:
           - ci_ephemeral
           - staging
       target_url:
-        description: "Explicit non-production target base URL (e.g. http://127.0.0.1:3100)"
+        description: "Must match load-tests/config/approved-targets.json for the selected target_env"
         required: true
         default: "http://127.0.0.1:3100"
         type: string
@@ -52,7 +60,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Reject production target inputs
+      - name: Enforce approved-targets.json allowlist before install
         env:
           TARGET_ENV: ${{ inputs.target_env }}
           TARGET_URL: ${{ inputs.target_url }}
@@ -61,10 +69,7 @@ jobs:
             echo "Refusing to execute load test against production."
             exit 1
           fi
-          if echo "$TARGET_URL" | grep -qiE "prod|production|exam-portal\.vercel\.app"; then
-            echo "Target URL matches a protected production hostname pattern."
-            exit 1
-          fi
+          node -e "const fs=require('node:fs'); const policy=JSON.parse(fs.readFileSync('load-tests/config/approved-targets.json','utf8')); const env=process.env.TARGET_ENV; const url=new URL(process.env.TARGET_URL); for(const p of policy.protectedProductionPatterns){ if(new RegExp(p,'i').test(url.hostname)) throw new Error('Protected production host rejected'); } if(env==='staging'){ const ok=(policy.approvedStagingTargets||[]).map(t=>t.origin).includes(url.origin); if(!ok) throw new Error('Staging origin not in approved-targets.json'); } else if(env==='ci_ephemeral'||env==='local'){ if(!policy.approvedLocalOrigins.includes(url.origin)) throw new Error('Local origin not in approved-targets.json'); } else { throw new Error('Invalid target_env'); }"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -81,13 +86,14 @@ jobs:
       - name: Run bounded non-production load readiness preflight
         env:
           LOAD_PROFILE: ${{ inputs.profile }}
+          LOAD_NETWORK_MODE: ${{ inputs.network_mode }}
           LOAD_TARGET_ENV: ${{ inputs.target_env }}
           LOAD_TARGET_URL: ${{ inputs.target_url }}
           LOAD_MAX_VUS: ${{ inputs.max_vus }}
           LOAD_DURATION_SECONDS: ${{ inputs.duration_seconds }}
           ALLOW_STAGING_LOAD_TEST: ${{ inputs.target_env == 'staging' && 'true' || 'false' }}
         run: |
-          node scripts/run-load-smoke.mjs --profile "$LOAD_PROFILE" --target-env "$LOAD_TARGET_ENV" --target-url "$LOAD_TARGET_URL" --vus "$LOAD_MAX_VUS" --duration "$LOAD_DURATION_SECONDS"
+          node scripts/run-load-smoke.mjs --profile "$LOAD_PROFILE" --network-mode "$LOAD_NETWORK_MODE" --target-env "$LOAD_TARGET_ENV" --target-url "$LOAD_TARGET_URL" --vus "$LOAD_MAX_VUS" --duration "$LOAD_DURATION_SECONDS"
 
       - name: Upload machine-readable load readiness artifacts
         if: always()

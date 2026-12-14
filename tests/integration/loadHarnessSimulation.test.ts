@@ -12,6 +12,7 @@ import {
   type RouteHttpExecutor,
 } from '@/load-tests/lib/smokeRunner';
 import { assertNoAnswerKeyLeak } from '@/src/application/dto/serverAssertions';
+import { extractClientIp } from '@/lib/studentAuthServer';
 
 let activeWorld: InProcessSimulationWorld | null = null;
 
@@ -157,6 +158,7 @@ describe('Phase 5.1 Concurrent CBT Route & Lifecycle Load Simulation (TDD)', () 
       studentCount: 25,
       questionCount: 20,
       targetClass: 6,
+      runPrefix: 'sim25',
     });
   });
 
@@ -166,70 +168,59 @@ describe('Phase 5.1 Concurrent CBT Route & Lifecycle Load Simulation (TDD)', () 
     vi.restoreAllMocks();
   });
 
-  it('executes concurrent CBT journeys (dashboard, starts, changed-only sync + 409 conflict, idempotent submit/expiry bursts, isolated practice) with 0 response loss and 0 duplicate scores', async () => {
+  it('executes shared_nat_school mode without spoofed forwarding headers and observes per-IP 429 rate limits past student #20', async () => {
     const world = activeWorld!;
     const result = await runConcurrentCbtLoadSimulation({
       profileId: 'smoke',
+      runPrefix: 'sim25',
       targetUrl: 'http://127.0.0.1:3100',
       targetEnv: 'local',
-      concurrentStudents: 25,
-      syncWavesPerStudent: 3,
-      practiceStudents: 5,
+      networkMode: 'shared_nat_school',
+      allowRateLimitBlocks: true,
+      cbtStudents: 25,
+      practiceStudents: 0,
+      syncWavesPerStudent: 1,
       paperId: world.paperFixture.paperId,
       subjectId: world.paperFixture.subjectId,
       executor: createNextRouteExecutor(),
-      forceExpiryForAttempt: (attemptId) => world.forceAttemptExpiry(attemptId),
       inspectInvariants: () => world.inspectInvariants(),
-      onPayloadInspected: (label, payload) => {
-        assertNoAnswerKeyLeak(payload, label);
-      },
     });
 
-    expect(result.executed).toBe(true);
-    expect(result.environmentMode).toBe('in_process_route_handlers_with_stateful_port');
-    expect(result.metrics.totalStudentsSimulated).toBe(25);
-    expect(result.metrics.duplicateActiveAttempts).toBe(0);
-    expect(result.metrics.duplicateLogicalQuestions).toBe(0);
-    expect(result.metrics.acknowledgedResponseLoss).toBe(0);
-    expect(result.metrics.duplicateEvaluations).toBe(0);
-    expect(result.metrics.practiceIsolationViolations).toBe(0);
-    expect(result.metrics.staleSessionConflictsDetected).toBeGreaterThanOrEqual(1);
-    expect(result.metrics.idempotentSubmitRetriesVerified).toBeGreaterThanOrEqual(5);
-    expect(result.metrics.timeExpiredPreservedAckCount).toBeGreaterThanOrEqual(5);
-
-    expect(result.sloEvaluation.checks.compressedQuestionPayload.status).toBe('PASS');
-    expect(result.sloEvaluation.checks.acknowledgedResponseLoss.status).toBe('PASS');
-    expect(result.sloEvaluation.checks.duplicateEvaluations.status).toBe('PASS');
-    expect(result.sloEvaluation.checks.inTestQuestionNavigation.status).toBe('UNMEASURED');
-
-    expect(result.sloEvaluation.latencyStats.dashboardApi.p50Ms).toBeGreaterThanOrEqual(0);
-    expect(result.sloEvaluation.latencyStats.dashboardApi.p95Ms).toBeGreaterThanOrEqual(0);
-    expect(result.sloEvaluation.latencyStats.dashboardApi.p99Ms).toBeGreaterThanOrEqual(0);
-    expect(result.sloEvaluation.latencyStats.submitApi?.count).toBeGreaterThanOrEqual(25);
-
-    const inv = world.inspectInvariants();
-    expect(inv.totalFormalAttempts).toBe(25);
-    expect(inv.totalEvaluations).toBe(25);
-    expect(inv.totalPracticeSessions).toBe(5);
-
+    // Finding 6: School/lab single-NAT IP trips perIp maxAttempts=20 rate limiting cleanly for students >20
+    expect(result.metrics.loginSuccessCount).toBe(20);
+    expect(result.metrics.loginRateLimitedCount).toBe(5);
     assertLoadArtifactSafe(result);
-  }, 30_000);
+  });
 
-  it('executes 100-student in-process route baseline (baseline_100 profile) and emits sanitized p50/p90/p95/p99 report', async () => {
+  it('documents extractClientIp X-Forwarded-For trust boundary explicitly for separate ingress remediation PR', () => {
+    // Finding 7: Verifies current extractClientIp reads left-most X-Forwarded-For (tracked separately as SEC-FWD-IP-01)
+    const spoofedReq = new NextRequest('http://127.0.0.1:3100/api/auth/student/login', {
+      method: 'POST',
+      headers: {
+        'x-forwarded-for': '203.0.113.99, 10.0.0.5',
+      },
+    });
+    expect(extractClientIp(spoofedReq)).toBe('203.0.113.99');
+  });
+
+  it('executes 100-student disjoint distributed baseline (90 CBT + 10 Practice = 100 total) with explicit sync accounting', async () => {
     activeWorld = await createInProcessSimulationWorld({
       studentCount: 100,
       questionCount: 50,
       targetClass: 6,
+      runPrefix: 'b100',
     });
     const world = activeWorld;
 
     const result = await runConcurrentCbtLoadSimulation({
       profileId: 'baseline_100',
+      runPrefix: 'b100',
       targetUrl: 'http://127.0.0.1:3100',
       targetEnv: 'local',
-      concurrentStudents: 100,
-      syncWavesPerStudent: 3,
+      networkMode: 'distributed_clients',
+      cbtStudents: 90,
       practiceStudents: 10,
+      syncWavesPerStudent: 3,
       paperId: world.paperFixture.paperId,
       subjectId: world.paperFixture.subjectId,
       executor: createNextRouteExecutor(),
@@ -241,15 +232,32 @@ describe('Phase 5.1 Concurrent CBT Route & Lifecycle Load Simulation (TDD)', () 
     });
 
     expect(result.executed).toBe(true);
+    // Finding 3: Total concurrent students = 90 + 10 = 100 (disjoint accounts)
     expect(result.metrics.totalStudentsSimulated).toBe(100);
+    expect(result.metrics.cbtStudentsSimulated).toBe(90);
+    expect(result.metrics.practiceStudentsSimulated).toBe(10);
     expect(result.metrics.duplicateActiveAttempts).toBe(0);
     expect(result.metrics.duplicateLogicalQuestions).toBe(0);
+
+    // Finding 1: Explicit sync accounting
+    expect(result.metrics.syncRequestsTotal).toBe(270);
+    expect(result.metrics.syncAcknowledgedTotal).toBe(270);
+    expect(result.metrics.unacknowledgedSyncRequests).toBe(0);
     expect(result.metrics.acknowledgedResponseLoss).toBe(0);
+
     expect(result.metrics.duplicateEvaluations).toBe(0);
     expect(result.metrics.practiceIsolationViolations).toBe(0);
+    expect(result.metrics.staleSessionConflictsDetected).toBeGreaterThanOrEqual(10);
+    expect(result.metrics.idempotentSubmitRetriesVerified).toBeGreaterThanOrEqual(20);
+    expect(result.metrics.timeExpiredPreservedAckCount).toBeGreaterThanOrEqual(15);
     expect(result.metrics.compressedQuestionPayloadBytes).toBeLessThan(1_048_576);
-    assertLoadArtifactSafe(result);
 
-    console.info('[phase5-inprocess-baseline-100]', JSON.stringify(result));
+    const inv = world.inspectInvariants();
+    expect(inv.totalFormalAttempts).toBe(90);
+    expect(inv.totalEvaluations).toBe(90);
+    expect(inv.totalPracticeSessions).toBe(10);
+
+    assertLoadArtifactSafe(result);
+    console.info('[phase5-inprocess-baseline-100-v2]', JSON.stringify(result));
   }, 60_000);
 });

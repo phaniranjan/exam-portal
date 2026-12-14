@@ -120,6 +120,7 @@ export function evaluateSloCompliance(input: {
   readonly practiceApiLatenciesMs?: readonly number[];
   readonly compressedQuestionPayloadBytes: number | null;
   readonly acknowledgedResponseLoss: number | null;
+  readonly unacknowledgedSyncRequests?: number | null;
   readonly duplicateEvaluations: number | null;
 }): LoadSloEvaluation {
   const dashboardStats = aggregateLatencySamples(input.dashboardApiLatenciesMs);
@@ -175,11 +176,12 @@ export function evaluateSloCompliance(input: {
           }
         : {
             status:
-              input.acknowledgedResponseLoss <= MVP_PERFORMANCE_TARGETS.maxAcknowledgedResponseLoss
+              input.acknowledgedResponseLoss <= MVP_PERFORMANCE_TARGETS.maxAcknowledgedResponseLoss &&
+              (input.unacknowledgedSyncRequests ?? 0) === 0
                 ? 'PASS'
                 : 'FAIL',
-            targetLabel: `<= ${MVP_PERFORMANCE_TARGETS.maxAcknowledgedResponseLoss}`,
-            measuredLabel: `${input.acknowledgedResponseLoss}`,
+            targetLabel: `<= ${MVP_PERFORMANCE_TARGETS.maxAcknowledgedResponseLoss} loss, 0 unacknowledged syncs`,
+            measuredLabel: `loss=${input.acknowledgedResponseLoss}, unacknowledged=${input.unacknowledgedSyncRequests ?? 0}`,
           },
     duplicateEvaluations:
       input.duplicateEvaluations === null

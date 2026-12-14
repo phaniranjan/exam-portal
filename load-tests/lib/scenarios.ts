@@ -1,3 +1,5 @@
+import type { NetworkTestMode } from './profiles';
+
 export interface HttpRequestSpec {
   readonly method: 'GET' | 'POST' | 'PATCH';
   readonly url: string;
@@ -31,14 +33,20 @@ export interface PracticeLifecycleRequests {
 
 function buildSameOriginMutationHeaders(
   targetOrigin: string,
+  networkMode: NetworkTestMode,
   clientIp?: string
 ): Record<string, string> {
+  if (clientIp && networkMode !== 'distributed_clients') {
+    throw new Error(
+      'Spoofed forwarding header blocked: clientIp requires explicit networkMode="distributed_clients" in non-production tests.'
+    );
+  }
   return {
     'Content-Type': 'application/json',
     Origin: targetOrigin,
     Referer: `${targetOrigin}/`,
     'Sec-Fetch-Site': 'same-origin',
-    ...(clientIp ? { 'X-Forwarded-For': clientIp } : {}),
+    ...(networkMode === 'distributed_clients' && clientIp ? { 'X-Forwarded-For': clientIp } : {}),
   };
 }
 
@@ -49,10 +57,12 @@ export function buildStudentCbtFlowRequests(input: {
   readonly targetClass: 6 | 9;
   readonly username: string;
   readonly pin: string;
+  readonly networkMode?: NetworkTestMode;
   readonly clientIp?: string;
 }): StudentCbtFlowRequests {
   const origin = input.targetOrigin.replace(/\/+$/, '');
-  const mutationHeaders = buildSameOriginMutationHeaders(origin, input.clientIp);
+  const networkMode: NetworkTestMode = input.networkMode ?? 'shared_nat_school';
+  const mutationHeaders = buildSameOriginMutationHeaders(origin, networkMode, input.clientIp);
 
   return {
     login: {
@@ -100,7 +110,7 @@ export function buildPracticeLifecycleRequests(input: {
   readonly questionCount: number;
 }): PracticeLifecycleRequests {
   const origin = input.targetOrigin.replace(/\/+$/, '');
-  const mutationHeaders = buildSameOriginMutationHeaders(origin);
+  const mutationHeaders = buildSameOriginMutationHeaders(origin, 'shared_nat_school');
 
   return {
     start: {

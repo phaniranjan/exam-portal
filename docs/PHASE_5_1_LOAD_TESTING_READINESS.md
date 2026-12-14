@@ -69,20 +69,23 @@ Per Section 1 and Section 3 of the Phase 5.1 charter, no unresolved ADR is close
 
 ## 4. Documented CBT Load Scenarios & Synthetic Data Strategy
 
-- **Profiles (`load-tests/lib/profiles.ts`, matching `docs/TEST_STRATEGY.md`):**
-  - `smoke`: `10` VUs (PR/manual bounded preflight & route simulation).
-  - `baseline_100`: `100` VUs (Phase 5.1 baseline target).
-  - `mvp_acceptance_500`: `500` VUs (Phase 5 MVP 1.0 acceptance gate — prepared, **not yet run against live staging**).
+- **Profiles (`load-tests/lib/profiles.ts`, matching `docs/TEST_STRATEGY.md` with strict total-VU budgets):**
+  - `smoke`: `10` total VUs (`8` CBT + `2` disjoint Practice).
+  - `baseline_100`: `100` total VUs (`90` CBT + `10` disjoint Practice).
+  - `mvp_acceptance_500`: `500` total VUs (`450` CBT + `50` disjoint Practice — prepared, **not yet run against live staging**).
   - `growth_2000` (`2,000` VUs) & `expansion_5000` (`5,000` VUs): Retained strictly as Phase 9 metadata (`scopeStatus: 'future_phase_9'`).
 - **Scenarios (`load-tests/lib/scenarios.ts`, `load-tests/k6/cbt-load-test.js`):**
   - **A. Dashboard & Discovery:** `POST /api/auth/student/login` -> `GET /api/student/dashboard` -> `GET /api/student/mocks?targetClass=6`.
-  - **B. Simultaneous Attempt Starts:** Concurrent `POST /api/attempts` (including intentional double-start calls) checking unique active attempt per `(user, paper)`, frozen `questionOrder` / `questionOptionOrders`, zero duplicate logical `questionId`s.
-  - **C. Response Sync Cadence (`10–15s`):** Changed-only dirty tracking calling `PATCH /api/attempts/[id]/sync` with `{ sessionToken, expectedSyncVersion, responses, paletteStatus }`, injecting stale-tab `409` checks and retry buffering.
-  - **D. Submission & Expiry Burst:** Concurrent `POST /api/attempts/[id]/submit` with `Idempotency-Key` retries + expired deadline cohort (`now >= expires_at`), asserting `0` duplicate evaluations and zero inclusion of unacknowledged post-expiry answers.
-  - **E. Practice-Session Isolation:** Parallel cohort executing `POST /api/student/practice-sessions` -> `PATCH .../sync` -> `POST .../submit`, verifying zero cross-contamination into `user_attempts` or `attempt_evaluations`.
-- **Synthetic Test Data & Guardrails (`load-tests/lib/fixtures.ts`, `load-tests/lib/profiles.ts`):**
-  - Deterministic accounts (`load_s_<prefix>_0001`..`5000`) in reserved UUID namespace `d5100000-0000-4000-*`, zero child PII, answer-key-free `PublicExamPaperBundle` fixtures, and scoped SQL seed/cleanup templates.
-  - `assertNonProductionTarget()` blocks `production`/`prod` env labels, protected production hostnames, embedded URL credentials, and unflagged staging runs; `assertLoadArtifactSafe()` rejects any PIN, `ep-student-session`, `sessionToken`, `SUPABASE_SERVICE_ROLE_KEY`, or `correct_option` in logs/reports.
+  - **B. Simultaneous Attempt Starts & Ordering Checks:** Parallel `http.batch` double-start probe on designated VUs + `POST /api/attempts` validation asserting unique active attempt per `(user, paper)`, non-empty unique `questionOrder`, and `questionOptionOrders`.
+  - **C. Response Sync Cadence (`10–15s`) & Strict Durability Counters:** Changed-only dirty tracking calling `PATCH /api/attempts/[id]/sync` with `{ sessionToken, expectedSyncVersion, responses, paletteStatus }`, verifying HTTP `200` JSON body (`attemptId` + `lastSyncVersion === expected + 1`) and reporting `sync_requests_total`, `sync_acknowledged_total`, `sync_conflicts_total`, `sync_rejections_total`, `sync_retries_total`, `unacknowledged_sync_requests`, and `acknowledged_response_loss` distinctly.
+  - **D. Submission & Expiry Burst:** Concurrent `http.batch` duplicate `POST /api/attempts/[id]/submit` with `Idempotency-Key` + post-submit baseline verification against `answerKey`. Live k6 expiry testing (`TIME_EXPIRED`) only runs when `LOAD_EXPIRY_PAPER_ID` + `LOAD_EXPIRY_WAIT_SECONDS` are explicitly configured; otherwise live expiry is reported as `UNMEASURED` (covered in-process + PG16 `migration_003` tests), and database `attempt_evaluations` uniqueness is verified via `load-tests/sql/pg_telemetry_probes.sql`.
+  - **E. Practice-Session Isolation:** Disjoint cohort (`cbtVus+1 .. totalVus`) executing `POST /api/student/practice-sessions` -> `PATCH .../sync` (verifying `200` + incremented `lastSyncVersion`) -> `POST .../submit`, isolated from `user_attempts` / `attempt_evaluations`.
+- **Network Modes & Forwarding Security Boundary:**
+  - `shared_nat_school` (default): sends **zero** `X-Forwarded-For` headers to reproduce shared school-lab/ingress behavior truthfully.
+  - `distributed_clients`: sends simulated household IPs only with explicit non-production opt-in behind proxy testing; client-supplied forwarding headers must never bypass production IP rate limits.
+- **Run-Scoped Synthetic Data & Target Allowlist (`load-tests/lib/fixtures.ts`, `load-tests/config/approved-targets.json`):**
+  - Every run derives a unique 6-hex SHA-256 namespace prefix (`d5<6hex>`) for UUIDs (`studentId`, `guardianId`, `paperId`, `passageId`, `questionId`) and `load_s_<runId>_*` usernames; `buildSyntheticCleanupSql(manifest)` refuses missing/empty/non-synthetic manifests and verifies run ownership in SQL before deleting strictly by manifest IDs.
+  - `assertNonProductionTarget()` (shared by TS, Node CLI, k6 `open('../config/approved-targets.json')`, and GitHub Actions) restricts `local`/`ci_ephemeral` to approved loopback origins and `staging` to explicitly reviewed entries in `approvedStagingTargets` (`[]` until `OD-TEST-02` provisions a dedicated staging host), never trusting arbitrary custom domains or operator labels alone. `assertLoadArtifactSafe()` rejects/redacts PINs, session cookies, tokens, service-role keys, and answer keys.
 
 ---
 
@@ -93,18 +96,20 @@ Executed via `tests/integration/loadHarnessSimulation.test.ts` invoking real Nex
 
 - **Environment Limitation (Critical):** Local WSL lacks `k6`, Docker Postgres daemon, and Chromium shared libraries (`libnspr4.so`). Therefore, these measurements capture **real Next.js Route Handler parsing, CSRF checks, HMAC session token validation, Argon2id PIN verification, domain logic, and JSON DTO serialization**, **NOT** TCP/HTTP socket overhead, Supavisor/PgBouncer pooling, PostgreSQL 16 disk IOPS, or browser DOM navigation timing. **Profile 2 (`500` VUs) acceptance gate has NOT been executed.**
 
-| Metric (`docs/TEST_STRATEGY.md` MVP Target) | Target | 100-Student In-Process Simulation | Status |
+| Metric (`docs/TEST_STRATEGY.md` MVP Target) | Target | 100-Student In-Process Simulation (`90` CBT + `10` Practice) | Status |
 | :--- | :--- | :--- | :--- |
-| **Dashboard API Latency** (`dashboard` + `mocks`, `n=200`) | `p95 < 500 ms` | `p50=0.28 ms`, `p90=1.71 ms`, `p95=1.93 ms`, `p99=3.19 ms`, `max=3.70 ms` *(in-process port)* | **PASS *(in-process only)*** |
-| **First Question / Attempt Start Latency** (`n=100`) | `p95 < 2000 ms` | `p50=0.52 ms`, `p90=3.24 ms`, `p95=4.24 ms`, `p99=7.86 ms`, `max=12.29 ms` *(in-process port)* | **PASS *(in-process only)*** |
-| **Attempt Sync Latency** (`n=300`) | Diagnostic | `p50=0.31 ms`, `p90=2.28 ms`, `p95=2.66 ms`, `p99=4.32 ms`, `max=4.65 ms` | Measured *(in-process)* |
-| **Attempt Submit Burst Latency** (`n=125`) | Diagnostic | `p50=0.91 ms`, `p90=4.65 ms`, `p95=5.04 ms`, `p99=6.64 ms`, `max=7.30 ms` | Measured *(in-process)* |
-| **Practice Session Lifecycle** (`n=30`) | Diagnostic | `p50=2.94 ms`, `p90=3.75 ms`, `p95=4.51 ms`, `p99=4.96 ms`, `max=4.96 ms` | Measured *(in-process)* |
+| **Dashboard API Latency** (`dashboard` + `mocks`, `n=180`) | `p95 < 500 ms` | `p50=0.32 ms`, `p90=1.88 ms`, `p95=2.30 ms`, `p99=4.43 ms`, `max=4.54 ms` *(in-process port)* | **PASS *(in-process only)*** |
+| **First Question / Attempt Start Latency** (`n=90`) | `p95 < 2000 ms` | `p50=0.59 ms`, `p90=2.89 ms`, `p95=3.53 ms`, `p99=5.02 ms`, `max=5.02 ms` *(in-process port)* | **PASS *(in-process only)*** |
+| **Attempt Sync Latency** (`n=270`) | Diagnostic | `p50=0.39 ms`, `p90=2.19 ms`, `p95=2.55 ms`, `p99=3.25 ms`, `max=12.81 ms` | Measured *(in-process)* |
+| **Attempt Submit Burst Latency** (`n=113`) | Diagnostic | `p50=1.01 ms`, `p90=5.04 ms`, `p95=6.78 ms`, `p99=11.50 ms`, `max=11.91 ms` | Measured *(in-process)* |
+| **Practice Session Lifecycle** (`n=30`) | Diagnostic | `p50=0.38 ms`, `p90=0.72 ms`, `p95=1.34 ms`, `p99=2.65 ms`, `max=2.65 ms` | Measured *(in-process)* |
 | **In-Test Question Navigation** | `p95 < 200 ms` | `0` samples (requires Playwright browser timing) | **`UNMEASURED`** |
-| **Compressed Question Payload (excl. media)** | `< 1 MB` (`1,048,576` B) | `1,801` bytes gzip (50-question synthetic Class 6 bundle) | **PASS** |
-| **Acknowledged Response Loss** | `0` | `0` (verified across 100 attempts + 20 stale `409` conflicts + 20 `TIME_EXPIRED`) | **PASS** |
-| **Duplicate Evaluations / Scores** | `0` | `0` (verified across 25 concurrent idempotent submit retries) | **PASS** |
+| **Compressed Question Payload (excl. media)** | `< 1 MB` (`1,048,576` B) | `1,807` bytes gzip (50-question synthetic Class 6 bundle) | **PASS** |
+| **Sync Durability (`acknowledgedResponseLoss`, `unacknowledged`)** | `0` loss, `0` unacked | `syncRequests=270`, `acked=270`, `loss=0`, `unacknowledged=0` (`18` `TIME_EXPIRED`, `18` `409` conflicts) | **PASS** |
+| **Duplicate Evaluations / Scores** | `0` | `0` (verified across `23` concurrent idempotent submit retries) | **PASS** |
 | **Overall Report Classification** | — | `PARTIAL_UNMEASURED` | Honest / Incomplete |
+
+Additionally verified in `shared_nat_school` mode (`25` students behind `1` loopback IP with zero spoofed `X-Forwarded-For` headers): students `1..20` logged in (`200`) and students `21..25` tripped `429 RateLimitExceededError` as expected.
 
 ---
 
@@ -120,10 +125,10 @@ When the staging PostgreSQL / Supabase target runs `baseline_100` and `mvp_accep
 
 ## 7. Evidence-Based Bottleneck Findings & Recommendations (From Code & Simulation)
 
-1. **Per-IP Student Login Rate Limit Trips on Shared NAT at Student #21 (`[Observed Live]`):**
-   - *Evidence:* During the first simulation run from shared loopback IP, student #21 failed `POST /api/auth/student/login` with HTTP `429` (`DEFAULT_RATE_LIMIT_POLICY.perIp = 20 attempts / 60s` in `src/application/services/studentAuthService.ts`).
-   - *Impact:* Any school computer lab, coaching classroom, or residential NAT sharing one public IPv4 with `>20` students logging in simultaneously will block students #21+ with `429` for `300s`. Note also that `extractClientIp()` reads raw `X-Forwarded-For` first; edge proxy rewriting guarantees must match hosting choice (`OD-ARCH-01`).
-   - *Recommendation:* Keep `perAccount` tight (`10 / 60s`) against brute-force guessing, and evaluate higher/configurable `perIp` thresholds or trusted school/pilot subnet handling in a dedicated security review PR before closed pilot.
+1. **Per-IP Student Login Rate Limit Trips on Shared NAT & Forwarding-Header Security Boundary (`[Observed Live]` + `SEC-FWD-IP-01`):**
+   - *Evidence:* Under `shared_nat_school` mode with zero forwarding headers, students `21..25` failed `POST /api/auth/student/login` with HTTP `429` (`DEFAULT_RATE_LIMIT_POLICY.perIp = 20 attempts / 60s`). Separately, inspecting `extractClientIp()` (`lib/studentAuthServer.ts`) and regression coverage in `tests/integration/loadHarnessSimulation.test.ts` confirms `extractClientIp()` currently trusts the left-most raw `X-Forwarded-For` header without verifying that it came from a trusted proxy boundary.
+   - *Impact:* (a) School labs sharing one public IPv4 NAT with `>20` students lock out student #21+ for `300s`; (b) a client sending forged `X-Forwarded-For` directly can spoof rate-limit buckets unless edge ingress overwrites/strips client forwarding headers or the application validates trusted proxy hops.
+   - *Recommendation:* Keep the forwarding-header security fix separate from load testing in a dedicated security PR (`SEC-FWD-IP-01`: validate trusted proxy hops / platform edge IP and test spoofed forwarding headers) before staging/pilot; evaluate school-lab NAT concurrency thresholds alongside it.
 2. **Unconditional `UPDATE auth_sessions` + `FOR UPDATE` on Every Student Read (`007_student_auth_and_pin_rpcs.sql`):**
    - *Evidence:* `validate_student_session_by_hash_tx()` locks the `auth_sessions` row `FOR UPDATE` and writes `last_seen_at = v_db_now` on **every** authenticated `GET` and `PATCH` request (dashboard, mocks, results, sync, submit).
    - *Risk:* Converts read-heavy `/dashboard` and `/mocks` traffic into WAL writes + `n_dead_tup` churn and serializes concurrent tabs of the same student on the session row.

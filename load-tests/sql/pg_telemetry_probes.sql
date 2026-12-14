@@ -88,3 +88,34 @@ BEGIN
     RAISE NOTICE 'pg_stat_statements extension not installed in this environment (expected on bare CI postgres:16 unless shared_preload_libraries enables it).';
   END IF;
 END $$;
+
+-- 6. Post-Run Database Integrity Verification (Zero Duplicate Active Attempts or Evaluations)
+SELECT
+  COUNT(*)::INT AS duplicate_active_attempt_pairs
+FROM (
+  SELECT user_id, paper_id
+  FROM public.user_attempts
+  WHERE status IN ('CREATED', 'IN_PROGRESS')
+  GROUP BY user_id, paper_id
+  HAVING COUNT(*) > 1
+) dup_attempts;
+
+SELECT
+  COUNT(*)::INT AS duplicate_current_evaluation_attempts
+FROM (
+  SELECT attempt_id
+  FROM public.attempt_evaluations
+  WHERE is_current = true
+  GROUP BY attempt_id
+  HAVING COUNT(*) > 1
+) dup_evals;
+
+SELECT
+  COUNT(*)::INT AS duplicate_revision1_evaluation_attempts
+FROM (
+  SELECT attempt_id
+  FROM public.attempt_evaluations
+  WHERE evaluation_revision = 1
+  GROUP BY attempt_id
+  HAVING COUNT(*) > 1
+) dup_rev1;

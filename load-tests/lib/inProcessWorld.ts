@@ -109,15 +109,17 @@ export async function createInProcessSimulationWorld(input: {
   readonly studentCount: number;
   readonly questionCount?: number;
   readonly targetClass?: 6 | 9;
+  readonly runPrefix?: string;
 }): Promise<InProcessSimulationWorld> {
   let clockOffsetMs = 0;
   const nowDate = (): Date => new Date(Date.now() + clockOffsetMs);
   const nowIso = (): string => nowDate().toISOString();
 
   const targetClass = input.targetClass ?? 6;
+  const runPrefix = input.runPrefix ?? 'sim';
   const cohort = buildSyntheticStudentCohort({
     count: input.studentCount,
-    runPrefix: 'sim',
+    runPrefix,
     targetClass,
   });
   const paperFixture = buildSyntheticPaperFixture({
@@ -125,6 +127,7 @@ export async function createInProcessSimulationWorld(input: {
     targetClass,
     questionCount: input.questionCount ?? 20,
     durationMinutes: 60,
+    runPrefix,
   });
 
   const sharedPinHash = await hashPin(getSyntheticDefaultPin());
