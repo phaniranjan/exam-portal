@@ -13,7 +13,7 @@
 | Controlled SQL migrations (`schema_migrations`, advisory lock `540054001`, lexical subset validator, pinned DB allowlist) | `scripts/apply-staging-migrations.sh`, `src/infrastructure/db/migrationSqlValidator.ts` | **`CI_VALIDATED`** | **`BLOCKED`** |
 | Python ingestion worker container (`poppler-utils`, `PORT`/`8081`, minimal `/health` & `/ready` omitting `lastJobId`/`lastErrorDiagnostic`) | `ingestion/Dockerfile`, `ingestion/worker/health.py` | **`CI_VALIDATED`** | **`BLOCKED`** |
 | Pinned Secret Manager versions (`^[1-9][0-9]*$`, zero `:latest`) & WIF auth | `.github/workflows/deploy-staging.yml` | **`CI_VALIDATED`** | **`BLOCKED`** |
-| Live `/api/health` (`commitSha`), `/api/ready` (`200`), HTTPS DNS, real Supabase JWT RLS, security headers & cache-control | `scripts/run-phase55-staging-validation.mjs` | **`CI_VALIDATED`** *(loopback)* | **`BLOCKED`** / **`NOT_MEASURED`** |
+| Live `/api/health` (`commitSha`, explicit `commitShaMatched`), `/api/ready` (`200`), HTTPS DNS, real Supabase JWT RLS, security headers, cache-control, structured no-leak probe, worker `ready === true`, bounded timeouts & allowlist checks | `scripts/run-phase55-staging-validation.mjs` (`WEB_ONLY` / `FULL_STAGING`) | **`CI_VALIDATED`** *(loopback)* | **`BLOCKED`** / **`NOT_MEASURED`** |
 
 ---
 
@@ -23,4 +23,4 @@
 - **Approved Cloud Staging URL:** *None (`approvedStagingTargets: []`)*
 - **Cloud Run Web Revision / Worker Revision:** **`BLOCKED`** *(no GCP project / WIF secrets configured)*
 - **Post-Deploy Command Ready for Operator:**
-  `node scripts/run-phase55-staging-validation.mjs --url "$STAGING_APP_ORIGIN" --worker-url "$STAGING_WORKER_INTERNAL_URL" --telemetry-url "$OBSERVABILITY_WEBHOOK_URL" --commit-sha "$GITHUB_SHA"`
+  `node scripts/run-phase55-staging-validation.mjs --profile FULL_STAGING --url "$STAGING_APP_ORIGIN" --worker-url "$STAGING_WORKER_URL" --telemetry-url "$OBSERVABILITY_WEBHOOK_URL" --commit-sha "$GITHUB_SHA"`

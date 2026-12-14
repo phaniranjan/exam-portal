@@ -39,7 +39,7 @@
       "category": "iam_and_secrets",
       "provider": "Google Secret Manager & IAM WIF",
       "region": "asia-south1",
-      "purpose": "Keyless GitHub Actions staging WIF pool, runtime/deployer service accounts, and pinned secret versions",
+      "purpose": "Keyless GitHub Actions staging WIF pool, separated service accounts (exam-portal-staging-deployer, exam-portal-staging-web-rt, exam-portal-staging-worker-rt), and pinned secret versions",
       "owner": "Pending account owner assignment (OD-ARCH-01)",
       "estimatedMonthlyCostUsd": "0.50-1.00",
       "status": "BLOCKED",

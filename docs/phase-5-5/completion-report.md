@@ -11,14 +11,14 @@
 
 1. **What was implemented:**
    - Idempotent least-privilege GCP Cloud Run + Artifact Registry + WIF + Secret Manager provisioning script (`infra/gcp/provision-staging.sh`, `--dry-run` validated) and structured resource inventory (`infra/staging/staging-inventory.json`).
-   - Unified live staging activation & validation runner (`src/infrastructure/deployment/stagingActivationSuite.ts`, `scripts/run-phase55-staging-validation.mjs`) integrating `verifyDeployedStagingEndpoints`, unauthenticated `/api/student/mocks` fail-closed/leak checks, worker minimal `/health` & `/ready` checks, controlled webhook telemetry event delivery, and strict fail-closed `approvedStagingTargets` enforcement.
+   - Unified live staging activation & validation runner (`src/infrastructure/deployment/stagingActivationSuite.ts`, `src/infrastructure/deployment/responseLeakValidator.ts`, `scripts/run-phase55-staging-validation.mjs`) integrating `verifyDeployedStagingEndpoints` (with `commitShaMatched` accuracy, bounded timeouts, and credential-free URL checks), unauthenticated `/api/student/mocks` fail-closed and recursive leak validation, worker `/health` & `/ready` (`ready === true` + strict minimal schema) checks, controlled webhook telemetry delivery after allowlist verification, and `WEB_ONLY` vs `FULL_STAGING` evidence profiles.
    - All 10 deliverables under `docs/phase-5-5/` (`implementation-plan.md`, `cloud-resource-inventory.md`, `staging-deployment-report.md`, `live-performance-report.md`, `pitr-recovery-report.md`, `observability-validation-report.md`, `security-validation-report.md`, `operational-exercise-report.md`, `gate-register.md`, `completion-report.md`).
 2. **What was actually provisioned in the cloud:**
    - **None (`BLOCKED` / not `STAGING_PROVISIONED`).** Zero GitHub Actions environments/secrets/variables (`total_count: 0`), zero cloud CLIs (`gcloud`, `supabase`, `vercel`, `aws`, `flyctl`, `k6`), and no cloud account credentials or budget approval were present. No paid resources were created (`$0.00` spent).
 3. **What was actually deployed:**
    - **None (`BLOCKED` / not `STAGING_DEPLOYED`).**
 4. **Actual staging URLs:**
-   - **None approved/deployed** (`load-tests/config/approved-targets.json` `approvedStagingTargets` and `infra/staging/approved-db-targets.json` `approvedStagingDbTargets` both remain `[]`).
+   - **None approved/deployed** (`load-tests/config/approved-targets.json` `approvedStagingTargets`, `infra/staging/approved-service-targets.json` `approvedWorkerTargets`/`approvedTelemetryTargets`, and `infra/staging/approved-db-targets.json` `approvedStagingDbTargets` all remain `[]`).
 5. **Live 100-VU and 500-VU results:**
    - **`NOT_MEASURED` / `BLOCKED`.** Only CI/local harness unit & simulation checks ran cleanly and are strictly excluded from staging acceptance evidence.
 6. **Actual managed PITR / recovery evidence:**

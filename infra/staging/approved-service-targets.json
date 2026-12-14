@@ -1,0 +1,12 @@
+{
+  "schemaVersion": "1.0",
+  "description": "Explicit fail-closed allowlist for remote Cloud Staging ingestion worker and telemetry webhook destinations (Phase 5.5). Must remain empty until OD-ARCH-01 / OD-OPS-01 / OD-TEST-02 sign-off.",
+  "approvedWorkerTargets": [],
+  "approvedTelemetryTargets": [],
+  "protectedTargetPatterns": [
+    "(^|\\.)prod(\\.|$)",
+    "production",
+    "examportal\\.in$",
+    "live\\."
+  ]
+}

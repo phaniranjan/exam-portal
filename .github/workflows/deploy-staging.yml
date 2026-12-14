@@ -79,7 +79,7 @@ jobs:
         run: |
           npm ci
           npm run typecheck
-          npm run test:run -- tests/infrastructure/runtimeConfig.test.ts tests/infrastructure/phase54ObservabilityAndDeploy.test.ts tests/infrastructure/phase54InfraContract.test.ts
+          npm run test:run -- tests/infrastructure/runtimeConfig.test.ts tests/infrastructure/phase54ObservabilityAndDeploy.test.ts tests/infrastructure/phase54InfraContract.test.ts tests/infrastructure/phase55StagingActivation.test.ts
           NEXT_OUTPUT_MODE=standalone NEXT_PUBLIC_APP_COMMIT_SHA=${{ steps.meta.outputs.commit_sha }} npm run build
           npm run verify:bundle
 
@@ -118,10 +118,11 @@ jobs:
           sudo apt-get update && sudo apt-get install -y postgresql-client
           bash scripts/apply-staging-migrations.sh --db-url "$STAGING_MIGRATION_DB_URL"
 
-      - name: Validate GCP Workload Identity, project & pinned Secret Manager versions
+      - name: Validate GCP Workload Identity, deployer SA, project, region & pinned Secret Manager versions
         if: inputs.deploy_provider == 'gcp_cloud_run'
         env:
           GCP_PROJECT_ID: ${{ vars.STAGING_GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.STAGING_GCP_REGION || 'asia-south1' }}
           GCP_WIF_PROVIDER: ${{ secrets.STAGING_GCP_WORKLOAD_IDENTITY_PROVIDER }}
           GCP_SA_EMAIL: ${{ secrets.STAGING_GCP_SERVICE_ACCOUNT }}
           ROLLBACK_REV: ${{ inputs.rollback_revision }}
@@ -133,6 +134,24 @@ jobs:
         run: |
           if [ -z "${GCP_PROJECT_ID:-}" ] || [ -z "${GCP_WIF_PROVIDER:-}" ] || [ -z "${GCP_SA_EMAIL:-}" ]; then
             echo "BLOCKED: GCP staging prerequisites missing (STAGING_GCP_PROJECT_ID, STAGING_GCP_WORKLOAD_IDENTITY_PROVIDER, STAGING_GCP_SERVICE_ACCOUNT)."
+            exit 1
+          fi
+          case "${GCP_PROJECT_ID,,}" in
+            *prod*|*production*)
+              echo "Refusing GCP deployment against protected production project ID: $GCP_PROJECT_ID"
+              exit 1
+              ;;
+          esac
+          case "$GCP_REGION" in
+            asia-south1|asia-south2) ;;
+            *)
+              echo "BLOCKED: Unapproved staging GCP region '$GCP_REGION'."
+              exit 1
+              ;;
+          esac
+          EXPECTED_DEPLOYER="exam-portal-staging-deployer@${GCP_PROJECT_ID}.iam.gserviceaccount.com"
+          if [ "$GCP_SA_EMAIL" != "$EXPECTED_DEPLOYER" ]; then
+            echo "BLOCKED: STAGING_GCP_SERVICE_ACCOUNT must match least-privilege deployer '${EXPECTED_DEPLOYER}'."
             exit 1
           fi
           if [ -z "$ROLLBACK_REV" ]; then
@@ -205,6 +224,7 @@ jobs:
 
           gcloud run deploy exam-portal-web-staging \
             --image="$IMAGE_WEB" \
+            --service-account="exam-portal-staging-web-rt@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
             --region="$GCP_REGION" \
             --project="$GCP_PROJECT_ID" \
             --port=3000 \
@@ -219,6 +239,7 @@ jobs:
 
           gcloud run deploy exam-portal-ingestion-staging \
             --image="$IMAGE_WORKER" \
+            --service-account="exam-portal-staging-worker-rt@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
             --region="$GCP_REGION" \
             --project="$GCP_PROJECT_ID" \
             --port=8081 \
@@ -236,10 +257,26 @@ jobs:
         if: inputs.deploy_provider != 'verify_only_no_cloud'
         env:
           STAGING_BASE_URL: ${{ vars.STAGING_APP_ORIGIN }}
+          STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
+          OBSERVABILITY_WEBHOOK_URL: ${{ vars.STAGING_OBSERVABILITY_WEBHOOK_URL }}
+          OBSERVABILITY_BEARER_TOKEN: ${{ secrets.STAGING_OBSERVABILITY_BEARER_TOKEN }}
           GIT_COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
         run: |
           if [ -n "${{ inputs.rollback_revision }}" ]; then
             node scripts/verify-deployed-staging.mjs --url "$STAGING_BASE_URL"
+          elif [ -n "${STAGING_WORKER_URL:-}" ] && [ -n "${OBSERVABILITY_WEBHOOK_URL:-}" ]; then
+            if [ "${{ inputs.deploy_provider }}" = "gcp_cloud_run" ]; then
+              export STAGING_WORKER_AUTH_TOKEN="$(gcloud auth print-identity-token --audiences="${STAGING_WORKER_URL}")"
+            fi
+            node scripts/run-phase55-staging-validation.mjs \
+              --profile FULL_STAGING \
+              --url "$STAGING_BASE_URL" \
+              --worker-url "$STAGING_WORKER_URL" \
+              --telemetry-url "$OBSERVABILITY_WEBHOOK_URL" \
+              --commit-sha "$GIT_COMMIT_SHA"
           else
-            node scripts/verify-deployed-staging.mjs --url "$STAGING_BASE_URL" --commit-sha "$GIT_COMMIT_SHA"
+            node scripts/run-phase55-staging-validation.mjs \
+              --profile WEB_ONLY \
+              --url "$STAGING_BASE_URL" \
+              --commit-sha "$GIT_COMMIT_SHA"
           fi
