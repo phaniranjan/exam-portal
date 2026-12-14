@@ -90,7 +90,7 @@ BEGIN
     VALUES
       (v_user_cm, 'staff', 'supabase_auth', 'sub-023-cm', 'CM 023', 'active'),
       (v_user_rev, 'staff', 'supabase_auth', 'sub-023-rev', 'Reviewer 023', 'active'),
-      (v_user_student, 'student', 'student_pin', 'sub-023-stu', 'Student 023', 'active')
+      (v_user_student, 'student', 'local_pin', 'sub-023-stu', 'Student 023', 'active')
     ON CONFLICT (id) DO NOTHING;
 
     INSERT INTO public.exams (id, slug, name, target_classes)
