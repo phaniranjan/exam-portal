@@ -8,10 +8,15 @@ import { GUARDIAN_ACCESS_COOKIE } from '@/lib/guardianAuthServer';
 import { isServiceRoleConfigured, isSupabaseServerConfigured } from '@/lib/supabaseServer';
 import type {
   AdminExtractionDraftQueueDto,
+  AdminIngestionAuditHistoryDto,
   AdminIngestionOverviewDto,
+  AdminIngestionQualityReportDto,
   AdminTaxonomyOverviewDto,
 } from '@/src/application/dto/admin';
-import { assertSafeStudentPayload } from '@/src/application/dto/serverAssertions';
+import {
+  assertSafeIngestionReportPayload,
+  assertSafeStudentPayload,
+} from '@/src/application/dto/serverAssertions';
 import { AdminAuthRequiredError, AdminForbiddenError } from '@/src/domain/admin';
 import {
   createAdminFoundationService,
@@ -26,6 +31,8 @@ async function AdminIngestionLoader() {
       <AdminIngestionClient
         initialOverview={null}
         initialDraftQueue={null}
+        initialQualityReport={null}
+        initialAuditHistory={null}
         taxonomy={null}
         errorMessage="PDF Ingestion Pipeline is unavailable until Supabase server credentials are configured."
       />
@@ -39,6 +46,8 @@ async function AdminIngestionLoader() {
 
   let initialOverview: AdminIngestionOverviewDto | null = null;
   let initialDraftQueue: AdminExtractionDraftQueueDto | null = null;
+  let initialQualityReport: AdminIngestionQualityReportDto | null = null;
+  let initialAuditHistory: AdminIngestionAuditHistoryDto | null = null;
   let taxonomy: AdminTaxonomyOverviewDto | null = null;
   let redirectReason: string | null = null;
   let errorMessage: string | null = null;
@@ -51,16 +60,23 @@ async function AdminIngestionLoader() {
     });
     const principal = await authenticateAdminRequest(req, 'view_admin_portal');
     const ingestionService = createAdminIngestionService(principal.id);
-    const [loadedOverview, loadedQueue, loadedTaxonomy] = await Promise.all([
-      ingestionService.getOverview(principal),
-      ingestionService.listDraftQueue(principal),
-      createAdminFoundationService(principal.id).getTaxonomyOverview(principal),
-    ]);
+    const [loadedOverview, loadedQueue, loadedTaxonomy, loadedQualityReport, loadedAuditHistory] =
+      await Promise.all([
+        ingestionService.getOverview(principal),
+        ingestionService.listDraftQueue(principal, { limit: 100 }),
+        createAdminFoundationService(principal.id).getTaxonomyOverview(principal),
+        ingestionService.getQualityReport(principal, { scope: 'batch', breakdownLimit: 50 }),
+        ingestionService.getAuditHistory(principal, { limit: 25 }),
+      ]);
 
     assertSafeStudentPayload(loadedOverview);
     assertSafeStudentPayload(loadedTaxonomy);
+    assertSafeIngestionReportPayload(loadedQualityReport);
+    assertSafeIngestionReportPayload(loadedAuditHistory);
     initialOverview = loadedOverview;
     initialDraftQueue = loadedQueue;
+    initialQualityReport = loadedQualityReport;
+    initialAuditHistory = loadedAuditHistory;
     taxonomy = loadedTaxonomy;
   } catch (err) {
     if (err instanceof AuthenticationError || err instanceof AdminAuthRequiredError) {
@@ -82,6 +98,8 @@ async function AdminIngestionLoader() {
     <AdminIngestionClient
       initialOverview={initialOverview}
       initialDraftQueue={initialDraftQueue}
+      initialQualityReport={initialQualityReport}
+      initialAuditHistory={initialAuditHistory}
       taxonomy={taxonomy}
       errorMessage={errorMessage}
     />

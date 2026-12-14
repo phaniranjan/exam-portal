@@ -160,8 +160,13 @@ export interface ExtractedQuestionDraftRecord {
   readonly validationErrors: readonly unknown[];
   readonly reviewStatus: DraftReviewStatus;
   readonly preparedBy: string;
+  readonly submittedBy?: string | null;
+  readonly submittedAt?: string | null;
   readonly reviewedBy: string | null;
   readonly approvedBy: string | null;
+  readonly answerKeyVerifiedBy?: string | null;
+  readonly answerKeyVerifiedAt?: string | null;
+  readonly validationReconciledAt?: string | null;
   readonly reviewNotes: string | null;
   readonly reviewedAt: string | null;
   readonly approvedAt: string | null;
@@ -804,9 +809,13 @@ export function validateExtractedDraftReviewTransition(params: {
   readonly nextStatus: DraftReviewStatus;
   readonly actorRole: StaffRole;
   readonly preparedBy: string;
+  readonly submittedBy: string | null;
+  readonly submittedAt: string | null;
   readonly reviewedBy: string | null;
   readonly approvedBy: string | null;
   readonly approvedAt: string | null;
+  readonly answerKeyVerifiedBy: string | null;
+  readonly answerKeyVerifiedAt: string | null;
   readonly reviewNotes: string | null;
 } {
   const { draft, action, actor } = params;
@@ -819,11 +828,30 @@ export function validateExtractedDraftReviewTransition(params: {
     );
   }
 
-  if (action === 'edit' || action === 'submit_for_review') {
+  if (action === 'edit') {
+    assertStaffCapability(actor, 'manage_ingestion');
+    const actorRole = pickPrimaryStaffRole(actor, 'manage_ingestion');
+    return {
+      draftId: draft.id,
+      action,
+      nextStatus: 'EDITED',
+      actorRole,
+      preparedBy: actor.id,
+      submittedBy: draft.submittedBy ?? null,
+      submittedAt: draft.submittedAt ?? null,
+      reviewedBy: draft.reviewedBy,
+      approvedBy: null,
+      approvedAt: null,
+      answerKeyVerifiedBy: null,
+      answerKeyVerifiedAt: null,
+      reviewNotes: trimmedNotes ?? draft.reviewNotes,
+    };
+  }
+
+  if (action === 'submit_for_review') {
     assertStaffCapability(actor, 'manage_ingestion');
     const actorRole = pickPrimaryStaffRole(actor, 'manage_ingestion');
     if (
-      action === 'submit_for_review' &&
       draft.reviewStatus !== 'PENDING' &&
       draft.reviewStatus !== 'EDITED' &&
       draft.reviewStatus !== 'REJECTED'
@@ -832,15 +860,20 @@ export function validateExtractedDraftReviewTransition(params: {
         `Draft in "${draft.reviewStatus}" state cannot be submitted for review.`
       );
     }
+    // Safeguard #1: Preserve original content preparer (preparedBy) while tracking submitter separately
     return {
       draftId: draft.id,
       action,
-      nextStatus: action === 'edit' ? 'EDITED' : 'IN_REVIEW',
+      nextStatus: 'IN_REVIEW',
       actorRole,
-      preparedBy: actor.id,
+      preparedBy: draft.preparedBy,
+      submittedBy: actor.id,
+      submittedAt: nowIso,
       reviewedBy: draft.reviewedBy,
       approvedBy: null,
       approvedAt: null,
+      answerKeyVerifiedBy: null,
+      answerKeyVerifiedAt: null,
       reviewNotes: trimmedNotes ?? draft.reviewNotes,
     };
   }
@@ -858,9 +891,13 @@ export function validateExtractedDraftReviewTransition(params: {
       nextStatus: 'REJECTED',
       actorRole,
       preparedBy: draft.preparedBy,
+      submittedBy: draft.submittedBy ?? null,
+      submittedAt: draft.submittedAt ?? null,
       reviewedBy: actor.id,
       approvedBy: null,
       approvedAt: null,
+      answerKeyVerifiedBy: null,
+      answerKeyVerifiedAt: null,
       reviewNotes: trimmedNotes,
     };
   }
@@ -892,15 +929,115 @@ export function validateExtractedDraftReviewTransition(params: {
   }
   assertNoBlockingExtractionErrors(draft);
 
+  // Safeguard #5: Answer-key verification is recorded solely upon independent four-eyes approval
   return {
     draftId: draft.id,
     action,
     nextStatus: 'APPROVED',
     actorRole,
     preparedBy: draft.preparedBy,
+    submittedBy: draft.submittedBy ?? null,
+    submittedAt: draft.submittedAt ?? null,
     reviewedBy: actor.id,
     approvedBy: actor.id,
     approvedAt: nowIso,
+    answerKeyVerifiedBy: actor.id,
+    answerKeyVerifiedAt: nowIso,
     reviewNotes: trimmedNotes ?? draft.reviewNotes,
   };
 }
+
+export type IngestionQualityReportScope = 'batch' | 'document' | 'exam';
+
+export interface DetailedIngestionQualitySummary {
+  readonly lineageStrategy: 'CHECKSUM_EXAM_CLASS_YEAR';
+  readonly lineageLimitationNote: string;
+  readonly totalSourceDocuments: number;
+  readonly deduplicatedDocumentCount: number;
+  readonly supersededReprocessCount: number;
+  readonly totalPagesProcessed: number;
+  readonly totalExtractedQuestions: number;
+  readonly questionsPerPage: number | null;
+  readonly pagesWithZeroQuestionsCount: number;
+  readonly blockingErrorCount: number;
+  readonly draftsWithBlockingErrorsCount: number;
+  readonly advisoryWarningCount: number;
+  readonly flagCounts: Readonly<Record<string, number>>;
+  readonly validationCodeCounts: Readonly<Record<string, number>>;
+  readonly pdfKindDistribution: Readonly<Record<PdfKind, number>>;
+  readonly lowLegibilityPageCount: number;
+  readonly lowLegibilityQuestionCount: number;
+  readonly diagramReviewRequiredCount: number;
+  readonly unknownTaxonomyCount: number;
+  readonly withSuggestedAnswerCount: number;
+  readonly missingAnswerKeyCount: number;
+  readonly humanVerifiedAnswerKeyCount: number;
+  readonly aiSuggestedAnswerEligibleCount: number;
+  readonly answerKeyMismatchCount: number;
+  readonly unresolvedAnswerKeyReviewCount: number;
+  readonly duplicateMetricsStatus: 'CANDIDATES_ONLY';
+  readonly duplicateMetricsLimitationNote: string;
+  readonly nearDuplicateCandidateCount: number;
+  readonly confirmedDuplicateCount: null;
+  readonly falsePositiveDuplicateCount: null;
+  readonly duplicateRate: null;
+  readonly pendingCount: number;
+  readonly editedCount: number;
+  readonly inReviewCount: number;
+  readonly approvedCount: number;
+  readonly rejectedCount: number;
+  readonly promotedCount: number;
+  readonly fourEyesApprovedCount: number;
+  readonly fourEyesCompletionRate: number | null;
+  readonly draftsBlockedByValidationCount: number;
+  readonly awaitingSecondReviewerCount: number;
+  readonly averageReviewTurnaroundSeconds: number | null;
+  readonly medianReviewTurnaroundSeconds: number | null;
+}
+
+export interface IngestionQualityBreakdownRow {
+  readonly scopeKey: string;
+  readonly label: string;
+  readonly batchId: string | null;
+  readonly sourceDocumentId: string | null;
+  readonly examId: string | null;
+  readonly examName: string | null;
+  readonly targetClass: 6 | 9 | null;
+  readonly reprocessRevision: number | null;
+  readonly documentCount: number;
+  readonly totalPagesProcessed: number;
+  readonly totalExtractedQuestions: number;
+  readonly draftsWithBlockingErrorsCount: number;
+  readonly humanVerifiedAnswerKeyCount: number;
+  readonly approvedOrPromotedCount: number;
+  readonly rejectedCount: number;
+}
+
+export interface IngestionAuditEventRecord {
+  readonly eventId: string;
+  readonly eventSource: 'content_review_history' | 'admin_audit_logs';
+  readonly action: string;
+  readonly actorUserId: string;
+  readonly actorRole: string;
+  readonly actorDisplayName: string;
+  readonly targetType: string;
+  readonly targetId: string;
+  readonly batchId: string | null;
+  readonly batchName: string | null;
+  readonly sourceDocumentId: string | null;
+  readonly documentFilename: string | null;
+  readonly examId: string | null;
+  readonly examName: string | null;
+  readonly targetClass: 6 | 9 | null;
+  readonly questionNumber: number | null;
+  readonly sourcePage: number | null;
+  readonly notes: string | null;
+  readonly metadata: Readonly<Record<string, unknown>>;
+  readonly createdAt: string;
+}
+
+export const LINEAGE_LIMITATION_NOTE =
+  'EXPLICIT_REPROCESS uploads sharing (sha256_checksum, exam_id, target_class, year) are deduplicated to the latest effective extracted revision; distinct-checksum re-scans remain independent documents.';
+export const DUPLICATE_METRICS_LIMITATION_NOTE =
+  'Only candidate near-duplicate IDs are reported; confirmed duplicate, false-positive, and duplicate-rate metrics depend on future cross-source duplicate adjudication.';
+

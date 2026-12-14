@@ -53,7 +53,9 @@ psql -h "$PG_HOST" -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
   -f supabase/migrations/020_student_practice_sessions.sql \
   -f tests/db/migration_020_postgres_integration.sql \
   -f supabase/migrations/021_unified_student_analytics.sql \
-  -f tests/db/migration_021_postgres_integration.sql
+  -f tests/db/migration_021_postgres_integration.sql \
+  -f supabase/migrations/022_ingestion_quality_audit_and_review_hardening.sql \
+  -f tests/db/migration_022_postgres_integration.sql
 
 bash tests/db/test_migration_007_session_rotation_race.sh
 bash tests/db/test_migration_012_publish_locks.sh
@@ -62,6 +64,7 @@ bash tests/db/test_migration_014_mock_publish_locks.sh
 bash tests/db/test_migration_014_mock_start_races.sh
 bash tests/db/test_migration_016_mock_start_races.sh
 bash tests/db/test_migration_020_practice_races.sh
+bash tests/db/test_migration_022_review_locks.sh
 
 set +e
 stderr_output=$(psql -h "$PG_HOST" -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
@@ -156,6 +159,12 @@ if psql -h "$PG_HOST" -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
   exit 1
 fi
 
+if psql -h "$PG_HOST" -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+  -f supabase/rollbacks/022_ingestion_quality_audit_and_review_hardening_rollback.sql; then
+  echo "Rollback 022 should have refused because Phase 4.1.2 verification/audit metadata exists"
+  exit 1
+fi
+
 psql -h "$PG_HOST" -U postgres -d postgres -v ON_ERROR_STOP=1 \
   -c "DROP DATABASE IF EXISTS exam_portal_lifecycle_guard_test;" \
   -c "CREATE DATABASE exam_portal_lifecycle_guard_test;"
@@ -237,4 +246,9 @@ psql -h "$PG_HOST" -U postgres -d exam_portal_rollback_test -v ON_ERROR_STOP=1 \
   -f supabase/migrations/020_student_practice_sessions.sql \
   -f supabase/migrations/021_unified_student_analytics.sql \
   -f supabase/rollbacks/021_unified_student_analytics_rollback.sql \
-  -f supabase/migrations/021_unified_student_analytics.sql
+  -f supabase/migrations/021_unified_student_analytics.sql \
+  -f supabase/migrations/022_ingestion_quality_audit_and_review_hardening.sql \
+  -f supabase/rollbacks/022_ingestion_quality_audit_and_review_hardening_rollback.sql \
+  -f tests/db/migration_013_postgres_integration.sql \
+  -f supabase/migrations/022_ingestion_quality_audit_and_review_hardening.sql \
+  -f tests/db/migration_022_postgres_integration.sql

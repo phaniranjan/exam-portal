@@ -96,7 +96,7 @@ export default function AdminNavShell({
               <span>Exam Portal Admin</span>
             </Link>
 
-            <nav aria-label="Admin Navigation" className="flex items-center gap-1">
+            <nav aria-label="Admin Navigation" className="flex flex-wrap items-center gap-1">
               {navItems.map((item) => {
                 const isActive = item.key === activeTab;
                 return (

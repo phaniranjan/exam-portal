@@ -295,6 +295,7 @@ export function parseJobControlBody(raw: unknown): { readonly action: 'retry' | 
 export function parseDraftReviewBody(raw: unknown): {
   readonly action: 'submit_for_review' | 'approve' | 'reject' | 'promote';
   readonly reviewNotes: string | null;
+  readonly expectedUpdatedAt: string | null;
   readonly subjectId?: string;
   readonly sectionId?: string;
   readonly topicLabel?: string | null;
@@ -317,9 +318,18 @@ export function parseDraftReviewBody(raw: unknown): {
       ? body.difficulty
       : null;
 
+  let expectedUpdatedAt: string | null = null;
+  if (body.expectedUpdatedAt !== undefined && body.expectedUpdatedAt !== null) {
+    if (typeof body.expectedUpdatedAt !== 'string' || !body.expectedUpdatedAt.trim()) {
+      throw new InvalidAdminInputError('expectedUpdatedAt must be a valid timestamp string.');
+    }
+    expectedUpdatedAt = body.expectedUpdatedAt.trim();
+  }
+
   return {
     action,
     reviewNotes: typeof body.reviewNotes === 'string' ? body.reviewNotes : null,
+    expectedUpdatedAt,
     subjectId: typeof body.subjectId === 'string' ? body.subjectId : undefined,
     sectionId: typeof body.sectionId === 'string' ? body.sectionId : undefined,
     topicLabel: typeof body.topicLabel === 'string' ? body.topicLabel : null,
@@ -330,6 +340,7 @@ export function parseDraftReviewBody(raw: unknown): {
 export function parseDraftEditBody(raw: unknown): {
   readonly edits: Record<string, unknown>;
   readonly reviewNotes: string | null;
+  readonly expectedUpdatedAt: string | null;
 } {
   const body = asRecord(raw);
   const edits: Record<string, unknown> = {};
@@ -357,8 +368,35 @@ export function parseDraftEditBody(raw: unknown): {
     edits.suggestedNegativeMarks = body.suggestedNegativeMarks;
   }
 
+  let expectedUpdatedAt: string | null = null;
+  if (body.expectedUpdatedAt !== undefined && body.expectedUpdatedAt !== null) {
+    if (typeof body.expectedUpdatedAt !== 'string' || !body.expectedUpdatedAt.trim()) {
+      throw new InvalidAdminInputError('expectedUpdatedAt must be a valid timestamp string.');
+    }
+    expectedUpdatedAt = body.expectedUpdatedAt.trim();
+  }
+
   return {
     edits,
     reviewNotes: typeof body.reviewNotes === 'string' ? body.reviewNotes : null,
+    expectedUpdatedAt,
   };
+}
+
+export function parseOptionalTargetClassParam(raw: string | null): 6 | 9 | undefined {
+  if (raw === null || !raw.trim()) return undefined;
+  const num = Number(raw.trim());
+  if (num !== 6 && num !== 9) {
+    throw new InvalidAdminInputError('targetClass must be 6 or 9.');
+  }
+  return num;
+}
+
+export function parsePositiveBoundedLimit(raw: string | null, defaultLimit = 50, maxLimit = 100): number {
+  if (raw === null || !raw.trim()) return defaultLimit;
+  const num = Number(raw.trim());
+  if (!Number.isInteger(num) || num < 1 || num > maxLimit) {
+    throw new InvalidAdminInputError(`limit must be an integer between 1 and ${maxLimit}.`);
+  }
+  return num;
 }

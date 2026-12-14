@@ -9,18 +9,21 @@ import {
   type AdminIngestionRepository,
   type IngestionStoragePort,
 } from '@/src/application/services/adminIngestionService';
-import type {
-  AdminExamSectionSummary,
-  AdminExamSummary,
-  AdminSubjectSummary,
-  QuestionVersionRecord,
+import {
+  AdminConflictError,
+  type AdminExamSectionSummary,
+  type AdminExamSummary,
+  type AdminSubjectSummary,
+  type QuestionVersionRecord,
 } from '@/src/domain/admin';
-import type {
-  ExtractedQuestionDraftRecord,
-  IngestionBatchRecord,
-  IngestionJobRecord,
-  SourceDocumentRecord,
+import {
+  type ExtractedQuestionDraftRecord,
+  type IngestionAuditEventRecord,
+  type IngestionBatchRecord,
+  type IngestionJobRecord,
+  type SourceDocumentRecord,
 } from '@/src/domain/admin/ingestion';
+import { computeDetailedIngestionQualityMetrics } from '@/src/domain/admin/ingestionReporting';
 
 const CM_ID = '88888888-8888-8888-8888-888888880231';
 const REV_ID = '88888888-8888-8888-8888-888888880232';
@@ -181,6 +184,9 @@ function createIngestionWorld() {
     reviewExtractedDraft: async (input) => {
       const idx = drafts.findIndex((d) => d.id === input.draftId);
       const curr = drafts[idx]!;
+      if (input.expectedUpdatedAt && input.expectedUpdatedAt !== curr.updatedAt) {
+        throw new AdminConflictError('Stale draft revision conflict');
+      }
       const edits = input.edits ?? {};
       drafts[idx] = {
         ...curr,
@@ -200,14 +206,110 @@ function createIngestionWorld() {
               : curr.suggestedTopicLabel,
         reviewStatus: input.nextStatus,
         preparedBy: input.preparedBy,
+        submittedBy: input.submittedBy ?? curr.submittedBy ?? null,
+        submittedAt: input.submittedAt ?? curr.submittedAt ?? null,
         reviewedBy: input.reviewedBy,
         approvedBy: input.approvedBy,
         approvedAt: input.approvedAt,
+        answerKeyVerifiedBy: input.answerKeyVerifiedBy ?? null,
+        answerKeyVerifiedAt: input.answerKeyVerifiedAt ?? null,
+        validationReconciledAt: input.validationReconciledAt ?? curr.validationReconciledAt ?? null,
         reviewNotes: input.reviewNotes,
         extractionFlags: input.extractionFlags ?? curr.extractionFlags,
         validationErrors: input.validationErrors ?? curr.validationErrors,
       };
       return drafts[idx]!;
+    },
+    getQualityReport: async (filter) => {
+      const filteredDocs = docs.filter((d) => {
+        if (filter.batchId && d.batchId !== filter.batchId) return false;
+        if (filter.sourceDocumentId && d.id !== filter.sourceDocumentId) return false;
+        if (filter.examId && d.examId !== filter.examId) return false;
+        if (filter.targetClass && d.targetClass !== filter.targetClass) return false;
+        return true;
+      });
+      const filteredDocIds = new Set(filteredDocs.map((d) => d.id));
+      const summary = computeDetailedIngestionQualityMetrics({
+        documents: filteredDocs,
+        jobs: jobs as unknown as ReadonlyArray<Record<string, unknown>>,
+        drafts: drafts.filter((d) => filteredDocIds.has(d.sourceDocumentId)),
+        scopedToSingleDocument: Boolean(filter.sourceDocumentId),
+      });
+      return {
+        summary,
+        breakdowns: filteredDocs.map((d) => ({
+          scopeKey: filter.scope === 'document' ? d.id : d.batchId,
+          label: filter.scope === 'document' ? d.originalFilename : (batches[0]?.name ?? 'Batch'),
+          batchId: d.batchId,
+          sourceDocumentId: filter.scope === 'document' ? d.id : null,
+          examId: d.examId,
+          examName: d.examName,
+          targetClass: d.targetClass,
+          reprocessRevision: filter.scope === 'document' ? d.reprocessRevision : null,
+          documentCount: 1,
+          totalPagesProcessed: d.pageCount ?? 0,
+          totalExtractedQuestions: drafts.filter((q) => q.sourceDocumentId === d.id).length,
+          draftsWithBlockingErrorsCount: 0,
+          humanVerifiedAnswerKeyCount: drafts.filter(
+            (q) => q.sourceDocumentId === d.id && Boolean(q.answerKeyVerifiedAt)
+          ).length,
+          approvedOrPromotedCount: drafts.filter(
+            (q) => q.sourceDocumentId === d.id && (q.reviewStatus === 'APPROVED' || q.reviewStatus === 'PROMOTED')
+          ).length,
+          rejectedCount: drafts.filter(
+            (q) => q.sourceDocumentId === d.id && q.reviewStatus === 'REJECTED'
+          ).length,
+        })),
+      };
+    },
+    listAuditEvents: async (filter) => {
+      const baseEvents: IngestionAuditEventRecord[] = [
+        {
+          eventId: 'crh:audit-1',
+          eventSource: 'content_review_history',
+          action: 'APPROVED',
+          actorUserId: REV_ID,
+          actorRole: 'reviewer',
+          actorDisplayName: 'Reviewer',
+          targetType: 'extracted_question',
+          targetId: drafts[0]?.id ?? 'draft-1',
+          batchId: batches[0]?.id ?? 'batch-1',
+          batchName: batches[0]?.name ?? 'Batch 1',
+          sourceDocumentId: docs[0]?.id ?? 'doc-1',
+          documentFilename: docs[0]?.originalFilename ?? 'paper.pdf',
+          examId: exam.id,
+          examName: exam.name,
+          targetClass: 6,
+          questionNumber: 1,
+          sourcePage: 1,
+          notes: 'Approved via 4-eyes',
+          metadata: { answerKeyVerified: true },
+          createdAt: '2026-12-14T06:00:00.000Z',
+        },
+        {
+          eventId: 'aal:dup-audit-1',
+          eventSource: 'admin_audit_logs',
+          action: 'INGESTION_DRAFT_APPROVED',
+          actorUserId: REV_ID,
+          actorRole: 'reviewer',
+          actorDisplayName: 'Reviewer',
+          targetType: 'extracted_question',
+          targetId: drafts[0]?.id ?? 'draft-1',
+          batchId: batches[0]?.id ?? 'batch-1',
+          batchName: batches[0]?.name ?? 'Batch 1',
+          sourceDocumentId: docs[0]?.id ?? 'doc-1',
+          documentFilename: docs[0]?.originalFilename ?? 'paper.pdf',
+          examId: exam.id,
+          examName: exam.name,
+          targetClass: 6,
+          questionNumber: 1,
+          sourcePage: 1,
+          notes: null,
+          metadata: {},
+          createdAt: '2026-12-14T06:00:00.000Z',
+        },
+      ];
+      return baseEvents.slice(0, filter.limit);
     },
     promoteApprovedDraftToBank: async (input): Promise<QuestionVersionRecord> => ({
       id: 'qv-1',
@@ -254,6 +356,7 @@ function createIngestionWorld() {
     exam,
     drafts,
     docs,
+    repo,
     adminAuthService: new AdminAuthService(authRepo),
     adminIngestionService: new AdminIngestionService(repo, storage),
   };
@@ -913,5 +1016,161 @@ describe('Phase 3.0 Admin Ingestion API Routes (TDD)', () => {
     );
     expect(approveAfterFixRes.status).toBe(200);
     expect((await approveAfterFixRes.json()).draft.reviewStatus).toBe('APPROVED');
+
+    // Safeguard #4: stale expectedUpdatedAt on PATCH returns HTTP 409 Conflict without mutating draft
+    const stalePatchRes = await patchDraft(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/drafts/draft-blocked-1', {
+        method: 'PATCH',
+        headers: {
+          origin: 'http://localhost:3000',
+          cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-cm`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          expectedUpdatedAt: '1999-01-01T00:00:00.000Z',
+          questionText: 'Should be rejected due to stale updatedAt',
+          reviewNotes: 'Stale conflict test',
+        }),
+      }),
+      { params: Promise.resolve({ draftId: 'draft-blocked-1' }) }
+    );
+    expect(stalePatchRes.status).toBe(409);
+  });
+
+  it('serves Phase 4.1.2 quality report, CSV export, and audit timeline with no-store, validation, and leak protection', async () => {
+    const { GET: getQualityReport } = await import(
+      '@/app/api/admin/ingestion/quality-report/route'
+    );
+    const { GET: exportQualityCsv } = await import(
+      '@/app/api/admin/ingestion/quality-report/export/route'
+    );
+    const { GET: getAuditHistory } = await import(
+      '@/app/api/admin/ingestion/audit-history/route'
+    );
+    const { assertSafeIngestionReportPayload } = await import(
+      '@/src/application/dto/serverAssertions'
+    );
+
+    // Unauthenticated rejected (401)
+    const anonReport = await getQualityReport(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/quality-report')
+    );
+    expect(anonReport.status).toBe(401);
+
+    const anonCsv = await exportQualityCsv(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/quality-report/export')
+    );
+    expect(anonCsv.status).toBe(401);
+
+    // Invalid query filter rejected (400)
+    const badScope = await getQualityReport(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/quality-report?scope=invalid', {
+        headers: { cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-rev` },
+      })
+    );
+    expect(badScope.status).toBe(400);
+
+    // Valid quality report returns summary + no-store + passes leak check
+    const reportRes = await getQualityReport(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/quality-report?scope=exam&targetClass=6', {
+        headers: { cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-rev` },
+      })
+    );
+    expect(reportRes.status).toBe(200);
+    expect(reportRes.headers.get('cache-control')).toBe('no-store');
+    const reportBody = await reportRes.json();
+    expect(reportBody.summary.duplicateMetricsStatus).toBe('CANDIDATES_ONLY');
+    expect(() => assertSafeIngestionReportPayload(reportBody)).not.toThrow();
+
+    // CSV export serves safe attachment headers & formula-neutralized CSV
+    const csvRes = await exportQualityCsv(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/quality-report/export?scope=batch', {
+        headers: { cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-cm` },
+      })
+    );
+    expect(csvRes.status).toBe(200);
+    expect(csvRes.headers.get('cache-control')).toBe('no-store');
+    expect(csvRes.headers.get('content-type')).toContain('text/csv');
+    expect(csvRes.headers.get('content-disposition')).toContain('ingestion-quality-batch-');
+    const csvText = await csvRes.text();
+    expect(csvText).toContain('human_verified_answer_keys');
+    expect(csvText).not.toContain('signedPageImageUrl');
+
+    // Audit timeline deduplicates dual-table APPROVED event & enforces no-store
+    const auditRes = await getAuditHistory(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/audit-history?limit=10', {
+        headers: { cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-rev` },
+      })
+    );
+    expect(auditRes.status).toBe(200);
+    expect(auditRes.headers.get('cache-control')).toBe('no-store');
+    const auditBody = await auditRes.json();
+    expect(auditBody.items).toHaveLength(1);
+    expect(auditBody.items[0].eventId).toBe('crh:audit-1');
+    expect(() => assertSafeIngestionReportPayload(auditBody)).not.toThrow();
+
+    // Audit pagination rejects limit > 100 from public API (400), while limit=100 paginates cleanly across 105 events
+    const overLimitAudit = await getAuditHistory(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/audit-history?limit=101', {
+        headers: { cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-rev` },
+      })
+    );
+    expect(overLimitAudit.status).toBe(400);
+
+    const pagedDataset = Array.from({ length: 105 }, (_, i) => ({
+      eventId: `crh:00000000-0000-0000-0000-000000001${String(i).padStart(3, '0')}`,
+      eventSource: 'content_review_history' as const,
+      action: 'EDITED',
+      actorUserId: CM_ID,
+      actorRole: 'content_manager',
+      actorDisplayName: 'CM',
+      targetType: 'extracted_question',
+      targetId: 'draft-1',
+      batchId: 'batch-1',
+      batchName: 'Batch 1',
+      sourceDocumentId: 'doc-1',
+      documentFilename: 'paper.pdf',
+      examId: world.exam.id,
+      examName: 'AISSEE',
+      targetClass: 6 as const,
+      questionNumber: 1,
+      sourcePage: 1,
+      notes: `Event ${i}`,
+      metadata: {},
+      createdAt: `2026-12-14T08:00:00.${String(999999 - i).padStart(6, '0')}Z`,
+    }));
+    world.repo.listAuditEvents = async (filter) => {
+      const slice = pagedDataset.filter((ev) => {
+        if (!filter.cursorCreatedAt || !filter.cursorId) return true;
+        return (
+          ev.createdAt < filter.cursorCreatedAt ||
+          (ev.createdAt === filter.cursorCreatedAt && ev.eventId > filter.cursorId)
+        );
+      });
+      return slice.slice(0, filter.limit);
+    };
+
+    const p1Res = await getAuditHistory(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/audit-history?limit=100', {
+        headers: { cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-rev` },
+      })
+    );
+    expect(p1Res.status).toBe(200);
+    const p1Body = await p1Res.json();
+    expect(p1Body.items).toHaveLength(100);
+    expect(p1Body.hasMore).toBe(true);
+    expect(p1Body.nextCursor).toBeTruthy();
+
+    const p2Res = await getAuditHistory(
+      new NextRequest(
+        `http://localhost:3000/api/admin/ingestion/audit-history?limit=100&cursor=${encodeURIComponent(p1Body.nextCursor)}`,
+        { headers: { cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-rev` } }
+      )
+    );
+    expect(p2Res.status).toBe(200);
+    const p2Body = await p2Res.json();
+    expect(p2Body.items).toHaveLength(5);
+    expect(p2Body.hasMore).toBe(false);
+    expect(p2Body.nextCursor).toBeNull();
   });
 });

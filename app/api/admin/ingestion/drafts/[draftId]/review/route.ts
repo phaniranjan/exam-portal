@@ -45,6 +45,7 @@ export async function POST(
       draftId,
       action: parsed.action,
       reviewNotes: parsed.reviewNotes,
+      expectedUpdatedAt: parsed.expectedUpdatedAt,
     });
 
     return NextResponse.json(

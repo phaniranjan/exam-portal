@@ -77,15 +77,19 @@ import {
   type TransitionLifecycleResult,
 } from '@/src/domain/admin';
 import type {
+  DetailedIngestionQualitySummary,
   DiagramBoundingBox,
   DraftReviewStatus,
   DuplicateResolutionMode,
   ExtractedQuestionDraftRecord,
   ExtractionOrigin,
+  IngestionAuditEventRecord,
   IngestionBatchRecord,
   IngestionBatchStatus,
   IngestionJobRecord,
   IngestionJobStatus,
+  IngestionQualityBreakdownRow,
+  IngestionQualityReportScope,
   PdfKind,
   SourceDocumentRecord,
 } from '@/src/domain/admin/ingestion';
@@ -245,8 +249,13 @@ const EXTRACTED_QUESTION_COLUMNS = [
   'validation_errors',
   'review_status',
   'prepared_by',
+  'submitted_by',
+  'submitted_at',
   'reviewed_by',
   'approved_by',
+  'answer_key_verified_by',
+  'answer_key_verified_at',
+  'validation_reconciled_at',
   'review_notes',
   'reviewed_at',
   'approved_at',
@@ -265,7 +274,9 @@ function mapAdminDbError(err: { code?: string; message?: string }): Error {
     return new FourEyesViolationError(msg);
   }
   if (code === '22023') return new InvalidLifecycleTransitionError(msg);
-  if (code === '23503' || code === '23514') return new InvalidAdminInputError(msg);
+  if (code === '22P02' || code === '23503' || code === '23514') {
+    return new InvalidAdminInputError(msg);
+  }
   return new Error(msg);
 }
 
@@ -1380,8 +1391,15 @@ function mapExtractedDraftRow(row: Record<string, unknown>): ExtractedQuestionDr
     validationErrors: Array.isArray(row.validation_errors) ? row.validation_errors : [],
     reviewStatus: String(row.review_status) as DraftReviewStatus,
     preparedBy: String(row.prepared_by),
+    submittedBy: row.submitted_by ? String(row.submitted_by) : null,
+    submittedAt: row.submitted_at ? String(row.submitted_at) : null,
     reviewedBy: row.reviewed_by ? String(row.reviewed_by) : null,
     approvedBy: row.approved_by ? String(row.approved_by) : null,
+    answerKeyVerifiedBy: row.answer_key_verified_by ? String(row.answer_key_verified_by) : null,
+    answerKeyVerifiedAt: row.answer_key_verified_at ? String(row.answer_key_verified_at) : null,
+    validationReconciledAt: row.validation_reconciled_at
+      ? String(row.validation_reconciled_at)
+      : null,
     reviewNotes: row.review_notes ? String(row.review_notes) : null,
     reviewedAt: row.reviewed_at ? String(row.reviewed_at) : null,
     approvedAt: row.approved_at ? String(row.approved_at) : null,
@@ -1589,21 +1607,52 @@ export class SupabaseAdminIngestionRepository implements AdminIngestionRepositor
     readonly sourceDocumentId?: string;
     readonly batchId?: string;
     readonly reviewStatus?: string;
+    readonly examId?: string;
+    readonly targetClass?: 6 | 9;
+    readonly hasBlockingErrors?: boolean;
+    readonly limit?: number;
+    readonly offset?: number;
   } = {}): Promise<readonly ExtractedQuestionDraftRecord[]> {
     const client = this.getClient('List extracted_questions review queue for admin reviewers');
+    const boundedLimit = Math.min(Math.max(Math.trunc(filter.limit ?? 100), 1), 100);
+    const boundedOffset = Math.max(Math.trunc(filter.offset ?? 0), 0);
+
+    let scopedDocIds: string[] | null = null;
+    if (filter.examId || filter.targetClass !== undefined) {
+      let docQuery = client.from('source_documents').select('id');
+      if (filter.examId) docQuery = docQuery.eq('exam_id', filter.examId);
+      if (filter.targetClass !== undefined) docQuery = docQuery.eq('target_class', filter.targetClass);
+      const { data: docRows, error: docErr } = await docQuery.limit(500);
+      if (docErr) throw mapAdminDbError(docErr);
+      scopedDocIds = ((docRows ?? []) as Array<{ id?: unknown }>).map((r) => String(r.id));
+      if (scopedDocIds.length === 0) return [];
+    }
+
     let query = client
       .from('extracted_questions')
       .select(EXTRACTED_QUESTION_COLUMNS)
       .order('confidence_score', { ascending: true })
       .order('question_number', { ascending: true })
-      .limit(200);
+      .range(boundedOffset, boundedOffset + boundedLimit - 1);
     if (filter.sourceDocumentId) query = query.eq('source_document_id', filter.sourceDocumentId);
     if (filter.batchId) query = query.eq('batch_id', filter.batchId);
     if (filter.reviewStatus) query = query.eq('review_status', filter.reviewStatus);
+    if (scopedDocIds) query = query.in('source_document_id', scopedDocIds);
 
     const { data, error } = await query;
     if (error) throw mapAdminDbError(error);
-    return ((data ?? []) as unknown as Array<Record<string, unknown>>).map(mapExtractedDraftRow);
+    const drafts = ((data ?? []) as unknown as Array<Record<string, unknown>>).map(
+      mapExtractedDraftRow
+    );
+    if (filter.hasBlockingErrors === undefined) {
+      return drafts;
+    }
+    return drafts.filter((draft) => {
+      const hasBlocking = draft.validationErrors.some(
+        (err) => err && typeof err === 'object' && (err as { severity?: unknown }).severity === 'error'
+      );
+      return filter.hasBlockingErrors ? hasBlocking : !hasBlocking;
+    });
   }
 
   async findExtractedDraftById(draftId: string): Promise<ExtractedQuestionDraftRecord | null> {
@@ -1624,18 +1673,21 @@ export class SupabaseAdminIngestionRepository implements AdminIngestionRepositor
     readonly action: 'edit' | 'submit_for_review' | 'approve' | 'reject';
     readonly nextStatus: ExtractedQuestionDraftRecord['reviewStatus'];
     readonly preparedBy: string;
+    readonly submittedBy?: string | null;
+    readonly submittedAt?: string | null;
     readonly reviewedBy: string | null;
     readonly approvedBy: string | null;
     readonly approvedAt: string | null;
+    readonly answerKeyVerifiedBy?: string | null;
+    readonly answerKeyVerifiedAt?: string | null;
+    readonly validationReconciledAt?: string | null;
     readonly reviewNotes: string | null;
     readonly edits?: Record<string, unknown> | null;
     readonly extractionFlags?: readonly string[];
     readonly validationErrors?: readonly unknown[];
+    readonly expectedUpdatedAt?: string | null;
   }): Promise<ExtractedQuestionDraftRecord> {
     const client = this.getClient('Apply human review transition on extracted_question draft atomically');
-    // Server-derived input.extractionFlags and input.validationErrors are accepted
-    // on the repository contract; PostgreSQL RPC persistence will include those
-    // columns once an additive Phase 4.1 migration extends admin_review_extracted_question_tx.
     const { data, error } = await client.rpc('admin_review_extracted_question_tx', {
       p_actor_user_id: input.actorUserId,
       p_actor_role: input.actorRole,
@@ -1643,12 +1695,120 @@ export class SupabaseAdminIngestionRepository implements AdminIngestionRepositor
       p_action: input.action,
       p_edits: input.edits ?? null,
       p_review_notes: input.reviewNotes,
+      p_extraction_flags: input.extractionFlags ? [...input.extractionFlags] : null,
+      p_validation_errors: input.validationErrors ?? null,
+      p_expected_updated_at: input.expectedUpdatedAt ?? null,
     });
     const row = firstRpcRow(data);
     if (error || !row) {
       throw mapAdminDbError(error ?? { message: 'Failed to review extracted draft atomically' });
     }
     return mapExtractedDraftRow(row);
+  }
+
+  async getQualityReport(filter: {
+    readonly batchId?: string;
+    readonly sourceDocumentId?: string;
+    readonly examId?: string;
+    readonly targetClass?: 6 | 9;
+    readonly from?: string;
+    readonly to?: string;
+    readonly scope: IngestionQualityReportScope;
+    readonly breakdownLimit: number;
+  }): Promise<{
+    readonly summary: DetailedIngestionQualitySummary;
+    readonly breakdowns: readonly IngestionQualityBreakdownRow[];
+  }> {
+    const client = this.getClient('Aggregate ingestion quality metrics in PostgreSQL');
+    const { data, error } = await client.rpc('admin_get_ingestion_quality_report', {
+      p_batch_id: filter.batchId ?? null,
+      p_source_document_id: filter.sourceDocumentId ?? null,
+      p_exam_id: filter.examId ?? null,
+      p_target_class: filter.targetClass ?? null,
+      p_from: filter.from ?? null,
+      p_to: filter.to ?? null,
+      p_breakdown_scope: filter.scope,
+      p_breakdown_limit: filter.breakdownLimit,
+    });
+    if (error || !data || typeof data !== 'object') {
+      throw mapAdminDbError(error ?? { message: 'Failed to aggregate ingestion quality report' });
+    }
+    const payload = data as {
+      summary?: DetailedIngestionQualitySummary;
+      breakdowns?: IngestionQualityBreakdownRow[];
+    };
+    if (!payload.summary || !Array.isArray(payload.breakdowns)) {
+      throw new Error('Malformed ingestion quality report response from PostgreSQL.');
+    }
+    return {
+      summary: payload.summary,
+      breakdowns: payload.breakdowns,
+    };
+  }
+
+  async listAuditEvents(filter: {
+    readonly batchId?: string;
+    readonly sourceDocumentId?: string;
+    readonly examId?: string;
+    readonly targetClass?: 6 | 9;
+    readonly action?: string;
+    readonly actorUserId?: string;
+    readonly from?: string;
+    readonly to?: string;
+    readonly cursorCreatedAt?: string;
+    readonly cursorId?: string;
+    readonly limit: number;
+  }): Promise<readonly IngestionAuditEventRecord[]> {
+    const client = this.getClient('List cursor-paginated ingestion audit events from PostgreSQL');
+    const { data, error } = await client.rpc('admin_list_ingestion_audit_events', {
+      p_batch_id: filter.batchId ?? null,
+      p_source_document_id: filter.sourceDocumentId ?? null,
+      p_exam_id: filter.examId ?? null,
+      p_target_class: filter.targetClass ?? null,
+      p_action: filter.action ?? null,
+      p_actor_user_id: filter.actorUserId ?? null,
+      p_from: filter.from ?? null,
+      p_to: filter.to ?? null,
+      p_cursor_created_at: filter.cursorCreatedAt ?? null,
+      p_cursor_id: filter.cursorId ?? null,
+      p_limit: filter.limit,
+    });
+    if (error) throw mapAdminDbError(error);
+    return ((data ?? []) as Array<Record<string, unknown>>).map((row) => ({
+      eventId: String(row.event_id),
+      eventSource:
+        row.event_source === 'admin_audit_logs' ? 'admin_audit_logs' : 'content_review_history',
+      action: String(row.action),
+      actorUserId: String(row.actor_user_id),
+      actorRole: String(row.actor_role),
+      actorDisplayName: String(row.actor_display_name),
+      targetType: String(row.target_type),
+      targetId: String(row.target_id),
+      batchId: row.batch_id ? String(row.batch_id) : null,
+      batchName: row.batch_name ? String(row.batch_name) : null,
+      sourceDocumentId: row.source_document_id ? String(row.source_document_id) : null,
+      documentFilename: row.document_filename ? String(row.document_filename) : null,
+      examId: row.exam_id ? String(row.exam_id) : null,
+      examName: row.exam_name ? String(row.exam_name) : null,
+      targetClass:
+        row.target_class !== null && row.target_class !== undefined
+          ? (Number(row.target_class) === 9 ? 9 : 6)
+          : null,
+      questionNumber:
+        row.question_number !== null && row.question_number !== undefined
+          ? Number(row.question_number)
+          : null,
+      sourcePage:
+        row.source_page !== null && row.source_page !== undefined ? Number(row.source_page) : null,
+      notes: row.notes ? String(row.notes) : null,
+      metadata:
+        row.metadata_json &&
+        typeof row.metadata_json === 'object' &&
+        !Array.isArray(row.metadata_json)
+          ? (row.metadata_json as Record<string, unknown>)
+          : {},
+      createdAt: String(row.created_at),
+    }));
   }
 
   async promoteApprovedDraftToBank(input: {

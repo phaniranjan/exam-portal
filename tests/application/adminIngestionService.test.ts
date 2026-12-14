@@ -661,4 +661,360 @@ describe('Phase 3.0 AdminIngestionService (TDD)', () => {
     expect(persistedDrafts[0]?.validationErrors).toEqual([]);
     expect(persistedDrafts[0]?.extractionFlags).toEqual([]);
   });
+
+  it('Safeguard #3, #4, #5: rejects stale expectedUpdatedAt edits, clears answerKeyVerified on text/options/answer change, and prevents duplicate audit timeline events', async () => {
+    const { AdminIngestionService } = await import(
+      '@/src/application/services/adminIngestionService'
+    );
+    const { AdminConflictError } = await import('@/src/domain/admin');
+
+    const persistedDrafts: ExtractedQuestionDraftRecord[] = [
+      {
+        id: 'draft-guard-1',
+        batchId: 'batch-1',
+        sourceDocumentId: 'doc-1',
+        ingestionJobId: 'job-1',
+        extractionOrigin: 'AUTO_EXTRACTED',
+        sourcePage: 1,
+        questionNumber: 2,
+        pageImagePath: 'artifacts/doc-1/p1.png',
+        bbox: null,
+        croppedDiagramPath: null,
+        rawExtractionJson: { q: 2, suggested_correct_option: 'B' },
+        questionText: 'What is $2+2$?',
+        options: { A: '3', B: '4', C: '5', D: '6' },
+        suggestedCorrectOption: 'B',
+        suggestedMarks: 3,
+        suggestedNegativeMarks: 0,
+        suggestedExplanation: '2+2=4',
+        passageText: null,
+        languageCode: 'en',
+        suggestedSubjectId: mathSubject.id,
+        suggestedSectionId: mathSection.id,
+        suggestedTopicLabel: 'Arithmetic',
+        suggestedDifficulty: 'easy',
+        confidenceScore: 0.95,
+        textFingerprint: 'fp-guard-1',
+        nearDuplicateCandidateIds: [],
+        extractionFlags: [],
+        validationErrors: [],
+        reviewStatus: 'PENDING',
+        preparedBy: 'staff-cm-1',
+        reviewedBy: null,
+        approvedBy: null,
+        reviewNotes: null,
+        reviewedAt: null,
+        approvedAt: null,
+        promotedQuestionId: null,
+        promotedQuestionVersionId: null,
+        createdAt: '2026-12-13T06:00:00.000Z',
+        updatedAt: '2026-12-14T06:00:00.000Z',
+      },
+    ];
+
+    const service = new AdminIngestionService(
+      {
+        findExamById: async () => aisseeExam,
+        findSubjectById: async () => mathSubject,
+        findExamSectionById: async () => mathSection,
+        findSourceDocumentsByChecksum: async () => [],
+        findSourceDocumentById: async () => null,
+        listIngestionBatches: async () => [],
+        findIngestionBatchDetail: async () => null,
+        createBatchDocumentAndJob: async () => {
+          throw new Error('Unused');
+        },
+        controlIngestionJob: async () => {
+          throw new Error('Unused');
+        },
+        listExtractedDrafts: async () => [...persistedDrafts],
+        findExtractedDraftById: async (id) => persistedDrafts.find((d) => d.id === id) ?? null,
+        reviewExtractedDraft: async (input) => {
+          const curr = persistedDrafts[0]!;
+          if (input.expectedUpdatedAt && input.expectedUpdatedAt !== curr.updatedAt) {
+            throw new AdminConflictError('Stale draft revision');
+          }
+          const edits = input.edits ?? {};
+          const nextQuestionText =
+            typeof edits.questionText === 'string' && edits.questionText.trim()
+              ? edits.questionText.trim()
+              : curr.questionText;
+          const nextCorrectOption =
+            edits.suggestedCorrectOption !== undefined
+              ? edits.suggestedCorrectOption
+                ? String(edits.suggestedCorrectOption).trim().toUpperCase()
+                : null
+              : curr.suggestedCorrectOption;
+          const contentOrAnswerChanged =
+            input.action === 'edit' &&
+            (nextQuestionText !== curr.questionText ||
+              nextCorrectOption !== curr.suggestedCorrectOption);
+          const next: ExtractedQuestionDraftRecord = {
+            ...curr,
+            questionText: nextQuestionText,
+            suggestedCorrectOption: nextCorrectOption,
+            reviewStatus: input.nextStatus,
+            preparedBy: input.preparedBy,
+            submittedBy: input.submittedBy ?? curr.submittedBy ?? null,
+            submittedAt: input.submittedAt ?? curr.submittedAt ?? null,
+            reviewedBy: input.reviewedBy,
+            approvedBy: input.approvedBy,
+            approvedAt: input.approvedAt,
+            answerKeyVerifiedBy: contentOrAnswerChanged
+              ? null
+              : (input.answerKeyVerifiedBy ?? null),
+            answerKeyVerifiedAt: contentOrAnswerChanged
+              ? null
+              : (input.answerKeyVerifiedAt ?? null),
+            validationReconciledAt: input.validationReconciledAt ?? curr.validationReconciledAt ?? null,
+            updatedAt: '2026-12-14T06:05:00.000Z',
+          };
+          persistedDrafts[0] = next;
+          return next;
+        },
+        promoteApprovedDraftToBank: async () => {
+          throw new Error('Unused');
+        },
+        listAuditEvents: async () => [
+          {
+            eventId: 'crh:ev-1',
+            eventSource: 'content_review_history',
+            action: 'APPROVED',
+            actorUserId: 'staff-rev-1',
+            actorRole: 'reviewer',
+            actorDisplayName: 'Reviewer',
+            targetType: 'extracted_question',
+            targetId: 'draft-guard-1',
+            batchId: 'batch-1',
+            batchName: 'Batch 1',
+            sourceDocumentId: 'doc-1',
+            documentFilename: 'paper.pdf',
+            examId: aisseeExam.id,
+            examName: 'AISSEE',
+            targetClass: 6,
+            questionNumber: 2,
+            sourcePage: 1,
+            notes: 'Approved',
+            metadata: { answerKeyVerified: true },
+            createdAt: '2026-12-14T06:05:00.123456Z',
+          },
+          {
+            eventId: 'aal:dup-approved',
+            eventSource: 'admin_audit_logs',
+            action: 'INGESTION_DRAFT_APPROVED',
+            actorUserId: 'staff-rev-1',
+            actorRole: 'reviewer',
+            actorDisplayName: 'Reviewer',
+            targetType: 'extracted_question',
+            targetId: 'draft-guard-1',
+            batchId: 'batch-1',
+            batchName: 'Batch 1',
+            sourceDocumentId: 'doc-1',
+            documentFilename: 'paper.pdf',
+            examId: aisseeExam.id,
+            examName: 'AISSEE',
+            targetClass: 6,
+            questionNumber: 2,
+            sourcePage: 1,
+            notes: null,
+            metadata: {},
+            createdAt: '2026-12-14T06:05:00.123456Z',
+          },
+          {
+            eventId: 'crh:ev-2',
+            eventSource: 'content_review_history',
+            action: 'PROMOTED',
+            actorUserId: 'staff-rev-1',
+            actorRole: 'reviewer',
+            actorDisplayName: 'Reviewer',
+            targetType: 'extracted_question',
+            targetId: 'draft-guard-1',
+            batchId: 'batch-1',
+            batchName: 'Batch 1',
+            sourceDocumentId: 'doc-1',
+            documentFilename: 'paper.pdf',
+            examId: aisseeExam.id,
+            examName: 'AISSEE',
+            targetClass: 6,
+            questionNumber: 2,
+            sourcePage: 1,
+            notes: 'Promoted',
+            metadata: {},
+            createdAt: '2026-12-14T06:04:00.000000Z',
+          },
+        ],
+      },
+      {
+        uploadPrivatePdf: async () => undefined,
+        createSignedReadUrl: async () => null,
+      }
+    );
+
+    const cm = makePrincipal({ id: 'staff-cm-1', roles: ['content_manager'] });
+    const rev = makePrincipal({ id: 'staff-rev-1', roles: ['reviewer'] });
+
+    // Stale expectedUpdatedAt MUST reject with AdminConflictError
+    await expect(
+      service.reviewDraft(cm, {
+        draftId: 'draft-guard-1',
+        action: 'edit',
+        expectedUpdatedAt: '2026-12-13T00:00:00.000Z',
+        edits: { questionText: 'Stale write attempt' },
+      })
+    ).rejects.toThrow(AdminConflictError);
+
+    // Matching edit sets validationReconciledAt while answerKeyVerifiedAt stays null
+    const edited = await service.reviewDraft(cm, {
+      draftId: 'draft-guard-1',
+      action: 'edit',
+      expectedUpdatedAt: '2026-12-14T06:00:00.000Z',
+      edits: { questionText: 'What is $2+2$ exact?' },
+    });
+    expect(edited.validationReconciledAt).toBeTruthy();
+    expect(edited.answerKeyVerifiedBy).toBeNull();
+    expect(edited.answerKeyVerifiedAt).toBeNull();
+
+    // Independent approval sets answerKeyVerifiedBy/At
+    const approved = await service.reviewDraft(rev, {
+      draftId: 'draft-guard-1',
+      action: 'approve',
+      expectedUpdatedAt: edited.updatedAt,
+      reviewNotes: 'Independent answer check passed',
+    });
+    expect(approved.answerKeyVerifiedBy).toBe('staff-rev-1');
+    expect(approved.answerKeyVerifiedAt).toBeTruthy();
+
+    // Subsequent answer/stem edit clears previous answerKeyVerified_*
+    const editedAfterApprove = await service.reviewDraft(cm, {
+      draftId: 'draft-guard-1',
+      action: 'edit',
+      expectedUpdatedAt: approved.updatedAt,
+      edits: { suggestedCorrectOption: 'A' },
+    });
+    expect(editedAfterApprove.answerKeyVerifiedBy).toBeNull();
+    expect(editedAfterApprove.answerKeyVerifiedAt).toBeNull();
+
+    // Audit timeline deduplicates dual-table APPROVED/PROMOTED events and preserves microsecond cursor precision
+    const history = await service.getAuditHistory(rev, { limit: 1 });
+    expect(history.items).toHaveLength(1);
+    expect(history.items[0]?.eventId).toBe('crh:ev-1');
+    expect(history.hasMore).toBe(true);
+    expect(history.nextCursor).toBeTruthy();
+
+    const fullHistory = await service.getAuditHistory(rev, { limit: 50 });
+    expect(fullHistory.items.map((e) => e.eventId)).toEqual(['crh:ev-1', 'crh:ev-2']);
+  });
+
+  it('paginates audit history accurately at limit=100 using limit+1 lookahead and microsecond cursor precision', async () => {
+    const { AdminIngestionService } = await import(
+      '@/src/application/services/adminIngestionService'
+    );
+
+    // 105 events sharing ties and microsecond precision timestamps, sorted createdAt DESC, eventId ASC
+    const allEvents = Array.from({ length: 105 }, (_, i) => {
+      const idxStr = String(i).padStart(3, '0');
+      // Group 0..99 at newer timestamp with microsecond differences, 100..104 at slightly older / tie
+      const micros = String(999999 - i).padStart(6, '0');
+      const createdAt =
+        i < 103
+          ? `2026-12-14T07:00:00.${micros}Z`
+          : `2026-12-14T06:59:59.123456Z`;
+      return {
+        eventId: `crh:00000000-0000-0000-0000-000000000${idxStr}`,
+        eventSource: 'content_review_history' as const,
+        action: 'EDITED',
+        actorUserId: 'staff-cm-1',
+        actorRole: 'content_manager',
+        actorDisplayName: 'CM',
+        targetType: 'extracted_question',
+        targetId: `draft-${idxStr}`,
+        batchId: 'batch-1',
+        batchName: 'Batch 1',
+        sourceDocumentId: 'doc-1',
+        documentFilename: 'paper.pdf',
+        examId: aisseeExam.id,
+        examName: 'AISSEE',
+        targetClass: 6 as const,
+        questionNumber: i + 1,
+        sourcePage: 1,
+        notes: `Edit ${idxStr}`,
+        metadata: {},
+        createdAt,
+      };
+    }).sort((a, b) =>
+      a.createdAt !== b.createdAt
+        ? a.createdAt > b.createdAt
+          ? -1
+          : 1
+        : a.eventId < b.eventId
+          ? -1
+          : 1
+    );
+
+    const observedRepoLimits: number[] = [];
+    const service = new AdminIngestionService(
+      {
+        findExamById: async () => aisseeExam,
+        findSubjectById: async () => mathSubject,
+        findExamSectionById: async () => mathSection,
+        findSourceDocumentsByChecksum: async () => [],
+        findSourceDocumentById: async () => null,
+        listIngestionBatches: async () => [],
+        findIngestionBatchDetail: async () => null,
+        createBatchDocumentAndJob: async () => {
+          throw new Error('Unused');
+        },
+        controlIngestionJob: async () => {
+          throw new Error('Unused');
+        },
+        listExtractedDrafts: async () => [],
+        findExtractedDraftById: async () => null,
+        reviewExtractedDraft: async () => {
+          throw new Error('Unused');
+        },
+        promoteApprovedDraftToBank: async () => {
+          throw new Error('Unused');
+        },
+        listAuditEvents: async (filter) => {
+          observedRepoLimits.push(filter.limit);
+          const filtered = allEvents.filter((ev) => {
+            if (!filter.cursorCreatedAt || !filter.cursorId) return true;
+            if (ev.createdAt < filter.cursorCreatedAt) return true;
+            if (ev.createdAt === filter.cursorCreatedAt && ev.eventId > filter.cursorId) return true;
+            return false;
+          });
+          return filtered.slice(0, filter.limit);
+        },
+      },
+      {
+        uploadPrivatePdf: async () => undefined,
+        createSignedReadUrl: async () => null,
+      }
+    );
+
+    const rev = makePrincipal({ id: 'staff-rev-1', roles: ['reviewer'] });
+    const page1 = await service.getAuditHistory(rev, { limit: 100 });
+    expect(observedRepoLimits[0]).toBe(101);
+    expect(page1.items).toHaveLength(100);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCursor).toBeTruthy();
+
+    // Cursor MUST point to the 100th returned record (index 99), not lookahead index 100
+    const decoded = JSON.parse(Buffer.from(page1.nextCursor!, 'base64url').toString('utf8')) as {
+      c: string;
+      id: string;
+    };
+    expect(decoded).toEqual({
+      c: allEvents[99]!.createdAt,
+      id: allEvents[99]!.eventId,
+    });
+
+    const page2 = await service.getAuditHistory(rev, { limit: 100, cursor: page1.nextCursor! });
+    expect(page2.items).toHaveLength(5);
+    expect(page2.hasMore).toBe(false);
+    expect(page2.nextCursor).toBeNull();
+
+    const combinedIds = [...page1.items, ...page2.items].map((e) => e.eventId);
+    expect(combinedIds).toEqual(allEvents.map((e) => e.eventId));
+  });
 });
