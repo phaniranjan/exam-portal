@@ -1,0 +1,14 @@
+.git
+.github
+.next
+node_modules
+ingestion/.venv
+ingestion/.pytest_cache
+test-results
+playwright-report
+coverage
+.env
+.env.*
+!.env.example
+!.env.staging.example
+tsconfig.tsbuildinfo

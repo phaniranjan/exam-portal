@@ -19,9 +19,11 @@ EXTRACTION_SYSTEM_INSTRUCTION = (
 )
 
 _SECRET_PATTERNS = (
+    re.compile(r"postgres(?:ql)?://[^:\s]+:[^@\s]+@[^\s]+", re.IGNORECASE),
     re.compile(r"AIza[0-9A-Za-z_-]{10,}"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*"),
-    re.compile(r"(?i)\b(api[_-]?key|token|secret)\s*[:=]\s*\S+"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]+\.[A-Za-z0-9._-]+\b"),
+    re.compile(r"(?i)\b(?:[a-z0-9_]*(?:service_role_key|api[_-]?key|password|passwd|token|secret))\s*[:=]\s*\S+"),
 )
 
 

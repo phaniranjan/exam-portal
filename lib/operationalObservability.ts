@@ -1,5 +1,6 @@
 import 'server-only';
 import { redactSensitiveLogText } from '@/lib/safeLogging';
+import { buildTelemetryHeaders } from '@/src/infrastructure/config/runtimeConfig';
 
 export type OperationalEventCategory =
   | 'auth_failure'
@@ -20,6 +21,7 @@ export interface RecordedOperationalEvent {
 }
 
 const MAX_RECENT_EVENTS = 100;
+const TELEMETRY_TIMEOUT_MS = 1000;
 
 const counters: Record<OperationalEventCategory, number> = {
   auth_failure: 0,
@@ -35,21 +37,75 @@ const counters: Record<OperationalEventCategory, number> = {
 
 const recentEvents: RecordedOperationalEvent[] = [];
 
+export async function exportOperationalEventIfConfigured(
+  event: RecordedOperationalEvent
+): Promise<boolean> {
+  const webhookUrl = process.env.OBSERVABILITY_WEBHOOK_URL?.trim();
+  if (!webhookUrl) {
+    return false;
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(webhookUrl);
+  } catch {
+    return false;
+  }
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    return false;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), TELEMETRY_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(parsedUrl.toString(), {
+      method: 'POST',
+      headers: buildTelemetryHeaders(process.env.OBSERVABILITY_BEARER_TOKEN),
+      body: JSON.stringify({
+        service: 'exam-portal',
+        environment: process.env.APP_ENV?.trim() || process.env.NODE_ENV || 'development',
+        commitSha:
+          process.env.GIT_COMMIT_SHA?.trim() ||
+          process.env.NEXT_PUBLIC_APP_COMMIT_SHA?.trim() ||
+          null,
+        event: {
+          timestamp: event.timestamp,
+          category: event.category,
+          ...(event.route ? { route: redactSensitiveLogText(event.route).slice(0, 120) } : {}),
+          detail: redactSensitiveLogText(event.detail).slice(0, 240),
+        },
+      }),
+      signal: controller.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 export function recordOperationalEvent(input: {
   readonly category: OperationalEventCategory;
   readonly route?: string;
   readonly detail: string;
-}): void {
+}): RecordedOperationalEvent {
   counters[input.category] += 1;
-  recentEvents.push({
+  const recorded: RecordedOperationalEvent = {
     timestamp: new Date().toISOString(),
     category: input.category,
     ...(input.route ? { route: input.route } : {}),
     detail: redactSensitiveLogText(input.detail).slice(0, 240),
-  });
+  };
+  recentEvents.push(recorded);
   if (recentEvents.length > MAX_RECENT_EVENTS) {
     recentEvents.shift();
   }
+  if (process.env.OBSERVABILITY_WEBHOOK_URL?.trim()) {
+    void exportOperationalEventIfConfigured(recorded).catch(() => {});
+  }
+  return recorded;
 }
 
 export function getObservabilitySnapshot(): {

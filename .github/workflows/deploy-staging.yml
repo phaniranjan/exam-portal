@@ -1,0 +1,245 @@
+name: Deploy Staging (Manual, Non-Production Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_provider:
+        description: "Cloud deploy adapter (verify_only_no_cloud | gcp_cloud_run)"
+        required: true
+        default: "verify_only_no_cloud"
+        type: choice
+        options:
+          - verify_only_no_cloud
+          - gcp_cloud_run
+      git_ref:
+        description: "Commit SHA or branch ref to build and deploy"
+        required: true
+        default: "main"
+        type: string
+      run_migrations:
+        description: "Apply pending checksum-verified SQL migrations before traffic shift"
+        required: true
+        default: true
+        type: boolean
+      rollback_revision:
+        description: "Optional Cloud Run revision name to route 100% traffic to for rollback"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-staging-environment
+  cancel-in-progress: false
+
+jobs:
+  staging-preflight-build-and-deploy:
+    name: Staging Preflight, Migration, Container Build & Deploy Verification
+    runs-on: ubuntu-latest
+    environment: staging
+
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.git_ref }}
+
+      - name: Record deployment commit traceability
+        id: meta
+        run: |
+          echo "commit_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Guard against accidental production target
+        env:
+          APP_ORIGIN: ${{ vars.STAGING_APP_ORIGIN }}
+        run: |
+          if [ "${APP_ENV:-staging}" = "production" ]; then
+            echo "Refusing to run staging deployment workflow against production."
+            exit 1
+          fi
+          case "${APP_ORIGIN,,}" in
+            *exam-portal.in*|*exam-portal.com*|*exam-portal.org*|*.prod.*|*production*)
+              echo "Refusing protected production APP_ORIGIN in staging workflow: $APP_ORIGIN"
+              exit 1
+              ;;
+          esac
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install Node dependencies & validate build + bundle isolation
+        if: inputs.rollback_revision == ''
+        run: |
+          npm ci
+          npm run typecheck
+          npm run test:run -- tests/infrastructure/runtimeConfig.test.ts tests/infrastructure/phase54ObservabilityAndDeploy.test.ts tests/infrastructure/phase54InfraContract.test.ts
+          NEXT_OUTPUT_MODE=standalone NEXT_PUBLIC_APP_COMMIT_SHA=${{ steps.meta.outputs.commit_sha }} npm run build
+          npm run verify:bundle
+
+      - name: Build OCI containers for Next.js Web & Python Ingestion Worker
+        if: inputs.rollback_revision == ''
+        run: |
+          docker build --build-arg GIT_COMMIT_SHA=${{ steps.meta.outputs.commit_sha }} -t exam-portal-web:${{ steps.meta.outputs.short_sha }} .
+          docker build --build-arg GIT_COMMIT_SHA=${{ steps.meta.outputs.commit_sha }} -f ingestion/Dockerfile -t exam-portal-ingestion:${{ steps.meta.outputs.short_sha }} .
+
+      - name: Validate staging runtime environment variables (fail-closed when deploying)
+        if: inputs.deploy_provider != 'verify_only_no_cloud' && inputs.rollback_revision == ''
+        env:
+          APP_ENV: staging
+          NODE_ENV: production
+          APP_ORIGIN: ${{ vars.STAGING_APP_ORIGIN }}
+          NEXT_PUBLIC_APP_URL: ${{ vars.STAGING_APP_ORIGIN }}
+          NEXT_PUBLIC_SUPABASE_URL: ${{ vars.STAGING_SUPABASE_URL }}
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.STAGING_SUPABASE_ANON_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.STAGING_SUPABASE_SERVICE_ROLE_KEY }}
+          STUDENT_SESSION_SECRET: ${{ secrets.STAGING_STUDENT_SESSION_SECRET }}
+          ALLOW_UNAUTHENTICATED_DEMO: "false"
+          EXAM_PORTAL_TRUSTED_PROXY_MODE: ${{ vars.STAGING_TRUSTED_PROXY_MODE || 'none' }}
+          EXAM_PORTAL_TRUSTED_PROXY_HOPS: ${{ vars.STAGING_TRUSTED_PROXY_HOPS || '1' }}
+          OBSERVABILITY_WEBHOOK_URL: ${{ vars.STAGING_OBSERVABILITY_WEBHOOK_URL }}
+          OBSERVABILITY_BEARER_TOKEN: ${{ secrets.STAGING_OBSERVABILITY_BEARER_TOKEN }}
+          DATABASE_URL: ${{ secrets.STAGING_MIGRATION_DB_URL }}
+          GEMINI_API_KEY: ${{ secrets.STAGING_GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.STAGING_GEMINI_MODEL || 'gemini-3.8-flash' }}
+        run: node scripts/validate-staging-env.mjs --require-worker
+
+      - name: Install PostgreSQL client & apply controlled SQL migrations
+        if: inputs.deploy_provider != 'verify_only_no_cloud' && inputs.run_migrations == true && inputs.rollback_revision == ''
+        env:
+          STAGING_MIGRATION_DB_URL: ${{ secrets.STAGING_MIGRATION_DB_URL }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-client
+          bash scripts/apply-staging-migrations.sh --db-url "$STAGING_MIGRATION_DB_URL"
+
+      - name: Validate GCP Workload Identity, project & pinned Secret Manager versions
+        if: inputs.deploy_provider == 'gcp_cloud_run'
+        env:
+          GCP_PROJECT_ID: ${{ vars.STAGING_GCP_PROJECT_ID }}
+          GCP_WIF_PROVIDER: ${{ secrets.STAGING_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SA_EMAIL: ${{ secrets.STAGING_GCP_SERVICE_ACCOUNT }}
+          ROLLBACK_REV: ${{ inputs.rollback_revision }}
+          VER_SUPABASE_SERVICE_ROLE: ${{ vars.STAGING_SECRET_VER_SUPABASE_SERVICE_ROLE }}
+          VER_STUDENT_SESSION: ${{ vars.STAGING_SECRET_VER_STUDENT_SESSION }}
+          VER_OBSERVABILITY_BEARER: ${{ vars.STAGING_SECRET_VER_OBSERVABILITY_BEARER }}
+          VER_INGESTION_DB_URL: ${{ vars.STAGING_SECRET_VER_INGESTION_DB_URL }}
+          VER_GEMINI_API_KEY: ${{ vars.STAGING_SECRET_VER_GEMINI_API_KEY }}
+        run: |
+          if [ -z "${GCP_PROJECT_ID:-}" ] || [ -z "${GCP_WIF_PROVIDER:-}" ] || [ -z "${GCP_SA_EMAIL:-}" ]; then
+            echo "BLOCKED: GCP staging prerequisites missing (STAGING_GCP_PROJECT_ID, STAGING_GCP_WORKLOAD_IDENTITY_PROVIDER, STAGING_GCP_SERVICE_ACCOUNT)."
+            exit 1
+          fi
+          if [ -z "$ROLLBACK_REV" ]; then
+            for var_name in VER_SUPABASE_SERVICE_ROLE VER_STUDENT_SESSION VER_OBSERVABILITY_BEARER VER_INGESTION_DB_URL VER_GEMINI_API_KEY; do
+              val="${!var_name:-}"
+              if ! printf '%s' "$val" | grep -qE '^[1-9][0-9]*$'; then
+                echo "BLOCKED: ${var_name} must be an explicit numeric Secret Manager version (^[1-9][0-9]*$); mutable aliases are forbidden."
+                exit 1
+              fi
+            done
+          fi
+
+      - name: Authenticate to Google Cloud via Workload Identity Federation
+        if: inputs.deploy_provider == 'gcp_cloud_run'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.STAGING_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.STAGING_GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Google Cloud SDK
+        if: inputs.deploy_provider == 'gcp_cloud_run'
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ vars.STAGING_GCP_PROJECT_ID }}
+
+      - name: Authenticate Docker to Artifact Registry
+        if: inputs.deploy_provider == 'gcp_cloud_run' && inputs.rollback_revision == ''
+        env:
+          GCP_REGION: ${{ vars.STAGING_GCP_REGION || 'asia-south1' }}
+        run: gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+
+      - name: Rollback staging Cloud Run revision if requested
+        if: inputs.deploy_provider == 'gcp_cloud_run' && inputs.rollback_revision != ''
+        env:
+          GCP_PROJECT_ID: ${{ vars.STAGING_GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.STAGING_GCP_REGION || 'asia-south1' }}
+          ROLLBACK_REV: ${{ inputs.rollback_revision }}
+        run: |
+          gcloud run services update-traffic exam-portal-web-staging \
+            --to-revisions="$ROLLBACK_REV=100" \
+            --region="$GCP_REGION" \
+            --project="$GCP_PROJECT_ID"
+
+      - name: Push images & deploy Cloud Run web and ingestion worker with explicit ports, env vars, and pinned Secret Manager versions
+        if: inputs.deploy_provider == 'gcp_cloud_run' && inputs.rollback_revision == ''
+        env:
+          GCP_PROJECT_ID: ${{ vars.STAGING_GCP_PROJECT_ID }}
+          GCP_REGION: ${{ vars.STAGING_GCP_REGION || 'asia-south1' }}
+          ARTIFACT_REPO: ${{ vars.STAGING_ARTIFACT_REPO || 'exam-portal-staging' }}
+          STAGING_APP_ORIGIN: ${{ vars.STAGING_APP_ORIGIN }}
+          STAGING_SUPABASE_URL: ${{ vars.STAGING_SUPABASE_URL }}
+          STAGING_SUPABASE_ANON_KEY: ${{ secrets.STAGING_SUPABASE_ANON_KEY }}
+          STAGING_TRUSTED_PROXY_MODE: ${{ vars.STAGING_TRUSTED_PROXY_MODE || 'none' }}
+          STAGING_TRUSTED_PROXY_HOPS: ${{ vars.STAGING_TRUSTED_PROXY_HOPS || '1' }}
+          STAGING_OBSERVABILITY_WEBHOOK_URL: ${{ vars.STAGING_OBSERVABILITY_WEBHOOK_URL }}
+          STAGING_GEMINI_MODEL: ${{ vars.STAGING_GEMINI_MODEL || 'gemini-3.8-flash' }}
+          VER_SUPABASE_SERVICE_ROLE: ${{ vars.STAGING_SECRET_VER_SUPABASE_SERVICE_ROLE }}
+          VER_STUDENT_SESSION: ${{ vars.STAGING_SECRET_VER_STUDENT_SESSION }}
+          VER_OBSERVABILITY_BEARER: ${{ vars.STAGING_SECRET_VER_OBSERVABILITY_BEARER }}
+          VER_INGESTION_DB_URL: ${{ vars.STAGING_SECRET_VER_INGESTION_DB_URL }}
+          VER_GEMINI_API_KEY: ${{ vars.STAGING_SECRET_VER_GEMINI_API_KEY }}
+        run: |
+          IMAGE_WEB="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${ARTIFACT_REPO}/web:${{ steps.meta.outputs.commit_sha }}"
+          IMAGE_WORKER="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${ARTIFACT_REPO}/ingestion:${{ steps.meta.outputs.commit_sha }}"
+
+          docker tag exam-portal-web:${{ steps.meta.outputs.short_sha }} "$IMAGE_WEB"
+          docker tag exam-portal-ingestion:${{ steps.meta.outputs.short_sha }} "$IMAGE_WORKER"
+          docker push "$IMAGE_WEB"
+          docker push "$IMAGE_WORKER"
+
+          gcloud run deploy exam-portal-web-staging \
+            --image="$IMAGE_WEB" \
+            --region="$GCP_REGION" \
+            --project="$GCP_PROJECT_ID" \
+            --port=3000 \
+            --allow-unauthenticated \
+            --min-instances=1 \
+            --max-instances=4 \
+            --cpu=1 \
+            --memory=1Gi \
+            --set-env-vars="APP_ENV=staging,NODE_ENV=production,APP_ORIGIN=${STAGING_APP_ORIGIN},NEXT_PUBLIC_APP_URL=${STAGING_APP_ORIGIN},NEXT_PUBLIC_SUPABASE_URL=${STAGING_SUPABASE_URL},NEXT_PUBLIC_SUPABASE_ANON_KEY=${STAGING_SUPABASE_ANON_KEY},ALLOW_UNAUTHENTICATED_DEMO=false,EXAM_PORTAL_TRUSTED_PROXY_MODE=${STAGING_TRUSTED_PROXY_MODE},EXAM_PORTAL_TRUSTED_PROXY_HOPS=${STAGING_TRUSTED_PROXY_HOPS},OBSERVABILITY_WEBHOOK_URL=${STAGING_OBSERVABILITY_WEBHOOK_URL},GIT_COMMIT_SHA=${{ steps.meta.outputs.commit_sha }},NEXT_PUBLIC_APP_COMMIT_SHA=${{ steps.meta.outputs.commit_sha }}" \
+            --set-secrets="SUPABASE_SERVICE_ROLE_KEY=staging-supabase-service-role-key:${VER_SUPABASE_SERVICE_ROLE},STUDENT_SESSION_SECRET=staging-student-session-secret:${VER_STUDENT_SESSION},OBSERVABILITY_BEARER_TOKEN=staging-observability-bearer-token:${VER_OBSERVABILITY_BEARER}" \
+            --quiet
+
+          gcloud run deploy exam-portal-ingestion-staging \
+            --image="$IMAGE_WORKER" \
+            --region="$GCP_REGION" \
+            --project="$GCP_PROJECT_ID" \
+            --port=8081 \
+            --no-allow-unauthenticated \
+            --no-cpu-throttling \
+            --min-instances=1 \
+            --max-instances=1 \
+            --cpu=1 \
+            --memory=1Gi \
+            --set-env-vars="SUPABASE_URL=${STAGING_SUPABASE_URL},GEMINI_MODEL=${STAGING_GEMINI_MODEL},INGESTION_HEALTH_PORT=8081,INGESTION_MAX_PDF_PAGES=300,GIT_COMMIT_SHA=${{ steps.meta.outputs.commit_sha }}" \
+            --set-secrets="DATABASE_URL=staging-ingestion-database-url:${VER_INGESTION_DB_URL},SUPABASE_SERVICE_ROLE_KEY=staging-supabase-service-role-key:${VER_SUPABASE_SERVICE_ROLE},GEMINI_API_KEY=staging-gemini-api-key:${VER_GEMINI_API_KEY}" \
+            --quiet
+
+      - name: Verify live deployed staging endpoints & commit SHA
+        if: inputs.deploy_provider != 'verify_only_no_cloud'
+        env:
+          STAGING_BASE_URL: ${{ vars.STAGING_APP_ORIGIN }}
+          GIT_COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
+        run: |
+          if [ -n "${{ inputs.rollback_revision }}" ]; then
+            node scripts/verify-deployed-staging.mjs --url "$STAGING_BASE_URL"
+          else
+            node scripts/verify-deployed-staging.mjs --url "$STAGING_BASE_URL" --commit-sha "$GIT_COMMIT_SHA"
+          fi
