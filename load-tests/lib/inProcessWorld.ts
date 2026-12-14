@@ -91,6 +91,12 @@ export interface InProcessSimulationWorld {
   readonly studentMocksService: StudentMocksService;
   readonly attemptSubmissionService: AttemptSubmissionService;
   readonly practiceSessionService: StudentPracticeSessionService;
+  readonly studentResultsService: {
+    readonly getAttemptResultDetail: (
+      student: { readonly id: string },
+      attemptId: string
+    ) => Promise<EvaluatedAttemptReview>;
+  };
   readonly advanceClockSeconds: (seconds: number) => void;
   readonly forceAttemptExpiry: (attemptId: string) => void;
   readonly inspectInvariants: () => {
@@ -849,6 +855,22 @@ export async function createInProcessSimulationWorld(input: {
     studentMocksService: new StudentMocksService(mocksRepo),
     attemptSubmissionService: new AttemptSubmissionService(attemptRepo, { now: nowDate }),
     practiceSessionService: new StudentPracticeSessionService(practiceRepo, nowDate),
+    studentResultsService: {
+      async getAttemptResultDetail(student: { readonly id: string }, attemptId: string) {
+        const attempt = attempts.get(attemptId);
+        if (!attempt) {
+          throw new AttemptNotFoundError(`Attempt ${attemptId} not found.`);
+        }
+        if (attempt.userId !== student.id) {
+          throw new AttemptOwnershipError('Attempt ownership mismatch.');
+        }
+        const evaluation = evaluations.get(attemptId);
+        if (!evaluation) {
+          throw new AttemptNotFoundError(`Evaluated result for ${attemptId} not found.`);
+        }
+        return evaluation.review;
+      },
+    },
     advanceClockSeconds(seconds: number) {
       clockOffsetMs += seconds * 1000;
     },

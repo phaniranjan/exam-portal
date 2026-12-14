@@ -105,7 +105,7 @@ Vitest (`npm run test:run`), ESLint (`npm run lint`), TypeScript checks (`npm ru
 - **Profile 3 (Growth Validation):** `2,000` concurrent sessions (`Phase 9` scope).
 - **Profile 4 (Expansion Validation — Phase 9):** `5,000+` concurrent sessions supporting progression toward `100,000` registered students (`Phase 9` scope).
 
-Load scenarios in `load-tests/` enforce strict non-production origin guards (`assertNonProductionTarget`), zero real child PII (`load_s_*` synthetic cohort), zero secrets/answer keys in artifacts (`assertLoadArtifactSafe`), and manual bounded CI execution (`.github/workflows/load-test-manual.yml`). See [PHASE_5_1_LOAD_TESTING_READINESS.md](./PHASE_5_1_LOAD_TESTING_READINESS.md).
+Load scenarios in `load-tests/` enforce strict non-production origin guards (`assertNonProductionTarget`, `evaluateStagingExecutionReadiness`), zero real child PII (`load_s_<runId>_*` synthetic cohort), zero secrets/answer keys in artifacts (`assertLoadArtifactSafe`), guaranteed cancellation/error cleanup with post-cleanup verification (`buildSyntheticCleanupVerificationSql`), and manual bounded CI execution (`.github/workflows/load-test-manual.yml`). See [PHASE_5_1_LOAD_TESTING_READINESS.md](./PHASE_5_1_LOAD_TESTING_READINESS.md) and [PHASE_5_2_LIVE_STAGING_PERFORMANCE_VALIDATION.md](./PHASE_5_2_LIVE_STAGING_PERFORMANCE_VALIDATION.md).
 
 ### 3.3 Security, Compatibility & Accessibility Testing
 - **Cross-Client Offline & Sync Failure Scenario Matrix (Web Phase 2 & Mobile Phase 9):** Verify network loss during sync, app crash/restart recovery, duplicate sync retries, delayed acks, multi-device/multi-tab `409` conflicts, deadline expiry while offline (`now >= expires_at` submitting last server-acknowledged answers), and submission timeout retries.

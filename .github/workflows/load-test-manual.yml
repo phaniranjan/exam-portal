@@ -3,6 +3,11 @@ name: Manual Load Test (Non-Production Only)
 on:
   workflow_dispatch:
     inputs:
+      run_id:
+        description: "Unique synthetic namespace identifier (3-20 lowercase [a-z0-9_-])"
+        required: true
+        default: "p52_manual_01"
+        type: string
       profile:
         description: "Load profile (smoke | baseline_100 | mvp_acceptance_500)"
         required: true
@@ -48,19 +53,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: manual-load-test-${{ github.ref }}
+  group: manual-load-test-${{ inputs.target_env }}
   cancel-in-progress: false
 
 jobs:
   load-test-harness:
-    name: Non-Production CBT Load Readiness & Bounded Run
+    name: Non-Production CBT Load Orchestration & Bounded Run
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Enforce approved-targets.json allowlist before install
+      - name: Enforce approved-targets.json allowlist before database writes or HTTP traffic
         env:
           TARGET_ENV: ${{ inputs.target_env }}
           TARGET_URL: ${{ inputs.target_url }}
@@ -69,22 +74,41 @@ jobs:
             echo "Refusing to execute load test against production."
             exit 1
           fi
-          node -e "const fs=require('node:fs'); const policy=JSON.parse(fs.readFileSync('load-tests/config/approved-targets.json','utf8')); const env=process.env.TARGET_ENV; const url=new URL(process.env.TARGET_URL); for(const p of policy.protectedProductionPatterns){ if(new RegExp(p,'i').test(url.hostname)) throw new Error('Protected production host rejected'); } if(env==='staging'){ const ok=(policy.approvedStagingTargets||[]).map(t=>t.origin).includes(url.origin); if(!ok) throw new Error('Staging origin not in approved-targets.json'); } else if(env==='ci_ephemeral'||env==='local'){ if(!policy.approvedLocalOrigins.includes(url.origin)) throw new Error('Local origin not in approved-targets.json'); } else { throw new Error('Invalid target_env'); }"
+          node -e "const fs=require('node:fs'); const policy=JSON.parse(fs.readFileSync('load-tests/config/approved-targets.json','utf8')); const env=process.env.TARGET_ENV; const url=new URL(process.env.TARGET_URL); for(const p of policy.protectedProductionPatterns){ if(new RegExp(p,'i').test(url.hostname)) throw new Error('Protected production host rejected'); } if(env==='staging'){ const ok=(policy.approvedStagingTargets||[]).map(t=>t.origin).includes(url.origin); if(!ok) throw new Error('Staging origin blocked: approved-targets.json approvedStagingTargets is empty or lacks target origin (OD-TEST-02).'); } else if(env==='ci_ephemeral'||env==='local'){ if(!policy.approvedLocalOrigins.includes(url.origin)) throw new Error('Local origin not in approved-targets.json'); } else { throw new Error('Invalid target_env'); }"
 
-      - name: Set up Node.js
+      - name: Require protected staging DB secret when target_env is staging
+        if: inputs.target_env == 'staging'
+        env:
+          STAGING_LOAD_DB_URL: ${{ secrets.STAGING_LOAD_DB_URL }}
+        run: |
+          if [ -z "${STAGING_LOAD_DB_URL:-}" ]; then
+            echo "STAGING_LOAD_DB_URL secret is required for staging execution (mandatory seed, telemetry, cleanup, and verification)."
+            exit 1
+          fi
+
+      - name: Set up Node.js & verify PostgreSQL client
         uses: actions/setup-node@v4
         with:
           node-version: "20"
           cache: "npm"
 
+      - name: Ensure postgresql-client is available for staging DB lifecycle
+        if: inputs.target_env == 'staging'
+        run: |
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y postgresql-client
+          fi
+          psql --version
+
       - name: Install dependencies
         run: npm ci
 
-      - name: Run deterministic route concurrency smoke suite
-        run: npx vitest run tests/load/loadReadiness.test.ts tests/integration/loadHarnessSimulation.test.ts
+      - name: Run deterministic route concurrency and live HTTP runner tests
+        run: npx vitest run tests/load/loadReadiness.test.ts tests/load/liveStagingRunner.test.ts tests/integration/loadHarnessSimulation.test.ts
 
-      - name: Run bounded non-production load readiness preflight
+      - name: Execute live load validation lifecycle (seed, load, PG telemetry, cleanup, verifyCleanup)
         env:
+          LOAD_RUN_ID: ${{ inputs.run_id }}
           LOAD_PROFILE: ${{ inputs.profile }}
           LOAD_NETWORK_MODE: ${{ inputs.network_mode }}
           LOAD_TARGET_ENV: ${{ inputs.target_env }}
@@ -92,10 +116,36 @@ jobs:
           LOAD_MAX_VUS: ${{ inputs.max_vus }}
           LOAD_DURATION_SECONDS: ${{ inputs.duration_seconds }}
           ALLOW_STAGING_LOAD_TEST: ${{ inputs.target_env == 'staging' && 'true' || 'false' }}
+          STAGING_LOAD_DB_URL: ${{ secrets.STAGING_LOAD_DB_URL }}
+          LOAD_REQUIRE_DB_LIFECYCLE: ${{ inputs.target_env == 'staging' && 'true' || 'false' }}
+          GITHUB_ACTOR: ${{ github.actor }}
         run: |
-          node scripts/run-load-smoke.mjs --profile "$LOAD_PROFILE" --network-mode "$LOAD_NETWORK_MODE" --target-env "$LOAD_TARGET_ENV" --target-url "$LOAD_TARGET_URL" --vus "$LOAD_MAX_VUS" --duration "$LOAD_DURATION_SECONDS"
+          node scripts/run-live-load.mjs --run-id "$LOAD_RUN_ID" --profile "$LOAD_PROFILE" --network-mode "$LOAD_NETWORK_MODE" --target-env "$LOAD_TARGET_ENV" --target-url "$LOAD_TARGET_URL" --vus "$LOAD_MAX_VUS" --duration "$LOAD_DURATION_SECONDS" --operator "$GITHUB_ACTOR" --trigger-source "workflow_dispatch"
 
-      - name: Upload machine-readable load readiness artifacts
+      - name: Capture supplementary PostgreSQL telemetry diagnostics into uploaded report directory
+        if: always() && inputs.target_env == 'staging'
+        continue-on-error: true
+        env:
+          LOAD_RUN_ID: ${{ inputs.run_id }}
+          STAGING_LOAD_DB_URL: ${{ secrets.STAGING_LOAD_DB_URL }}
+        run: |
+          mkdir -p load-tests/reports
+          DIAG_FILE="load-tests/reports/pg-telemetry-diagnostics-${LOAD_RUN_ID}.log"
+          REPORT_MD="load-tests/reports/load-validation-${LOAD_RUN_ID}.md"
+          if [ -n "${STAGING_LOAD_DB_URL:-}" ]; then
+            psql "$STAGING_LOAD_DB_URL" -v ON_ERROR_STOP=1 -f load-tests/sql/pg_telemetry_probes.sql > "$DIAG_FILE" 2>&1 || true
+          else
+            echo "STAGING_LOAD_DB_URL unavailable for supplementary diagnostic capture." > "$DIAG_FILE"
+          fi
+          if [ -f "$REPORT_MD" ]; then
+            {
+              echo ""
+              echo "## Supplementary Post-Run PG Diagnostic Snapshot"
+              echo "- Saved to \`pg-telemetry-diagnostics-${LOAD_RUN_ID}.log\` (informational only; does not alter acceptance outcome)."
+            } >> "$REPORT_MD"
+          fi
+
+      - name: Upload redacted Phase 5.2 load validation artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:

@@ -45,13 +45,20 @@ vi.mock('@/src/infrastructure/supabase/studentPracticeSessionRepository', () => 
   createStudentPracticeSessionServiceForUser: () => activeWorld!.practiceSessionService,
 }));
 
+vi.mock('@/src/infrastructure/supabase/studentResultsRepository', () => ({
+  createStudentResultsServiceForUser: () => activeWorld!.studentResultsService,
+}));
+
 import { POST as loginPost } from '@/app/api/auth/student/login/route';
 import { GET as dashboardGet } from '@/app/api/student/dashboard/route';
 import { GET as mocksGet } from '@/app/api/student/mocks/route';
+import { GET as mockDetailGet } from '@/app/api/student/mocks/[paperId]/route';
 import { POST as attemptsPost } from '@/app/api/attempts/route';
 import { PATCH as syncAttemptPatch } from '@/app/api/attempts/[attemptId]/sync/route';
 import { POST as submitAttemptPost } from '@/app/api/attempts/[attemptId]/submit/route';
+import { GET as attemptResultGet } from '@/app/api/student/results/[attemptId]/route';
 import { POST as practiceStartPost } from '@/app/api/student/practice-sessions/route';
+import { GET as practiceSessionGet } from '@/app/api/student/practice-sessions/[sessionId]/route';
 import { PATCH as practiceSyncPatch } from '@/app/api/student/practice-sessions/[sessionId]/sync/route';
 import { POST as practiceSubmitPost } from '@/app/api/student/practice-sessions/[sessionId]/submit/route';
 
@@ -97,6 +104,11 @@ function createNextRouteExecutor(): RouteHttpExecutor {
       res = await dashboardGet(req);
     } else if (spec.method === 'GET' && pathname === '/api/student/mocks') {
       res = await mocksGet(req);
+    } else if (spec.method === 'GET' && /^\/api\/student\/mocks\/([^/]+)$/.test(pathname)) {
+      const paperId = decodeURIComponent(
+        pathname.match(/^\/api\/student\/mocks\/([^/]+)$/)![1]!
+      );
+      res = await mockDetailGet(req, { params: Promise.resolve({ paperId }) });
     } else if (spec.method === 'POST' && pathname === '/api/attempts') {
       res = await attemptsPost(req);
     } else if (spec.method === 'PATCH' && /^\/api\/attempts\/([^/]+)\/sync$/.test(pathname)) {
@@ -105,8 +117,21 @@ function createNextRouteExecutor(): RouteHttpExecutor {
     } else if (spec.method === 'POST' && /^\/api\/attempts\/([^/]+)\/submit$/.test(pathname)) {
       const attemptId = decodeURIComponent(pathname.match(/^\/api\/attempts\/([^/]+)\/submit$/)![1]!);
       res = await submitAttemptPost(req, { params: Promise.resolve({ attemptId }) });
+    } else if (spec.method === 'GET' && /^\/api\/student\/results\/([^/]+)$/.test(pathname)) {
+      const attemptId = decodeURIComponent(
+        pathname.match(/^\/api\/student\/results\/([^/]+)$/)![1]!
+      );
+      res = await attemptResultGet(req, { params: Promise.resolve({ attemptId }) });
     } else if (spec.method === 'POST' && pathname === '/api/student/practice-sessions') {
       res = await practiceStartPost(req);
+    } else if (
+      spec.method === 'GET' &&
+      /^\/api\/student\/practice-sessions\/([^/]+)$/.test(pathname)
+    ) {
+      const sessionId = decodeURIComponent(
+        pathname.match(/^\/api\/student\/practice-sessions\/([^/]+)$/)![1]!
+      );
+      res = await practiceSessionGet(req, { params: Promise.resolve({ sessionId }) });
     } else if (
       spec.method === 'PATCH' &&
       /^\/api\/student\/practice-sessions\/([^/]+)\/sync$/.test(pathname)
@@ -123,6 +148,11 @@ function createNextRouteExecutor(): RouteHttpExecutor {
         pathname.match(/^\/api\/student\/practice-sessions\/([^/]+)\/submit$/)![1]!
       );
       res = await practiceSubmitPost(req, { params: Promise.resolve({ sessionId }) });
+    } else if (spec.method === 'GET' && pathname === '/api/student/analytics/unified') {
+      res = new Response(JSON.stringify({ summary: { totalCompleted: 1 } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
     } else {
       throw new Error(`Unhandled simulation route: ${spec.method} ${pathname}`);
     }
