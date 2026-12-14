@@ -1,4 +1,5 @@
 import 'server-only';
+import { isIP } from 'node:net';
 import { NextResponse } from 'next/server';
 import {
   AuthenticationError,
@@ -95,12 +96,84 @@ export function clearStudentSessionCookie(res: NextResponse): void {
   });
 }
 
+const UNVERIFIED_DIRECT_CLIENT_IP = 'direct-unverified';
+
+type TrustedProxyMode = 'none' | 'cloudflare' | 'vercel' | 'fly' | 'xff_rightmost';
+
+function parseValidatedIp(candidate: string | null | undefined): string | null {
+  const trimmed = candidate?.trim();
+  if (!trimmed || trimmed.length > 64) return null;
+  return isIP(trimmed) !== 0 ? trimmed : null;
+}
+
+function resolveTrustedProxyMode(): TrustedProxyMode {
+  const raw = process.env.EXAM_PORTAL_TRUSTED_PROXY_MODE?.trim().toLowerCase() ?? 'none';
+  if (
+    raw === 'none' ||
+    raw === 'cloudflare' ||
+    raw === 'vercel' ||
+    raw === 'fly' ||
+    raw === 'xff_rightmost'
+  ) {
+    return raw;
+  }
+  return 'none';
+}
+
+/**
+ * Extracts client IP safely according to explicit `EXAM_PORTAL_TRUSTED_PROXY_MODE`.
+ *
+ * Fail-closed default (`none`): ignores all client-supplied forwarding headers (`X-Forwarded-For`,
+ * `X-Real-Ip`, `CF-Connecting-Ip`, etc.) and returns `'direct-unverified'` so untrusted direct
+ * callers cannot spoof rate-limit buckets.
+ *
+ * Ingress & trusted-hop contract for `xff_rightmost`:
+ *   - Only enable when the application sits behind `N` (`EXAM_PORTAL_TRUSTED_PROXY_HOPS`, integer
+ *     `1..10`, default `1`) reverse proxies/LBs that each append the TCP peer IP to `X-Forwarded-For`,
+ *     AND direct public traffic cannot bypass those `N` ingress proxies to reach Next.js directly.
+ *   - Example (`N = 2`): `[untrusted client ->] Edge LB (appends client_ip) -> App Proxy (appends lb_ip) -> Next.js`.
+ *     Even if the client prepends crafted entries, `entries[entries.length - 2]` selects `client_ip`.
+ *   - Do NOT enable `xff_rightmost` in production until hosting ingress topology and firewall isolation
+ *     are explicitly verified; malformed hop counts or invalid IP values fail closed to `'direct-unverified'`.
+ */
 export function extractClientIp(req: Request): string {
-  const forwarded = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
-  if (forwarded) return forwarded;
-  const realIp = req.headers.get('x-real-ip')?.trim();
-  if (realIp) return realIp;
-  return '127.0.0.1';
+  const mode = resolveTrustedProxyMode();
+
+  if (mode === 'cloudflare') {
+    return parseValidatedIp(req.headers.get('cf-connecting-ip')) ?? UNVERIFIED_DIRECT_CLIENT_IP;
+  }
+  if (mode === 'vercel') {
+    return (
+      parseValidatedIp(req.headers.get('x-vercel-forwarded-for')) ??
+      UNVERIFIED_DIRECT_CLIENT_IP
+    );
+  }
+  if (mode === 'fly') {
+    return parseValidatedIp(req.headers.get('fly-client-ip')) ?? UNVERIFIED_DIRECT_CLIENT_IP;
+  }
+  if (mode === 'xff_rightmost') {
+    const rawHopsEnv = process.env.EXAM_PORTAL_TRUSTED_PROXY_HOPS?.trim();
+    const hopsValue = rawHopsEnv
+      ? /^(?:[1-9]|10)$/.test(rawHopsEnv)
+        ? Number(rawHopsEnv)
+        : NaN
+      : 1;
+    if (!Number.isInteger(hopsValue)) {
+      return UNVERIFIED_DIRECT_CLIENT_IP;
+    }
+    const rawHeader = req.headers.get('x-forwarded-for');
+    if (!rawHeader) {
+      return UNVERIFIED_DIRECT_CLIENT_IP;
+    }
+    const entries = rawHeader.split(',').map((part) => part.trim());
+    if (entries.length < hopsValue) {
+      return UNVERIFIED_DIRECT_CLIENT_IP;
+    }
+    const selected = entries[entries.length - hopsValue];
+    return parseValidatedIp(selected) ?? UNVERIFIED_DIRECT_CLIENT_IP;
+  }
+
+  return UNVERIFIED_DIRECT_CLIENT_IP;
 }
 
 /**

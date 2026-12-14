@@ -192,18 +192,24 @@ describe('Phase 5.1 Concurrent CBT Route & Lifecycle Load Simulation (TDD)', () 
     assertLoadArtifactSafe(result);
   });
 
-  it('documents extractClientIp X-Forwarded-For trust boundary explicitly for separate ingress remediation PR', () => {
-    // Finding 7: Verifies current extractClientIp reads left-most X-Forwarded-For (tracked separately as SEC-FWD-IP-01)
+  it('blocks spoofed X-Forwarded-For bypass by default and extracts right-most hop under xff_rightmost', () => {
+    delete process.env.EXAM_PORTAL_TRUSTED_PROXY_MODE;
     const spoofedReq = new NextRequest('http://127.0.0.1:3100/api/auth/student/login', {
       method: 'POST',
       headers: {
         'x-forwarded-for': '203.0.113.99, 10.0.0.5',
       },
     });
-    expect(extractClientIp(spoofedReq)).toBe('203.0.113.99');
+    expect(extractClientIp(spoofedReq)).toBe('direct-unverified');
+
+    process.env.EXAM_PORTAL_TRUSTED_PROXY_MODE = 'xff_rightmost';
+    process.env.EXAM_PORTAL_TRUSTED_PROXY_HOPS = '1';
+    expect(extractClientIp(spoofedReq)).toBe('10.0.0.5');
   });
 
   it('executes 100-student disjoint distributed baseline (90 CBT + 10 Practice = 100 total) with explicit sync accounting', async () => {
+    process.env.EXAM_PORTAL_TRUSTED_PROXY_MODE = 'xff_rightmost';
+    process.env.EXAM_PORTAL_TRUSTED_PROXY_HOPS = '1';
     activeWorld = await createInProcessSimulationWorld({
       studentCount: 100,
       questionCount: 50,

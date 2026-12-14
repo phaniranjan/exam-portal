@@ -184,10 +184,21 @@ describe('Phase 5.1 Run-Scoped Synthetic Fixtures & Fail-Closed Cleanup (TDD)', 
     expect(seeded.manifest.examSlug).toBe(paperA.examSlug);
     expect(seeded.manifest.studentIds).toHaveLength(5);
     expect(seeded.seedSql).toContain('load_s_run_alpha_01_0001');
-    expect(seeded.seedSql).not.toContain('ON CONFLICT (slug) DO NOTHING');
+    expect(seeded.seedSql).not.toMatch(/ON CONFLICT/i);
+    expect(seeded.seedSql).toContain("SET LOCAL lock_timeout = '5s';");
+    expect(seeded.seedSql).toContain("pg_advisory_xact_lock(hashtext('ep-load-run-seed'), hashtext('run_alpha_01'))");
+    expect(seeded.seedSql).toContain('DO $$');
+    expect(seeded.seedSql).toContain("USING ERRCODE = 'P0409'");
+    expect(seeded.seedSql).toContain('public.exams');
+    expect(seeded.seedSql).toContain('public.test_papers');
+    expect(seeded.seedSql).toContain("'CURATED_CUSTOM'");
+    expect(seeded.seedSql).toContain('public.profiles');
+    expect(seeded.seedSql).toContain('public.student_credentials');
 
     // Teardown uses explicit manifest IDs + ownership check — NEVER broad LIKE 'load_s_%'
     const cleanupSql = buildSyntheticCleanupSql(seeded.manifest);
+    expect(cleanupSql).toContain("SET LOCAL lock_timeout = '5s';");
+    expect(cleanupSql).toContain("pg_advisory_xact_lock(hashtext('ep-load-run-seed'), hashtext('run_alpha_01'))");
     expect(cleanupSql).not.toContain("LIKE 'load_s_%'");
     expect(cleanupSql).toContain(cohortA[0]!.studentId);
     expect(cleanupSql).toContain(paperA.paperId);

@@ -57,6 +57,7 @@ psql -h "$PG_HOST" -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
   -f supabase/migrations/022_ingestion_quality_audit_and_review_hardening.sql \
   -f tests/db/migration_022_postgres_integration.sql
 
+bash tests/db/test_load_seed_collision_guard.sh
 bash tests/db/test_migration_007_session_rotation_race.sh
 bash tests/db/test_migration_012_publish_locks.sh
 bash tests/db/test_migration_013_queue_locks.sh
@@ -252,3 +253,5 @@ psql -h "$PG_HOST" -U postgres -d exam_portal_rollback_test -v ON_ERROR_STOP=1 \
   -f tests/db/migration_013_postgres_integration.sql \
   -f supabase/migrations/022_ingestion_quality_audit_and_review_hardening.sql \
   -f tests/db/migration_022_postgres_integration.sql
+
+PGDATABASE=exam_portal_rollback_test bash tests/db/test_load_seed_collision_guard.sh
