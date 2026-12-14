@@ -528,7 +528,7 @@ test.describe('Phase 4.1.2 Admin Ingestion Quality, Audit & Human-Review Lifecyc
 
       // 3. Same-user self-approval rejected (403 alert)
       await blockedCard.getByRole('button', { name: 'Approve (4-Eyes)' }).click();
-      await expect(page.getByRole('alert')).toContainText(/four-eyes/i);
+      await expect(page.getByRole('alert').filter({ hasText: /four-eyes/i })).toBeVisible();
       await expect(blockedCard.getByRole('button', { name: 'Edit Draft' })).toBeEnabled();
 
       // 4. Fixing actual malformed LaTeX clears blocking errors cleanly
