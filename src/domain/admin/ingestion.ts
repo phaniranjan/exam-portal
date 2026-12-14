@@ -411,6 +411,68 @@ export function validateLatexDelimiters(text: string): readonly string[] {
   return flags;
 }
 
+export function collectBlockingExtractionErrorMessages(
+  draft: Pick<
+    ExtractedQuestionDraftRecord,
+    'questionText' | 'options' | 'reviewStatus' | 'validationErrors'
+  >
+): string[] {
+  const issues: string[] = [];
+
+  if (draft.questionText.trim().length < 5) {
+    issues.push('Question stem is incomplete (fewer than 5 characters).');
+  }
+
+  for (const key of ['A', 'B', 'C', 'D'] as const) {
+    if (!(draft.options[key]?.trim() ?? '')) {
+      issues.push(`Option "${key}" text is missing or empty.`);
+    }
+  }
+
+  const stemLatex = validateLatexDelimiters(draft.questionText);
+  if (stemLatex.length > 0) {
+    issues.push(`Invalid LaTeX in question stem (${stemLatex.join(', ')}).`);
+  }
+  for (const [key, val] of Object.entries(draft.options)) {
+    const optLatex = validateLatexDelimiters(val ?? '');
+    if (optLatex.length > 0) {
+      issues.push(`Invalid LaTeX in option ${key} (${optLatex.join(', ')}).`);
+    }
+  }
+
+  if (draft.reviewStatus !== 'EDITED') {
+    for (const rawErr of draft.validationErrors) {
+      if (rawErr && typeof rawErr === 'object' && 'severity' in rawErr) {
+        const errObj = rawErr as { severity?: unknown; code?: unknown; message?: unknown };
+        if (errObj.severity === 'error') {
+          const code = typeof errObj.code === 'string' ? errObj.code : 'BLOCKING_ERROR';
+          const msg =
+            typeof errObj.message === 'string' && errObj.message.trim()
+              ? errObj.message.trim()
+              : 'Unresolved extraction validation error.';
+          issues.push(`${code}: ${msg}`);
+        }
+      }
+    }
+  }
+
+  return Array.from(new Set(issues));
+}
+
+export function assertNoBlockingExtractionErrors(
+  draft: Pick<
+    ExtractedQuestionDraftRecord,
+    'questionText' | 'options' | 'reviewStatus' | 'validationErrors'
+  >
+): void {
+  const blocking = collectBlockingExtractionErrorMessages(draft);
+  if (blocking.length > 0) {
+    throw new InvalidAdminInputError(
+      `Draft has blocking validation errors and cannot be approved or promoted until resolved: ${blocking[0]}`
+    );
+  }
+}
+
 export function isLowConfidenceDraft(
   draft: Pick<ExtractedQuestionDraftRecord, 'confidenceScore' | 'extractionFlags'>
 ): boolean {
@@ -563,6 +625,7 @@ export function validateExtractedDraftReviewTransition(params: {
       `Option "${ans}" text must be non-empty before approving this draft.`
     );
   }
+  assertNoBlockingExtractionErrors(draft);
 
   return {
     draftId: draft.id,

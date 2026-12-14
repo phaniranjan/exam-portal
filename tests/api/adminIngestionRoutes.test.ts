@@ -617,5 +617,146 @@ describe('Phase 3.0 Admin Ingestion API Routes (TDD)', () => {
     expect(forgedHeaderRes.status).toBe(413);
     expect(forgedChunks).toBeLessThan(65);
     expect(world.docs).toHaveLength(0);
+  }, 15_000);
+
+  it('keeps extracted drafts with blocking validation errors visible in human review queue while rejecting approval and promotion until fixed', async () => {
+    const { GET: listDrafts } = await import('@/app/api/admin/ingestion/drafts/route');
+    const { POST: reviewDraft } = await import(
+      '@/app/api/admin/ingestion/drafts/[draftId]/review/route'
+    );
+    const { InvalidAdminInputError } = await import('@/src/domain/admin');
+
+    world.docs.push({
+      id: 'doc-blocked',
+      batchId: 'batch-1',
+      examId: 'exam-aissee',
+      examSlug: 'aissee',
+      examName: 'AISSEE',
+      targetClass: 6,
+      year: 2024,
+      languageCode: 'en',
+      historicalPaperId: null,
+      originalFilename: 'blocked.pdf',
+      storageBucket: 'exam-source-pdfs',
+      storageObjectPath: 'doc-blocked/blocked.pdf',
+      mimeType: 'application/pdf',
+      fileSizeBytes: 120,
+      sha256Checksum: 'a'.repeat(64),
+      reprocessRevision: 1,
+      pageCount: 1,
+      pdfKind: 'MIXED',
+      officialSource: 'NTA',
+      officialSourceUrl: null,
+      copyrightVerified: true,
+      rightsNotes: null,
+      duplicateResolution: 'UNIQUE',
+      uploadedBy: CM_ID,
+      createdAt: '2026-12-14T05:00:00.000Z',
+      updatedAt: '2026-12-14T05:00:00.000Z',
+    });
+
+    world.drafts.push({
+      id: 'draft-blocked-1',
+      batchId: 'batch-1',
+      sourceDocumentId: 'doc-blocked',
+      ingestionJobId: 'job-1',
+      extractionOrigin: 'AUTO_EXTRACTED',
+      sourcePage: 1,
+      questionNumber: 1,
+      pageImagePath: 'doc-blocked/pages/page-1.png',
+      bbox: null,
+      croppedDiagramPath: null,
+      rawExtractionJson: { q: 1 },
+      questionText: 'Compute $\\frac{1}{2$',
+      options: { A: '1', B: '2', C: '3', D: '4' },
+      suggestedCorrectOption: 'A',
+      suggestedMarks: 3,
+      suggestedNegativeMarks: 0,
+      suggestedExplanation: null,
+      passageText: null,
+      languageCode: 'en',
+      suggestedSubjectId: null,
+      suggestedSectionId: null,
+      suggestedTopicLabel: null,
+      suggestedDifficulty: 'medium',
+      confidenceScore: 0.75,
+      textFingerprint: 'fp-blocked',
+      nearDuplicateCandidateIds: [],
+      extractionFlags: ['INVALID_LATEX'],
+      validationErrors: [
+        {
+          code: 'UNBALANCED_LATEX_BRACES',
+          severity: 'error',
+          field: 'question_text',
+          message: 'Unbalanced braces inside math expression.',
+        },
+      ],
+      reviewStatus: 'PENDING',
+      preparedBy: CM_ID,
+      reviewedBy: null,
+      approvedBy: null,
+      reviewNotes: null,
+      reviewedAt: null,
+      approvedAt: null,
+      promotedQuestionId: null,
+      promotedQuestionVersionId: null,
+      createdAt: '2026-12-14T05:00:00.000Z',
+      updatedAt: '2026-12-14T05:00:00.000Z',
+    });
+
+    // Remains visible in the human review queue
+    const queueRes = await listDrafts(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/drafts', {
+        headers: { cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-rev` },
+      })
+    );
+    expect(queueRes.status).toBe(200);
+    const queueBody = await queueRes.json();
+    expect(queueBody.items.some((entry: { draft: { id: string } }) => entry.draft.id === 'draft-blocked-1')).toBe(
+      true
+    );
+
+    // Reviewer cannot approve while blocking validation errors remain
+    const approveRes = await reviewDraft(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/drafts/draft-blocked-1/review', {
+        method: 'POST',
+        headers: {
+          origin: 'http://localhost:3000',
+          cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-rev`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          action: 'approve',
+          reviewNotes: 'Trying to approve broken math',
+        }),
+      }),
+      { params: Promise.resolve({ draftId: 'draft-blocked-1' }) }
+    );
+    expect(approveRes.status).toBe(400);
+
+    // Service promoteApprovedDraft also rejects promotion cleanly even if pre-approved in DB
+    world.drafts[0] = {
+      ...world.drafts[0]!,
+      reviewStatus: 'APPROVED',
+      approvedBy: REV_ID,
+      approvedAt: '2026-12-14T05:05:00.000Z',
+    };
+    await expect(
+      world.adminIngestionService.promoteApprovedDraft(
+        {
+          id: REV_ID,
+          accountType: 'staff',
+          email: 'reviewer@example.com',
+          displayName: 'Reviewer',
+          accountStatus: 'active',
+          roles: ['reviewer'],
+        },
+        {
+          draftId: 'draft-blocked-1',
+          subjectId: 'subj-1',
+          sectionId: 'sec-1',
+        }
+      )
+    ).rejects.toThrow(InvalidAdminInputError);
   });
 });

@@ -241,4 +241,40 @@ describe('Phase 3.0 PDF Ingestion Domain (TDD)', () => {
     });
     expect(ok.nextStatus).toBe('APPROVED');
   });
+
+  it('keeps drafts with blocking validation errors available for human edit/reject while blocking approval and promotion until resolved', () => {
+    const cm = makeStaff(['content_manager'], 'staff-cm-1');
+    const reviewer = makeStaff(['reviewer'], 'staff-rev-1');
+
+    const invalidLatexDraft = makeDraft({
+      questionText: 'Evaluate $\\frac{1}{2$',
+      suggestedCorrectOption: 'A',
+      extractionFlags: ['INVALID_LATEX'],
+      validationErrors: [
+        {
+          code: 'UNBALANCED_LATEX_BRACES',
+          severity: 'error',
+          message: 'Unbalanced braces inside math expression.',
+        },
+      ],
+    });
+
+    // Remains available for content manager edit & reviewer rejection
+    const edited = validateExtractedDraftReviewTransition({
+      draft: invalidLatexDraft,
+      action: 'edit',
+      actor: cm,
+      reviewNotes: 'Fixing LaTeX brace',
+    });
+    expect(edited.nextStatus).toBe('EDITED');
+
+    // Cannot be approved by reviewer while blocking error remains unresolved
+    expect(() =>
+      validateExtractedDraftReviewTransition({
+        draft: invalidLatexDraft,
+        action: 'approve',
+        actor: reviewer,
+      })
+    ).toThrow(InvalidAdminInputError);
+  });
 });

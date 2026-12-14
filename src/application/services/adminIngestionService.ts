@@ -21,6 +21,7 @@ import {
   type QuestionVersionRecord,
 } from '@/src/domain/admin';
 import {
+  assertNoBlockingExtractionErrors,
   classifySourceDocumentDuplicate,
   INGESTION_MAX_BATCH_PDF_BYTES,
   INGESTION_MAX_FILES_PER_BATCH,
@@ -489,6 +490,7 @@ export class AdminIngestionService {
     if (!draft) {
       throw new AdminNotFoundError(`Extracted draft "${draftId}" was not found.`);
     }
+    assertNoBlockingExtractionErrors(draft);
     const sourceDoc = await this.repo.findSourceDocumentById(draft.sourceDocumentId);
     if (!sourceDoc) {
       throw new AdminNotFoundError('Source document for draft was not found.');
