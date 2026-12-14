@@ -14,7 +14,7 @@ DO $$
 DECLARE
   v_sum_oid OID := 'public.get_student_unified_analytics_summary(uuid,text,int,uuid,text,timestamptz,timestamptz)'::regprocedure;
   v_hist_oid OID := 'public.list_student_unified_activity_history(uuid,text,int,uuid,text,timestamptz,timestamptz,timestamptz,text,uuid,int)'::regprocedure;
-  v_trend_oid OID := 'public.get_student_unified_subject_trends(uuid,text,int,timestamptz,timestamptz,int)'::regprocedure;
+  v_trend_oid OID := 'public.get_student_unified_subject_trends(uuid,text,int,text,timestamptz,timestamptz,int)'::regprocedure;
   v_proc RECORD;
   v_aissee_id UUID := 'a0000000-0000-0000-0000-000000000001';
   v_stu_a UUID := '77777777-7777-7777-7777-777777770211';
@@ -304,11 +304,116 @@ BEGIN
 
   -- 5. Verify subject trends include v_q1 mock item + practice items while excluding legacy aggregate-only v_att_leg
   SELECT COUNT(*)::INT INTO v_trend_cnt
-  FROM public.get_student_unified_subject_trends(v_stu_a, 'aissee', 6, NULL, NULL, 20)
+  FROM public.get_student_unified_subject_trends(v_stu_a, 'aissee', 6, 'ALL', NULL, NULL, 20)
   WHERE subject_id = v_subj_math_id::text;
   IF v_trend_cnt <> 3 THEN
     RAISE EXCEPTION 'Expected 3 subject trend points for Math (1 mock + 2 practice), got %', v_trend_cnt;
   END IF;
+
+  -- 5a. Regression: >12 mixed records (8 older mocks + 10 newer practice = 18 total on Math)
+  -- Under MOCK_ONLY with limit 12, MUST return all 8 mocks (not 2 truncated behind practice!)
+  DECLARE
+    v_stu_trend UUID := '77777777-7777-7777-7777-777777770215';
+    v_i INT;
+    v_loop_att UUID;
+    v_loop_ev UUID;
+    v_loop_sps UUID;
+    v_all_cnt INT;
+    v_mock_only_cnt INT;
+    v_prac_only_cnt INT;
+    v_u1 UUID := 'f0210000-0000-0000-0000-000000000901';
+    v_u2 UUID := 'f0210000-0000-0000-0000-000000000902';
+    v_u3 UUID := 'f0210000-0000-0000-0000-000000000903';
+    v_c_row RECORD;
+    v_collected UUID[] := ARRAY[]::UUID[];
+  BEGIN
+    INSERT INTO public.profiles (id, account_type, auth_provider, external_subject_id, display_name, target_class, account_status)
+    VALUES (v_stu_trend, 'student', 'local_pin', 'stu-021-trend', 'Student 021 Trend', 6, 'active')
+    ON CONFLICT (id) DO NOTHING;
+
+    FOR v_i IN 1..8 LOOP
+      v_loop_att := gen_random_uuid();
+      v_loop_ev := gen_random_uuid();
+      INSERT INTO public.user_attempts (id, user_id, paper_id, status, submission_reason, started_at, expires_at, submitted_at, evaluated_at, is_submitted, score, max_score)
+      VALUES (
+        v_loop_att, v_stu_trend, v_mock_id, 'EVALUATED', 'USER_SUBMITTED',
+        '2026-12-01T10:00:00Z'::timestamptz + make_interval(hours => v_i),
+        '2026-12-01T11:00:00Z'::timestamptz + make_interval(hours => v_i),
+        '2026-12-01T10:30:00Z'::timestamptz + make_interval(hours => v_i),
+        '2026-12-01T10:30:00Z'::timestamptz + make_interval(hours => v_i),
+        true, 3, 6
+      );
+      INSERT INTO public.attempt_evaluations (id, attempt_id, evaluation_revision, is_current, evaluation_reason, scoring_algorithm_version, total_score, raw_score, max_score, percentage, accuracy, correct_count, incorrect_count, unanswered_count, evaluated_at)
+      VALUES (v_loop_ev, v_loop_att, 1, true, 'INITIAL_SUBMISSION', 'v1', 3, 3, 6, 50, 50, 1, 1, 0, '2026-12-01T10:30:00Z'::timestamptz + make_interval(hours => v_i));
+      INSERT INTO public.attempt_evaluation_items (evaluation_id, question_id, question_version_id, answer_key_id, answer_key_revision, selected_option, is_correct, status, marks_awarded, max_marks)
+      VALUES (v_loop_ev, v_q1.question_id, v_q1.id, v_ak1_id, 1, 'A', true, 'correct', 3, 3);
+    END LOOP;
+
+    FOR v_i IN 1..10 LOOP
+      v_loop_sps := gen_random_uuid();
+      INSERT INTO public.student_practice_sessions (
+        id, user_id, exam_id, target_class, subject_id, status, submission_reason, question_count, duration_minutes,
+        started_at, expires_at, submitted_at, evaluated_at, active_session_token,
+        question_order, question_option_orders, responses, last_sync_version,
+        submit_idempotency_key, submit_request_hash,
+        total_score, raw_score, max_score, percentage, accuracy, correct_count, incorrect_count, unanswered_count
+      )
+      VALUES (
+        v_loop_sps, v_stu_trend, v_aissee_id, 6, v_subj_math_id, 'EVALUATED', 'USER_SUBMITTED', 1, 10,
+        '2026-12-10T10:00:00Z'::timestamptz + make_interval(hours => v_i),
+        '2026-12-10T10:20:00Z'::timestamptz + make_interval(hours => v_i),
+        '2026-12-10T10:05:00Z'::timestamptz + make_interval(hours => v_i),
+        '2026-12-10T10:05:00Z'::timestamptz + make_interval(hours => v_i),
+        'tok-tr-' || v_i,
+        jsonb_build_array(v_q1.question_id), jsonb_build_object(v_q1.question_id::text, '["A","B","C","D"]'::jsonb),
+        jsonb_build_object(v_q1.question_id::text, 'A'), 1, 'tr-k-' || v_i, 'tr-h-' || v_i,
+        3, 3, 3, 100, 100, 1, 0, 0
+      );
+      INSERT INTO public.student_practice_session_items (session_id, question_id, question_version_id, position, selected_option, answer_key_id, answer_key_revision, status, is_correct, marks_awarded, max_marks)
+      VALUES (v_loop_sps, v_q1.question_id, v_q1.id, 1, 'A', v_ak1_id, 1, 'correct', true, 3, 3);
+    END LOOP;
+
+    SELECT COUNT(*)::INT INTO v_all_cnt FROM public.get_student_unified_subject_trends(v_stu_trend, 'aissee', 6, 'ALL', NULL, NULL, 12) WHERE subject_id = v_subj_math_id::text;
+    SELECT COUNT(*)::INT INTO v_mock_only_cnt FROM public.get_student_unified_subject_trends(v_stu_trend, 'aissee', 6, 'MOCK_ONLY', NULL, NULL, 12) WHERE subject_id = v_subj_math_id::text;
+    SELECT COUNT(*)::INT INTO v_prac_only_cnt FROM public.get_student_unified_subject_trends(v_stu_trend, 'aissee', 6, 'PRACTICE_ONLY', NULL, NULL, 12) WHERE subject_id = v_subj_math_id::text;
+
+    IF v_all_cnt <> 12 OR v_mock_only_cnt <> 8 OR v_prac_only_cnt <> 10 THEN
+      RAISE EXCEPTION 'Source-filtered trend count mismatch (ALL=%, MOCK_ONLY=%, PRACTICE_ONLY=%)', v_all_cnt, v_mock_only_cnt, v_prac_only_cnt;
+    END IF;
+
+    -- 5b. Regression: same-millisecond, distinct-microsecond cursor pagination yields zero skips or duplicates
+    INSERT INTO public.student_practice_sessions (
+      id, user_id, exam_id, target_class, subject_id, status, submission_reason, question_count, duration_minutes,
+      started_at, expires_at, submitted_at, evaluated_at, active_session_token,
+      question_order, question_option_orders, responses, last_sync_version,
+      submit_idempotency_key, submit_request_hash,
+      total_score, raw_score, max_score, percentage, accuracy, correct_count, incorrect_count, unanswered_count
+    )
+    VALUES
+      (v_u1, v_stu_trend, v_aissee_id, 6, v_subj_math_id, 'EVALUATED', 'USER_SUBMITTED', 1, 10, '2026-12-13T19:00:00Z', '2026-12-13T19:10:00Z', '2026-12-13T19:00:00.123900Z', '2026-12-13T19:00:00.123900Z', 'tok-u1', jsonb_build_array(v_q1.question_id), jsonb_build_object(v_q1.question_id::text, '["A","B","C","D"]'::jsonb), '{}'::jsonb, 0, 'uk1', 'uh1', 0, 0, 3, 0, 0, 0, 0, 1),
+      (v_u2, v_stu_trend, v_aissee_id, 6, v_subj_math_id, 'EVALUATED', 'USER_SUBMITTED', 1, 10, '2026-12-13T19:00:00Z', '2026-12-13T19:10:00Z', '2026-12-13T19:00:00.123500Z', '2026-12-13T19:00:00.123500Z', 'tok-u2', jsonb_build_array(v_q1.question_id), jsonb_build_object(v_q1.question_id::text, '["A","B","C","D"]'::jsonb), '{}'::jsonb, 0, 'uk2', 'uh2', 0, 0, 3, 0, 0, 0, 0, 1),
+      (v_u3, v_stu_trend, v_aissee_id, 6, v_subj_math_id, 'EVALUATED', 'USER_SUBMITTED', 1, 10, '2026-12-13T19:00:00Z', '2026-12-13T19:10:00Z', '2026-12-13T19:00:00.123100Z', '2026-12-13T19:00:00.123100Z', 'tok-u3', jsonb_build_array(v_q1.question_id), jsonb_build_object(v_q1.question_id::text, '["A","B","C","D"]'::jsonb), '{}'::jsonb, 0, 'uk3', 'uh3', 0, 0, 3, 0, 0, 0, 0, 1);
+
+    INSERT INTO public.student_practice_session_items (session_id, question_id, question_version_id, position, selected_option, answer_key_id, answer_key_revision, status, is_correct, marks_awarded, max_marks)
+    VALUES
+      (v_u1, v_q1.question_id, v_q1.id, 1, NULL, v_ak1_id, 1, 'unanswered', false, 0, 3),
+      (v_u2, v_q1.question_id, v_q1.id, 1, NULL, v_ak1_id, 1, 'unanswered', false, 0, 3),
+      (v_u3, v_q1.question_id, v_q1.id, 1, NULL, v_ak1_id, 1, 'unanswered', false, 0, 3);
+
+    -- Page 1 (limit 1) -> v_u1 (.123900Z)
+    SELECT * INTO v_c_row FROM public.list_student_unified_activity_history(v_stu_trend, 'aissee', 6, v_subj_math_id, 'PRACTICE_ONLY', NULL, NULL, NULL, NULL, NULL, 1);
+    v_collected := array_append(v_collected, v_c_row.id);
+    -- Page 2 using exact microsecond evaluated_at from page 1 -> v_u2 (.123500Z)
+    SELECT * INTO v_c_row FROM public.list_student_unified_activity_history(v_stu_trend, 'aissee', 6, v_subj_math_id, 'PRACTICE_ONLY', NULL, NULL, v_c_row.evaluated_at, v_c_row.activity_kind, v_c_row.id, 1);
+    v_collected := array_append(v_collected, v_c_row.id);
+    -- Page 3 using exact microsecond evaluated_at from page 2 -> v_u3 (.123100Z)
+    SELECT * INTO v_c_row FROM public.list_student_unified_activity_history(v_stu_trend, 'aissee', 6, v_subj_math_id, 'PRACTICE_ONLY', NULL, NULL, v_c_row.evaluated_at, v_c_row.activity_kind, v_c_row.id, 1);
+    v_collected := array_append(v_collected, v_c_row.id);
+
+    IF v_collected <> ARRAY[v_u1, v_u2, v_u3] THEN
+      RAISE EXCEPTION 'Same-millisecond microsecond cursor pagination skipped or reordered rows: %', v_collected;
+    END IF;
+  END;
 
   -- 6. Verify Class 9 and Student B isolation
   SELECT COUNT(*)::INT INTO v_page1_cnt

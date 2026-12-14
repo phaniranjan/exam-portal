@@ -80,12 +80,48 @@ describe('Phase 3.3.4.1 UnifiedStudentAnalyticsService (TDD)', () => {
 
   it('encodes/decodes cursors strictly and validates filters, cross-class boundaries, and weighted KPIs', async () => {
     const validCursorObj: UnifiedAnalyticsCursor = {
-      evaluatedAt: '2026-12-13T18:00:00.000Z',
+      evaluatedAt: '2026-12-13T18:00:00.123456+00:00',
       activityKind: 'GENERATED_MOCK',
       id: '22222222-2222-4222-8222-222222222222',
     };
     const encoded = encodeUnifiedHistoryCursor(validCursorObj);
     expect(decodeUnifiedHistoryCursor(encoded)).toEqual(validCursorObj);
+    expect(decodeUnifiedHistoryCursor(encoded).evaluatedAt).toBe(
+      '2026-12-13T18:00:00.123456+00:00'
+    );
+
+    const zuluMicroCursor: UnifiedAnalyticsCursor = {
+      evaluatedAt: '2026-12-13T19:00:00.123789Z',
+      activityKind: 'SUBJECT_PRACTICE',
+      id: '22222222-2222-4222-8222-222222222222',
+    };
+    expect(
+      decodeUnifiedHistoryCursor(encodeUnifiedHistoryCursor(zuluMicroCursor)).evaluatedAt
+    ).toBe('2026-12-13T19:00:00.123789Z');
+
+    expect(() =>
+      decodeUnifiedHistoryCursor(
+        Buffer.from(
+          JSON.stringify({
+            evaluatedAt: '2026-02-30T10:00:00.123456Z',
+            activityKind: 'GENERATED_MOCK',
+            id: '22222222-2222-4222-8222-222222222222',
+          })
+        ).toString('base64url')
+      )
+    ).toThrow(InvalidUnifiedAnalyticsFilterError);
+
+    expect(() =>
+      decodeUnifiedHistoryCursor(
+        Buffer.from(
+          JSON.stringify({
+            evaluatedAt: '2026-12-13T10:00:00',
+            activityKind: 'GENERATED_MOCK',
+            id: '22222222-2222-4222-8222-222222222222',
+          })
+        ).toString('base64url')
+      )
+    ).toThrow(InvalidUnifiedAnalyticsFilterError);
 
     expect(() => decodeUnifiedHistoryCursor('not-valid-json!')).toThrow(
       InvalidUnifiedAnalyticsFilterError

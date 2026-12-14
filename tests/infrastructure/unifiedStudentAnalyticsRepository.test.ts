@@ -152,5 +152,33 @@ describe('Phase 3.3.4.1 SupabaseUnifiedStudentAnalyticsRepository (TDD)', () => 
     expect(out.hasMoreHistory).toBe(true);
     expect(out.summary.combinedCompletedCount).toBe(3);
     expect(rpcSpy).toHaveBeenCalledTimes(3);
+
+    // Passes activityKind directly into get_student_unified_subject_trends BEFORE SQL ranking
+    rpcSpy
+      .mockResolvedValueOnce({ data: {}, error: null })
+      .mockResolvedValueOnce({ data: [], error: null })
+      .mockResolvedValueOnce({ data: [], error: null });
+
+    await repo.getUnifiedAnalytics({
+      studentUserId: STUDENT_ID,
+      examSlug: 'aissee',
+      targetClass: 6,
+      subjectId: null,
+      activityKind: 'MOCK_ONLY',
+      fromDateIso: null,
+      toDateIso: null,
+      limit: 10,
+      cursor: null,
+    });
+
+    expect(rpcSpy).toHaveBeenLastCalledWith('get_student_unified_subject_trends', {
+      p_student_user_id: STUDENT_ID,
+      p_exam_slug: 'aissee',
+      p_target_class: 6,
+      p_activity_kind: 'MOCK_ONLY',
+      p_from: null,
+      p_to: null,
+      p_per_subject_limit: 12,
+    });
   });
 });

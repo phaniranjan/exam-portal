@@ -593,6 +593,7 @@ CREATE OR REPLACE FUNCTION public.get_student_unified_subject_trends(
   p_student_user_id UUID,
   p_exam_slug TEXT DEFAULT NULL,
   p_target_class INT DEFAULT NULL,
+  p_activity_kind TEXT DEFAULT 'ALL',
   p_from TIMESTAMPTZ DEFAULT NULL,
   p_to TIMESTAMPTZ DEFAULT NULL,
   p_per_subject_limit INT DEFAULT 12
@@ -621,6 +622,7 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_exam_slug TEXT;
+  v_activity_filter TEXT;
   v_per_limit INT;
 BEGIN
   IF p_student_user_id IS NULL THEN
@@ -634,6 +636,11 @@ BEGIN
   v_exam_slug := NULLIF(lower(btrim(p_exam_slug)), '');
   IF v_exam_slug IS NOT NULL AND v_exam_slug !~ '^[a-z0-9]+(?:-[a-z0-9]+)*$' THEN
     RAISE EXCEPTION 'Invalid examSlug filter' USING ERRCODE = 'P0400';
+  END IF;
+
+  v_activity_filter := upper(COALESCE(NULLIF(btrim(p_activity_kind), ''), 'ALL'));
+  IF v_activity_filter NOT IN ('ALL', 'MOCK_ONLY', 'PRACTICE_ONLY') THEN
+    RAISE EXCEPTION 'Invalid activityKind filter "%"', v_activity_filter USING ERRCODE = 'P0400';
   END IF;
 
   IF p_from IS NOT NULL AND p_to IS NOT NULL AND p_from > p_to THEN
@@ -669,7 +676,8 @@ BEGIN
     JOIN public.attempt_evaluations ae
       ON ae.attempt_id = ua.id
      AND ae.is_current = true
-    WHERE ua.user_id = p_student_user_id
+    WHERE v_activity_filter IN ('ALL', 'MOCK_ONLY')
+      AND ua.user_id = p_student_user_id
       AND (auth.uid() IS NULL OR ua.user_id = auth.uid())
       AND ua.status = 'EVALUATED'
       AND (v_exam_slug IS NULL OR LOWER(e.slug) = v_exam_slug)
@@ -815,7 +823,8 @@ BEGIN
     FROM public.student_practice_sessions sps
     JOIN public.subjects s ON s.id = sps.subject_id
     LEFT JOIN public.exams e ON e.id = sps.exam_id
-    WHERE sps.user_id = p_student_user_id
+    WHERE v_activity_filter IN ('ALL', 'PRACTICE_ONLY')
+      AND sps.user_id = p_student_user_id
       AND (auth.uid() IS NULL OR sps.user_id = auth.uid())
       AND sps.status = 'EVALUATED'
       AND (v_exam_slug IS NULL OR LOWER(e.slug) = v_exam_slug)
@@ -859,9 +868,9 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.get_student_unified_subject_trends(UUID, TEXT, INT, TIMESTAMPTZ, TIMESTAMPTZ, INT)
+REVOKE ALL ON FUNCTION public.get_student_unified_subject_trends(UUID, TEXT, INT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, INT)
   FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.get_student_unified_subject_trends(UUID, TEXT, INT, TIMESTAMPTZ, TIMESTAMPTZ, INT)
+GRANT EXECUTE ON FUNCTION public.get_student_unified_subject_trends(UUID, TEXT, INT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, INT)
   TO service_role;
 
 COMMIT;

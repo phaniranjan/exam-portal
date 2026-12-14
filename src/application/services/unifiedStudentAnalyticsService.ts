@@ -165,6 +165,37 @@ export function classifySubjectTrend(chronologicalPercentages: readonly number[]
   };
 }
 
+const ISO_TIMESTAMPTZ_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2})(?::?(\d{2}))?)$/i;
+
+function isValidIsoTimestamptzString(raw: string): boolean {
+  const m = raw.match(ISO_TIMESTAMPTZ_REGEX);
+  if (!m) return false;
+
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+
+  if (month < 1 || month > 12) return false;
+  const maxDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (day < 1 || day > maxDay) return false;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+    return false;
+  }
+
+  if (m[8] && m[8].toUpperCase() !== 'Z') {
+    const offHour = Number(m[10] ?? 0);
+    const offMin = Number(m[11] ?? 0);
+    if (offHour > 23 || offMin > 59) return false;
+  }
+
+  const normalizedForParse = raw.replace(' ', 'T');
+  return Number.isFinite(Date.parse(normalizedForParse));
+}
+
 export function encodeUnifiedHistoryCursor(cursor: UnifiedAnalyticsCursor): string {
   return Buffer.from(
     JSON.stringify({
@@ -199,8 +230,7 @@ export function decodeUnifiedHistoryCursor(rawCursor: string): UnifiedAnalyticsC
   const activityKind = typeof obj.activityKind === 'string' ? obj.activityKind.trim() : '';
   const id = typeof obj.id === 'string' ? obj.id.trim() : '';
 
-  const parsedTs = Date.parse(evaluatedAt);
-  if (!evaluatedAt || !Number.isFinite(parsedTs)) {
+  if (!evaluatedAt || !isValidIsoTimestamptzString(evaluatedAt)) {
     throw new InvalidUnifiedAnalyticsFilterError('Pagination cursor contains invalid timestamp.');
   }
   if (!ALLOWED_ACTIVITY_KINDS.has(activityKind as UnifiedActivityKind)) {
@@ -210,8 +240,9 @@ export function decodeUnifiedHistoryCursor(rawCursor: string): UnifiedAnalyticsC
     throw new InvalidUnifiedAnalyticsFilterError('Pagination cursor contains invalid ID.');
   }
 
+  // Preserve original PostgreSQL sub-millisecond timestamp string verbatim
   return {
-    evaluatedAt: new Date(parsedTs).toISOString(),
+    evaluatedAt,
     activityKind: activityKind as UnifiedActivityKind,
     id,
   };

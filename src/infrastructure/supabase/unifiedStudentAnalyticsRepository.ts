@@ -142,6 +142,7 @@ export class SupabaseUnifiedStudentAnalyticsRepository
           p_student_user_id: this.normalizedActorUserId,
           p_exam_slug: query.examSlug,
           p_target_class: query.targetClass,
+          p_activity_kind: query.activityKind,
           p_from: query.fromDateIso,
           p_to: query.toDateIso,
           p_per_subject_limit: 12,

@@ -6,7 +6,7 @@ BEGIN;
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '30s';
 
-DROP FUNCTION IF EXISTS public.get_student_unified_subject_trends(UUID, TEXT, INT, TIMESTAMPTZ, TIMESTAMPTZ, INT);
+DROP FUNCTION IF EXISTS public.get_student_unified_subject_trends(UUID, TEXT, INT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, INT);
 DROP FUNCTION IF EXISTS public.list_student_unified_activity_history(UUID, TEXT, INT, UUID, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, TIMESTAMPTZ, TEXT, UUID, INT);
 DROP FUNCTION IF EXISTS public.get_student_unified_analytics_summary(UUID, TEXT, INT, UUID, TEXT, TIMESTAMPTZ, TIMESTAMPTZ);
 
