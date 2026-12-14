@@ -1,0 +1,82 @@
+{
+  "environment": "staging",
+  "resources": [
+    {
+      "resourceName": "exam-portal-web-staging",
+      "category": "compute_web",
+      "provider": "Google Cloud Run",
+      "region": "asia-south1",
+      "purpose": "Stateless Next.js App Router SSR + API-first backend (port 3000)",
+      "owner": "Pending account owner assignment (OD-ARCH-01)",
+      "estimatedMonthlyCostUsd": "4.00-10.00",
+      "status": "BLOCKED",
+      "cleanupProcedure": "gcloud run services delete exam-portal-web-staging --region=asia-south1 --project=<PROJECT_ID> --quiet"
+    },
+    {
+      "resourceName": "exam-portal-ingestion-staging",
+      "category": "compute_worker",
+      "provider": "Google Cloud Run (IAM-restricted)",
+      "region": "asia-south1",
+      "purpose": "Asynchronous Python PDF/Gemini ingestion worker + :8081 health probes",
+      "owner": "Pending account owner assignment (OD-ARCH-01)",
+      "estimatedMonthlyCostUsd": "3.00-8.00",
+      "status": "BLOCKED",
+      "cleanupProcedure": "gcloud run services delete exam-portal-ingestion-staging --region=asia-south1 --project=<PROJECT_ID> --quiet"
+    },
+    {
+      "resourceName": "exam-portal-staging",
+      "category": "container_registry",
+      "provider": "Google Artifact Registry",
+      "region": "asia-south1",
+      "purpose": "Immutable commit-SHA OCI image storage for web and worker containers",
+      "owner": "Pending account owner assignment (OD-ARCH-01)",
+      "estimatedMonthlyCostUsd": "0.50-2.00",
+      "status": "BLOCKED",
+      "cleanupProcedure": "gcloud artifacts repositories delete exam-portal-staging --location=asia-south1 --project=<PROJECT_ID> --quiet"
+    },
+    {
+      "resourceName": "staging-secrets-and-wif",
+      "category": "iam_and_secrets",
+      "provider": "Google Secret Manager & IAM WIF",
+      "region": "asia-south1",
+      "purpose": "Keyless GitHub Actions staging WIF pool, runtime/deployer service accounts, and pinned secret versions",
+      "owner": "Pending account owner assignment (OD-ARCH-01)",
+      "estimatedMonthlyCostUsd": "0.50-1.00",
+      "status": "BLOCKED",
+      "cleanupProcedure": "Delete secret-manager secrets staging-* and gcloud iam workload-identity-pools delete github-staging-pool --location=global"
+    },
+    {
+      "resourceName": "exam-portal-staging-db",
+      "category": "managed_postgres",
+      "provider": "Supabase Pro + Supavisor",
+      "region": "ap-south-1",
+      "purpose": "Managed PostgreSQL 16 with RLS, Auth, Supavisor pooling, and PITR add-on verification",
+      "owner": "Pending account owner assignment (OD-ARCH-01)",
+      "estimatedMonthlyCostUsd": "25.00-125.00",
+      "status": "NOT_APPROVED",
+      "cleanupProcedure": "Delete staging project via Supabase Dashboard or Management API after exporting anonymous test logs"
+    },
+    {
+      "resourceName": "exam-source-pdfs & exam-ingestion-artifacts",
+      "category": "private_object_storage",
+      "provider": "Supabase Storage",
+      "region": "ap-south-1",
+      "purpose": "Private source PDF uploads and cropped question diagram artifacts",
+      "owner": "Pending account owner assignment (OD-ARCH-01)",
+      "estimatedMonthlyCostUsd": "included-or-1.00",
+      "status": "BLOCKED",
+      "cleanupProcedure": "Empty and delete private buckets inside staging Supabase project before project deletion"
+    },
+    {
+      "resourceName": "staging-observability-sink",
+      "category": "telemetry_and_alerts",
+      "provider": "External Webhook / Grafana Cloud / Cloud Monitoring",
+      "region": "asia-south1",
+      "purpose": "Redacted operational alerts and readiness checks",
+      "owner": "Pending account owner assignment (OD-OPS-01)",
+      "estimatedMonthlyCostUsd": "0.00-15.00",
+      "status": "BLOCKED",
+      "cleanupProcedure": "Delete alert webhook token and sink endpoint integration"
+    }
+  ]
+}
