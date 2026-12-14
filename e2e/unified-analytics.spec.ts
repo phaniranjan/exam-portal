@@ -459,4 +459,192 @@ test.describe('Phase 3.3.4.3 Unified Analytics UI E2E & Accessibility', () => {
     const expiredAxe = await new AxeBuilder({ page }).analyze();
     expect(expiredAxe.violations).toEqual([]);
   });
+
+  test('ignores delayed out-of-order filter responses, invalidates stale cursors, and paginates with the latest filter cursor', async ({
+    page,
+  }) => {
+    const requestedUrls: string[] = [];
+    const delayedMockGate: { resolve: (() => void) | null } = { resolve: null };
+    const delayedMockPromise = new Promise<void>((resolve) => {
+      delayedMockGate.resolve = resolve;
+    });
+
+    await page.route('**/api/student/analytics/unified**', async (route) => {
+      const reqUrl = new URL(route.request().url());
+      requestedUrls.push(reqUrl.pathname + reqUrl.search);
+
+      const activityKind = reqUrl.searchParams.get('activityKind') ?? 'ALL';
+      const cursor = reqUrl.searchParams.get('cursor');
+
+      if (activityKind === 'MOCK_ONLY' && !cursor) {
+        await delayedMockPromise;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          headers: { 'Cache-Control': 'no-store' },
+          body: JSON.stringify({
+            ...PAGE_1_PAYLOAD,
+            filters: { ...PAGE_1_PAYLOAD.filters, activityKind: 'MOCK_ONLY' },
+            summary: { ...PAGE_1_PAYLOAD.summary, averageScorePercentage: 68 },
+            history: {
+              items: PAGE_1_PAYLOAD.history.items.filter(
+                (i) => i.activityKind !== 'SUBJECT_PRACTICE'
+              ),
+              nextCursor: 'cursor-mock-2',
+              hasMore: true,
+            },
+          }),
+        });
+        return;
+      }
+
+      if (activityKind === 'PRACTICE_ONLY' && cursor === 'cursor-practice-2') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          headers: { 'Cache-Control': 'no-store' },
+          body: JSON.stringify({
+            ...PAGE_1_PAYLOAD,
+            filters: { ...PAGE_1_PAYLOAD.filters, activityKind: 'PRACTICE_ONLY' },
+            history: {
+              items: [
+                {
+                  ...PAGE_1_PAYLOAD.history.items[0]!,
+                  id: 'prac-page2-older',
+                  title: 'Older Practice Page 2 Item',
+                  detailHref: '/practice/session/prac-page2-older',
+                },
+              ],
+              nextCursor: null,
+              hasMore: false,
+            },
+          }),
+        });
+        return;
+      }
+
+      if (activityKind === 'PRACTICE_ONLY') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          headers: { 'Cache-Control': 'no-store' },
+          body: JSON.stringify({
+            ...PAGE_1_PAYLOAD,
+            filters: { ...PAGE_1_PAYLOAD.filters, activityKind: 'PRACTICE_ONLY' },
+            summary: { ...PAGE_1_PAYLOAD.summary, averageScorePercentage: 84 },
+            history: {
+              items: [PAGE_1_PAYLOAD.history.items[0]!],
+              nextCursor: 'cursor-practice-2',
+              hasMore: true,
+            },
+          }),
+        });
+        return;
+      }
+
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { 'Cache-Control': 'no-store' },
+        body: JSON.stringify(PAGE_1_PAYLOAD),
+      });
+    });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/analytics');
+
+    const tryAgainButton = page.getByRole('button', { name: /Try Again/i });
+    await tryAgainButton.waitFor({ state: 'visible', timeout: 5000 }).catch(() => null);
+    if (await tryAgainButton.isVisible()) {
+      await tryAgainButton.click();
+    }
+
+    await expect(page.getByRole('button', { name: 'Load Older Activities' })).toBeVisible();
+
+    // Start slow Mocks & Papers request, then immediately switch to Subject Practice
+    await page.getByRole('button', { name: 'Mocks & Papers', exact: true }).click();
+    // Existing ALL cursor must be invalidated immediately while filter request is in flight
+    await expect(page.getByRole('button', { name: 'Load Older Activities' })).toHaveCount(0);
+
+    await Promise.all([
+      page.waitForResponse((res) => res.url().includes('activityKind=PRACTICE_ONLY')),
+      page.getByRole('button', { name: 'Subject Practice', exact: true }).click(),
+    ]);
+
+    // Release delayed Mocks & Papers response AFTER Subject Practice already completed
+    delayedMockGate.resolve?.();
+
+    await expect(
+      page.getByRole('heading', { name: 'Mathematics Practice Session' })
+    ).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'AISSEE Class 6 Full Mock 3' })).toHaveCount(0);
+    await expect(page.getByText('84%', { exact: true }).first()).toBeVisible();
+
+    // Pagination must use PRACTICE_ONLY cursor, never MOCK_ONLY or stale ALL cursor
+    await Promise.all([
+      page.waitForResponse((res) => res.url().includes('cursor=cursor-practice-2')),
+      page.getByRole('button', { name: 'Load Older Activities' }).click(),
+    ]);
+    await expect(page.getByRole('heading', { name: 'Older Practice Page 2 Item' })).toBeVisible();
+    expect(requestedUrls.some((u) => u.includes('activityKind=PRACTICE_ONLY&limit=20&cursor=cursor-practice-2'))).toBe(true);
+    expect(requestedUrls.some((u) => u.includes('cursor=cursor-mock-2'))).toBe(false);
+  });
+
+  test('clears stale analytics on failed filter change while preserving Page 1 on failed pagination', async ({
+    page,
+  }) => {
+    let failNextRequest = false;
+
+    await page.route('**/api/student/analytics/unified**', async (route) => {
+      if (failNextRequest) {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Upstream analytics query failed.' }),
+        });
+        return;
+      }
+
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { 'Cache-Control': 'no-store' },
+        body: JSON.stringify(PAGE_1_PAYLOAD),
+      });
+    });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/analytics');
+
+    const tryAgainButton = page.getByRole('button', { name: /Try Again/i });
+    await tryAgainButton.waitFor({ state: 'visible', timeout: 5000 }).catch(() => null);
+    if (await tryAgainButton.isVisible()) {
+      await tryAgainButton.click();
+    }
+
+    await expect(page.getByText('71.4%', { exact: true })).toBeVisible();
+
+    // 1. Pagination failure retains valid current-page data with inline retry banner
+    failNextRequest = true;
+    await page.getByRole('button', { name: 'Load Older Activities' }).click();
+    await expect(page.getByText('Upstream analytics query failed.')).toBeVisible();
+    await expect(page.getByText('71.4%', { exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'AISSEE Class 6 Full Mock 3' })).toBeVisible();
+
+    // 2. Filter failure clears stale ALL KPIs/timeline completely instead of presenting stale numbers under new filters
+    await page.getByRole('button', { name: 'Subject Practice', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Analytics Unavailable' })).toBeVisible();
+    await expect(page.getByText('Upstream analytics query failed.')).toBeVisible();
+    await expect(page.getByText('71.4%', { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'AISSEE Class 6 Full Mock 3' })).toHaveCount(0);
+
+    const errorAxe = await new AxeBuilder({ page }).analyze();
+    expect(errorAxe.violations).toEqual([]);
+
+    // 3. Reset Filters recovers cleanly back to populated All Activities view
+    failNextRequest = false;
+    await page.getByRole('button', { name: 'Reset Filters' }).click();
+    await expect(page.getByText('71.4%', { exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'AISSEE Class 6 Full Mock 3' })).toBeVisible();
+  });
 });

@@ -20,10 +20,15 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
+import {
+  beginUnifiedFilterTransition,
+  canStartUnifiedPagination,
+  resolveUnifiedFailureTransition,
+  resolveUnifiedSuccessTransition,
+} from '@/lib/unifiedAnalyticsClientState';
 import { sanitizeUnifiedDetailHref } from '@/lib/unifiedAnalyticsNavigation';
 import { formatDurationTimer, formatTargetClassLabel } from '@/lib/utils';
 import type {
-  UnifiedActivityHistoryItemDto,
   UnifiedActivityKind,
   UnifiedActivitySourceFilter,
   UnifiedProvenanceStatus,
@@ -195,6 +200,7 @@ export default function StudentUnifiedAnalyticsClient({
   const [isSigningOut, setIsSigningOut] = useState(false);
 
   const requestSeqRef = useRef(0);
+  const activeRequestSeqRef = useRef<number | null>(null);
 
   const mergeKnownSubjects = useCallback(
     (payload: UnifiedStudentAnalyticsResponseDto) => {
@@ -215,6 +221,7 @@ export default function StudentUnifiedAnalyticsClient({
   const fetchAnalytics = useCallback(
     async (nextFilters: UnifiedQueryFilters, appendCursor?: string | null) => {
       const reqId = ++requestSeqRef.current;
+      activeRequestSeqRef.current = reqId;
       const isPagination = Boolean(appendCursor);
       if (isPagination) {
         setIsLoadingMore(true);
@@ -259,6 +266,15 @@ export default function StudentUnifiedAnalyticsClient({
           } catch {
             // preserve default fallback
           }
+          setAnalytics(
+            (prev) =>
+              resolveUnifiedFailureTransition({
+                currentAnalytics: prev,
+                isPagination,
+                requestSeq: reqId,
+                latestSeq: requestSeqRef.current,
+              }).analytics
+          );
           setErrorState({
             kind: 'unavailable',
             message: errMsg,
@@ -271,33 +287,27 @@ export default function StudentUnifiedAnalyticsClient({
 
         mergeKnownSubjects(payload);
 
-        if (isPagination) {
-          setAnalytics((prev) => {
-            if (!prev) return payload;
-            const seen = new Set(prev.history.items.map((row) => `${row.activityKind}:${row.id}`));
-            const appended: UnifiedActivityHistoryItemDto[] = [...prev.history.items];
-            for (const row of payload.history.items) {
-              const key = `${row.activityKind}:${row.id}`;
-              if (!seen.has(key)) {
-                seen.add(key);
-                appended.push(row);
-              }
-            }
-            return {
-              ...prev,
-              serverTime: payload.serverTime,
-              history: {
-                items: appended,
-                nextCursor: payload.history.nextCursor,
-                hasMore: payload.history.hasMore,
-              },
-            };
-          });
-        } else {
-          setAnalytics(payload);
-        }
+        setAnalytics(
+          (prev) =>
+            resolveUnifiedSuccessTransition({
+              currentAnalytics: prev,
+              incomingPayload: payload,
+              isPagination,
+              requestSeq: reqId,
+              latestSeq: requestSeqRef.current,
+            }).analytics
+        );
       } catch {
         if (reqId !== requestSeqRef.current) return;
+        setAnalytics(
+          (prev) =>
+            resolveUnifiedFailureTransition({
+              currentAnalytics: prev,
+              isPagination,
+              requestSeq: reqId,
+              latestSeq: requestSeqRef.current,
+            }).analytics
+        );
         setErrorState({
           kind: 'network',
           message:
@@ -305,6 +315,7 @@ export default function StudentUnifiedAnalyticsClient({
         });
       } finally {
         if (reqId === requestSeqRef.current) {
+          activeRequestSeqRef.current = null;
           setIsLoading(false);
           setIsLoadingMore(false);
         }
@@ -319,6 +330,7 @@ export default function StudentUnifiedAnalyticsClient({
       ...partial,
     };
     setFilters(nextFilters);
+    setAnalytics((prev) => beginUnifiedFilterTransition(prev));
     void fetchAnalytics(nextFilters, null);
   };
 
@@ -331,12 +343,22 @@ export default function StudentUnifiedAnalyticsClient({
       toDate: '',
     };
     setFilters(clean);
+    setAnalytics((prev) => beginUnifiedFilterTransition(prev));
     void fetchAnalytics(clean, null);
   };
 
   const handleLoadMore = () => {
     const nextCursor = analytics?.history.nextCursor;
-    if (!nextCursor || isLoadingMore) return;
+    if (
+      !canStartUnifiedPagination({
+        nextCursor,
+        isLoading,
+        isLoadingMore,
+        hasActiveInFlightRequest: activeRequestSeqRef.current !== null,
+      })
+    ) {
+      return;
+    }
     void fetchAnalytics(filters, nextCursor);
   };
 
@@ -418,15 +440,27 @@ export default function StudentUnifiedAnalyticsClient({
                   Sign In Again
                 </Link>
               ) : !isAuthPaused ? (
-                <button
-                  type="button"
-                  onClick={() => void fetchAnalytics(filters, null)}
-                  disabled={isLoading}
-                  className="inline-flex items-center justify-center space-x-2 px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold transition-colors"
-                >
-                  <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
-                  <span>{isLoading ? 'Checking...' : 'Try Again'}</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void fetchAnalytics(filters, null)}
+                    disabled={isLoading}
+                    className="inline-flex items-center justify-center space-x-2 px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold transition-colors"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
+                    <span>{isLoading ? 'Checking...' : 'Try Again'}</span>
+                  </button>
+                  {hasActiveFilters && (
+                    <button
+                      type="button"
+                      onClick={handleResetFilters}
+                      disabled={isLoading}
+                      className="inline-flex items-center justify-center px-5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60 text-sm font-semibold transition-colors"
+                    >
+                      Reset Filters
+                    </button>
+                  )}
+                </>
               ) : null}
 
               <Link
@@ -990,7 +1024,7 @@ export default function StudentUnifiedAnalyticsClient({
               <button
                 type="button"
                 onClick={handleLoadMore}
-                disabled={isLoadingMore}
+                disabled={isLoading || isLoadingMore}
                 className="inline-flex items-center space-x-2 px-5 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-white text-white dark:text-slate-900 text-sm font-semibold transition-colors disabled:opacity-60"
               >
                 <RefreshCw className={`w-4 h-4 ${isLoadingMore ? 'animate-spin' : ''}`} />

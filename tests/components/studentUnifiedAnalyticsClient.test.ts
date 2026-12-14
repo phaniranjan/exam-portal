@@ -381,4 +381,114 @@ describe('Phase 3.3.4.3 StudentUnifiedAnalyticsClient UI rendering (TDD)', () =>
     expect(unavailableHtml).toContain('Analytics Unavailable');
     expect(unavailableHtml).toContain('Try Again');
   });
+
+  it('invalidates cursor immediately on filter changes, blocks pagination during filter loads, ignores delayed out-of-order responses, and clears stale analytics on filter failure (TDD)', async () => {
+    const {
+      beginUnifiedFilterTransition,
+      canStartUnifiedPagination,
+      resolveUnifiedSuccessTransition,
+      resolveUnifiedFailureTransition,
+    } = await import('@/lib/unifiedAnalyticsClientState');
+
+    const page1All = createPopulatedUnifiedPayload();
+    const practicePage1: UnifiedStudentAnalyticsResponseDto = {
+      ...page1All,
+      filters: { ...page1All.filters, activityKind: 'PRACTICE_ONLY' },
+      summary: {
+        ...page1All.summary,
+        averageScorePercentage: 84,
+      },
+      history: {
+        items: [page1All.history.items[0]!],
+        nextCursor: 'cursor-practice-2',
+        hasMore: true,
+      },
+    };
+    const mockPage1: UnifiedStudentAnalyticsResponseDto = {
+      ...page1All,
+      filters: { ...page1All.filters, activityKind: 'MOCK_ONLY' },
+      summary: {
+        ...page1All.summary,
+        averageScorePercentage: 68,
+      },
+      history: {
+        items: [page1All.history.items[1]!],
+        nextCursor: 'cursor-mock-2',
+        hasMore: true,
+      },
+    };
+
+    // 1. Filter change immediately invalidates existing cursor and blocks pagination while in flight
+    const afterFilterStart = beginUnifiedFilterTransition(page1All);
+    expect(afterFilterStart?.history.nextCursor).toBeNull();
+    expect(afterFilterStart?.history.hasMore).toBe(false);
+    expect(
+      canStartUnifiedPagination({
+        nextCursor: page1All.history.nextCursor,
+        isLoading: true,
+        isLoadingMore: false,
+        hasActiveInFlightRequest: true,
+      })
+    ).toBe(false);
+    expect(
+      canStartUnifiedPagination({
+        nextCursor: 'cursor-practice-2',
+        isLoading: false,
+        isLoadingMore: false,
+        hasActiveInFlightRequest: true,
+      })
+    ).toBe(false);
+    expect(
+      canStartUnifiedPagination({
+        nextCursor: 'cursor-practice-2',
+        isLoading: false,
+        isLoadingMore: false,
+        hasActiveInFlightRequest: false,
+      })
+    ).toBe(true);
+
+    // 2. Rapid filter switch (req 1 = MOCK_ONLY delayed, req 2 = PRACTICE_ONLY completes first):
+    // req 2 wins, late req 1 is ignored, and cursor belongs strictly to PRACTICE_ONLY.
+    const afterReq2 = resolveUnifiedSuccessTransition({
+      currentAnalytics: afterFilterStart,
+      incomingPayload: practicePage1,
+      isPagination: false,
+      requestSeq: 2,
+      latestSeq: 2,
+    });
+    expect(afterReq2.applied).toBe(true);
+    expect(afterReq2.analytics?.filters.activityKind).toBe('PRACTICE_ONLY');
+    expect(afterReq2.analytics?.history.nextCursor).toBe('cursor-practice-2');
+
+    const afterLateReq1 = resolveUnifiedSuccessTransition({
+      currentAnalytics: afterReq2.analytics,
+      incomingPayload: mockPage1,
+      isPagination: false,
+      requestSeq: 1,
+      latestSeq: 2,
+    });
+    expect(afterLateReq1.applied).toBe(false);
+    expect(afterLateReq1.analytics?.filters.activityKind).toBe('PRACTICE_ONLY');
+    expect(afterLateReq1.analytics?.history.nextCursor).toBe('cursor-practice-2');
+
+    // 3. Failed filter request clears stale analytics so old KPIs/timeline are not shown as filtered results
+    const afterFilterFailure = resolveUnifiedFailureTransition({
+      currentAnalytics: afterReq2.analytics,
+      isPagination: false,
+      requestSeq: 3,
+      latestSeq: 3,
+    });
+    expect(afterFilterFailure.applied).toBe(true);
+    expect(afterFilterFailure.analytics).toBeNull();
+
+    // 4. Failed pagination preserves already-loaded valid page results for the active filters
+    const afterPaginationFailure = resolveUnifiedFailureTransition({
+      currentAnalytics: afterReq2.analytics,
+      isPagination: true,
+      requestSeq: 4,
+      latestSeq: 4,
+    });
+    expect(afterPaginationFailure.applied).toBe(true);
+    expect(afterPaginationFailure.analytics).toEqual(afterReq2.analytics);
+  });
 });
