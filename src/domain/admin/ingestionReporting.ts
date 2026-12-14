@@ -389,13 +389,36 @@ export function deduplicateCombinedIngestionAuditEvents(
   });
 }
 
-function escapeCsvCell(value: unknown): string {
+function isLeadingWhitespaceOrControlChar(code: number): boolean {
+  if (code <= 0x20 || code === 0x7f) return true;
+  return /\s/.test(String.fromCharCode(code));
+}
+
+export function escapeCsvCell(value: unknown): string {
   if (value === null || value === undefined) return '';
-  let str = String(value);
-  if (/^[=+\-@\t\r]/.test(str) && !/^-\d+(\.\d+)?$/.test(str)) {
-    str = `'${str}`;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : '';
   }
-  if (/[",\n\r]/.test(str)) {
+  let str = String(value);
+  if (!/^-\d+(?:\.\d+)?$/.test(str) && str.length > 0) {
+    let idx = 0;
+    while (idx < str.length && isLeadingWhitespaceOrControlChar(str.charCodeAt(idx))) {
+      idx += 1;
+    }
+    const firstNonWs = str[idx];
+    const firstCode = str.charCodeAt(0);
+    const startsWithControl = firstCode < 0x20 || firstCode === 0x7f;
+    if (
+      startsWithControl ||
+      firstNonWs === '=' ||
+      firstNonWs === '+' ||
+      firstNonWs === '-' ||
+      firstNonWs === '@'
+    ) {
+      str = `'${str}`;
+    }
+  }
+  if (/[",\t\n\r]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
   return str;

@@ -683,5 +683,9 @@ describe('SupabaseAdminRepository RBAC & atomic RPC boundary (TDD)', () => {
     const events = await repo.listAuditEvents({ limit: 10 });
     expect(events).toHaveLength(1);
     expect(events[0]?.eventId).toBe('crh:ev-1');
+
+    await repo.listAuditEvents({ limit: 101 });
+    expect(rpcCalls.at(-1)?.fn).toBe('admin_list_ingestion_audit_events');
+    expect(rpcCalls.at(-1)?.params.p_limit).toBe(101);
   });
 });

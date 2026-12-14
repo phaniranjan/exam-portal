@@ -1248,7 +1248,7 @@ SECURITY INVOKER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
-  v_limit INT := LEAST(GREATEST(COALESCE(p_limit, 50), 1), 100);
+  v_limit INT := LEAST(GREATEST(COALESCE(p_limit, 50), 1), 101);
   v_action TEXT := NULLIF(upper(btrim(COALESCE(p_action, ''))), '');
 BEGIN
   IF p_target_class IS NOT NULL AND p_target_class NOT IN (6, 9) THEN

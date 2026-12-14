@@ -635,4 +635,112 @@ describe('Phase 3.0 PDF Ingestion Domain (TDD)', () => {
     ]);
     expect(combined.map((e) => e.eventId)).toEqual(['crh:ev-app', 'aal:op-1']);
   });
+
+  it('hardens CSV formula-injection neutralization against leading whitespace and control characters while preserving negative numbers and quoting', async () => {
+    const reporting = await import('@/src/domain/admin/ingestionReporting');
+    const escapeCell = (reporting as Record<string, unknown>).escapeCsvCell as (
+      v: unknown
+    ) => string;
+    expect(typeof escapeCell).toBe('function');
+
+    // Direct formula prefixes
+    expect(escapeCell('=SUM(1,2)')).toBe('"\'=SUM(1,2)"');
+    expect(escapeCell("+cmd|'/C calc'!A0")).toBe("'+cmd|'/C calc'!A0");
+    expect(escapeCell('-2+3')).toBe("'-2+3");
+    expect(escapeCell('@SUM(A1:A2)')).toBe("'@SUM(A1:A2)");
+
+    // Whitespace & control-character bypass vectors
+    expect(escapeCell('   =SUM(1,2)')).toBe('"\'   =SUM(1,2)"');
+    expect(escapeCell(' +1+1')).toBe("' +1+1");
+    expect(escapeCell(' -cmd')).toBe("' -cmd");
+    expect(escapeCell('  @cmd')).toBe("'  @cmd");
+    expect(escapeCell('\t=HYPERLINK("http://evil")')).toBe('"\'\t=HYPERLINK(""http://evil"")"');
+    expect(escapeCell('\r=1+1')).toBe('"\'\r=1+1"');
+    expect(escapeCell('\n=1+1')).toBe('"\'\n=1+1"');
+    expect(escapeCell('\r\n-cmd')).toBe('"\'\r\n-cmd"');
+    expect(escapeCell('\u0000=1+1')).toBe("'\u0000=1+1");
+    expect(escapeCell('\u00a0=1+1')).toBe("'\u00a0=1+1");
+
+    // Legitimate negative numbers preserved verbatim without leading apostrophe
+    expect(escapeCell(-42)).toBe('-42');
+    expect(escapeCell(-3.14)).toBe('-3.14');
+    expect(escapeCell('-42')).toBe('-42');
+    expect(escapeCell('-0.75')).toBe('-0.75');
+
+    // RFC 4180 quoting and embedded newlines preserved cleanly
+    expect(escapeCell('Math, "Part A"\nLine 2')).toBe('"Math, ""Part A""\nLine 2"');
+
+    // User-controlled batch labels and filenames in full CSV output are neutralized
+    const csv = reporting.formatIngestionQualityReportCsv({
+      scope: 'document',
+      generatedAtIso: '2026-12-14T06:30:00.000Z',
+      summary: {
+        lineageStrategy: 'CHECKSUM_EXAM_CLASS_YEAR',
+        lineageLimitationNote: 'note',
+        totalSourceDocuments: 1,
+        deduplicatedDocumentCount: 1,
+        supersededReprocessCount: 0,
+        totalPagesProcessed: 1,
+        totalExtractedQuestions: 1,
+        questionsPerPage: 1,
+        pagesWithZeroQuestionsCount: 0,
+        blockingErrorCount: 0,
+        draftsWithBlockingErrorsCount: 0,
+        advisoryWarningCount: 0,
+        flagCounts: {},
+        validationCodeCounts: {},
+        pdfKindDistribution: { DIGITAL: 1, SCANNED: 0, MIXED: 0, UNKNOWN: 0 },
+        lowLegibilityPageCount: 0,
+        lowLegibilityQuestionCount: 0,
+        diagramReviewRequiredCount: 0,
+        unknownTaxonomyCount: 0,
+        withSuggestedAnswerCount: 1,
+        missingAnswerKeyCount: 0,
+        humanVerifiedAnswerKeyCount: 0,
+        aiSuggestedAnswerEligibleCount: 1,
+        answerKeyMismatchCount: 0,
+        unresolvedAnswerKeyReviewCount: 1,
+        duplicateMetricsStatus: 'CANDIDATES_ONLY',
+        duplicateMetricsLimitationNote: 'note',
+        nearDuplicateCandidateCount: 0,
+        confirmedDuplicateCount: null,
+        falsePositiveDuplicateCount: null,
+        duplicateRate: null,
+        pendingCount: 1,
+        editedCount: 0,
+        inReviewCount: 0,
+        approvedCount: 0,
+        rejectedCount: 0,
+        promotedCount: 0,
+        fourEyesApprovedCount: 0,
+        fourEyesCompletionRate: 0,
+        draftsBlockedByValidationCount: 0,
+        awaitingSecondReviewerCount: 1,
+        averageReviewTurnaroundSeconds: null,
+        medianReviewTurnaroundSeconds: null,
+      },
+      breakdowns: [
+        {
+          scopeKey: '  =evil_scope',
+          label: '  =evil_paper.pdf\n\t+formula',
+          batchId: 'b1',
+          sourceDocumentId: 'd1',
+          examId: 'e1',
+          examName: '\t@AISSEE',
+          targetClass: 6,
+          reprocessRevision: 1,
+          documentCount: 1,
+          totalPagesProcessed: 1,
+          totalExtractedQuestions: 1,
+          draftsWithBlockingErrorsCount: 0,
+          humanVerifiedAnswerKeyCount: 0,
+          approvedOrPromotedCount: 0,
+          rejectedCount: 0,
+        },
+      ],
+    });
+    expect(csv).toContain("'  =evil_scope");
+    expect(csv).toContain('"\'  =evil_paper.pdf\n\t+formula"');
+    expect(csv).toContain('"\'\t@AISSEE"');
+  });
 });

@@ -337,6 +337,64 @@ BEGIN
           array_length(v_p1_ids, 1), array_length(v_p2_ids, 1), v_overlap_count;
       END IF;
 
+      -- >100-event lookahead pagination (limit = 101) with microsecond timestamp ties
+      INSERT INTO public.content_review_history (
+        extracted_question_id, actor_user_id, actor_role, action, diff_json, notes, created_at
+      )
+      SELECT
+        v_draft_ai_id,
+        v_user_a,
+        'content_manager',
+        'EDITED',
+        jsonb_build_object('bulkSeq', g),
+        format('Bulk audit event %s', g),
+        '2026-12-10T00:00:00.000000Z'::timestamptz + ((g / 2) * interval '1 microsecond')
+      FROM generate_series(1, 105) AS g;
+
+      SELECT ARRAY_AGG(event_id ORDER BY created_at DESC, event_id ASC) INTO v_p1_ids
+      FROM (
+        SELECT event_id, created_at FROM public.admin_list_ingestion_audit_events(
+          v_batch_id, NULL, NULL, NULL, 'EDITED', NULL,
+          '2026-12-10T00:00:00Z'::timestamptz, '2026-12-10T00:01:00Z'::timestamptz,
+          NULL, NULL, 101
+        )
+      ) bulk_lookahead;
+
+      IF COALESCE(array_length(v_p1_ids, 1), 0) <> 101 THEN
+        RAISE EXCEPTION 'Expected 101 rows for limit=100 lookahead query across 105 events, got %',
+          COALESCE(array_length(v_p1_ids, 1), 0);
+      END IF;
+
+      SELECT created_at, event_id INTO v_cursor_ts, v_cursor_id
+      FROM public.admin_list_ingestion_audit_events(
+        v_batch_id, NULL, NULL, NULL, 'EDITED', NULL,
+        '2026-12-10T00:00:00Z'::timestamptz, '2026-12-10T00:01:00Z'::timestamptz,
+        NULL, NULL, 101
+      )
+      ORDER BY created_at DESC, event_id ASC
+      OFFSET 99
+      LIMIT 1;
+
+      SELECT ARRAY_AGG(event_id ORDER BY created_at DESC, event_id ASC) INTO v_p2_ids
+      FROM (
+        SELECT event_id, created_at FROM public.admin_list_ingestion_audit_events(
+          v_batch_id, NULL, NULL, NULL, 'EDITED', NULL,
+          '2026-12-10T00:00:00Z'::timestamptz, '2026-12-10T00:01:00Z'::timestamptz,
+          v_cursor_ts, v_cursor_id, 101
+        )
+      ) bulk_p2;
+
+      SELECT COUNT(*)::INT INTO v_overlap_count
+      FROM unnest(v_p1_ids[1:100]) a
+      JOIN unnest(COALESCE(v_p2_ids, '{}'::TEXT[])) b ON a = b;
+
+      IF COALESCE(array_length(v_p2_ids, 1), 0) <> 5
+         OR v_overlap_count <> 0
+         OR v_p2_ids[1] IS DISTINCT FROM v_p1_ids[101] THEN
+        RAISE EXCEPTION 'Expected 5 disjoint remaining events starting with 101st lookahead row on page 2, got p2=%, overlap=%, firstP2=%, lookahead=%',
+          COALESCE(array_length(v_p2_ids, 1), 0), v_overlap_count, v_p2_ids[1], v_p1_ids[101];
+      END IF;
+
       RESET ROLE;
     EXCEPTION WHEN OTHERS THEN
       RESET ROLE;

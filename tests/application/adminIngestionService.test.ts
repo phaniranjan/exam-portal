@@ -904,4 +904,117 @@ describe('Phase 3.0 AdminIngestionService (TDD)', () => {
     const fullHistory = await service.getAuditHistory(rev, { limit: 50 });
     expect(fullHistory.items.map((e) => e.eventId)).toEqual(['crh:ev-1', 'crh:ev-2']);
   });
+
+  it('paginates audit history accurately at limit=100 using limit+1 lookahead and microsecond cursor precision', async () => {
+    const { AdminIngestionService } = await import(
+      '@/src/application/services/adminIngestionService'
+    );
+
+    // 105 events sharing ties and microsecond precision timestamps, sorted createdAt DESC, eventId ASC
+    const allEvents = Array.from({ length: 105 }, (_, i) => {
+      const idxStr = String(i).padStart(3, '0');
+      // Group 0..99 at newer timestamp with microsecond differences, 100..104 at slightly older / tie
+      const micros = String(999999 - i).padStart(6, '0');
+      const createdAt =
+        i < 103
+          ? `2026-12-14T07:00:00.${micros}Z`
+          : `2026-12-14T06:59:59.123456Z`;
+      return {
+        eventId: `crh:00000000-0000-0000-0000-000000000${idxStr}`,
+        eventSource: 'content_review_history' as const,
+        action: 'EDITED',
+        actorUserId: 'staff-cm-1',
+        actorRole: 'content_manager',
+        actorDisplayName: 'CM',
+        targetType: 'extracted_question',
+        targetId: `draft-${idxStr}`,
+        batchId: 'batch-1',
+        batchName: 'Batch 1',
+        sourceDocumentId: 'doc-1',
+        documentFilename: 'paper.pdf',
+        examId: aisseeExam.id,
+        examName: 'AISSEE',
+        targetClass: 6 as const,
+        questionNumber: i + 1,
+        sourcePage: 1,
+        notes: `Edit ${idxStr}`,
+        metadata: {},
+        createdAt,
+      };
+    }).sort((a, b) =>
+      a.createdAt !== b.createdAt
+        ? a.createdAt > b.createdAt
+          ? -1
+          : 1
+        : a.eventId < b.eventId
+          ? -1
+          : 1
+    );
+
+    const observedRepoLimits: number[] = [];
+    const service = new AdminIngestionService(
+      {
+        findExamById: async () => aisseeExam,
+        findSubjectById: async () => mathSubject,
+        findExamSectionById: async () => mathSection,
+        findSourceDocumentsByChecksum: async () => [],
+        findSourceDocumentById: async () => null,
+        listIngestionBatches: async () => [],
+        findIngestionBatchDetail: async () => null,
+        createBatchDocumentAndJob: async () => {
+          throw new Error('Unused');
+        },
+        controlIngestionJob: async () => {
+          throw new Error('Unused');
+        },
+        listExtractedDrafts: async () => [],
+        findExtractedDraftById: async () => null,
+        reviewExtractedDraft: async () => {
+          throw new Error('Unused');
+        },
+        promoteApprovedDraftToBank: async () => {
+          throw new Error('Unused');
+        },
+        listAuditEvents: async (filter) => {
+          observedRepoLimits.push(filter.limit);
+          const filtered = allEvents.filter((ev) => {
+            if (!filter.cursorCreatedAt || !filter.cursorId) return true;
+            if (ev.createdAt < filter.cursorCreatedAt) return true;
+            if (ev.createdAt === filter.cursorCreatedAt && ev.eventId > filter.cursorId) return true;
+            return false;
+          });
+          return filtered.slice(0, filter.limit);
+        },
+      },
+      {
+        uploadPrivatePdf: async () => undefined,
+        createSignedReadUrl: async () => null,
+      }
+    );
+
+    const rev = makePrincipal({ id: 'staff-rev-1', roles: ['reviewer'] });
+    const page1 = await service.getAuditHistory(rev, { limit: 100 });
+    expect(observedRepoLimits[0]).toBe(101);
+    expect(page1.items).toHaveLength(100);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCursor).toBeTruthy();
+
+    // Cursor MUST point to the 100th returned record (index 99), not lookahead index 100
+    const decoded = JSON.parse(Buffer.from(page1.nextCursor!, 'base64url').toString('utf8')) as {
+      c: string;
+      id: string;
+    };
+    expect(decoded).toEqual({
+      c: allEvents[99]!.createdAt,
+      id: allEvents[99]!.eventId,
+    });
+
+    const page2 = await service.getAuditHistory(rev, { limit: 100, cursor: page1.nextCursor! });
+    expect(page2.items).toHaveLength(5);
+    expect(page2.hasMore).toBe(false);
+    expect(page2.nextCursor).toBeNull();
+
+    const combinedIds = [...page1.items, ...page2.items].map((e) => e.eventId);
+    expect(combinedIds).toEqual(allEvents.map((e) => e.eventId));
+  });
 });

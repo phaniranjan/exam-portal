@@ -713,7 +713,7 @@ export class AdminIngestionService {
       to: toIso,
       cursorCreatedAt: decodedCursor?.createdAt,
       cursorId: decodedCursor?.eventId,
-      limit: Math.min(limit + 1, 100),
+      limit: limit + 1,
     });
 
     const deduplicated = deduplicateCombinedIngestionAuditEvents(rawEvents);

@@ -30,6 +30,7 @@ describe('Phase 4.1.2 migration 022 ingestion quality audit & review hardening',
     expect(sql).not.toMatch(/\bSECURITY DEFINER\b/i);
     expect(sql).toMatch(/REVOKE ALL ON FUNCTION public\.admin_get_ingestion_quality_report[\s\S]*FROM PUBLIC, anon, authenticated/i);
     expect(sql).toMatch(/REVOKE ALL ON FUNCTION public\.admin_list_ingestion_audit_events[\s\S]*FROM PUBLIC, anon, authenticated/i);
+    expect(sql).toMatch(/v_limit\s+INT\s*:=\s*LEAST\(GREATEST\(COALESCE\(p_limit,\s*50\),\s*1\),\s*101\)/i);
 
     expect(rollbackSql).toMatch(/Refusing destructive rollback/i);
     expect(rollbackSql).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_review_extracted_question_tx\(\s*p_actor_user_id UUID,\s*p_actor_role TEXT,\s*p_draft_id UUID,\s*p_action TEXT,\s*p_edits JSONB DEFAULT NULL,\s*p_review_notes TEXT DEFAULT NULL\s*\)/i);

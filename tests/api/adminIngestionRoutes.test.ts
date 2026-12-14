@@ -262,52 +262,55 @@ function createIngestionWorld() {
         })),
       };
     },
-    listAuditEvents: async (): Promise<readonly IngestionAuditEventRecord[]> => [
-      {
-        eventId: 'crh:audit-1',
-        eventSource: 'content_review_history',
-        action: 'APPROVED',
-        actorUserId: REV_ID,
-        actorRole: 'reviewer',
-        actorDisplayName: 'Reviewer',
-        targetType: 'extracted_question',
-        targetId: drafts[0]?.id ?? 'draft-1',
-        batchId: batches[0]?.id ?? 'batch-1',
-        batchName: batches[0]?.name ?? 'Batch 1',
-        sourceDocumentId: docs[0]?.id ?? 'doc-1',
-        documentFilename: docs[0]?.originalFilename ?? 'paper.pdf',
-        examId: exam.id,
-        examName: exam.name,
-        targetClass: 6,
-        questionNumber: 1,
-        sourcePage: 1,
-        notes: 'Approved via 4-eyes',
-        metadata: { answerKeyVerified: true },
-        createdAt: '2026-12-14T06:00:00.000Z',
-      },
-      {
-        eventId: 'aal:dup-audit-1',
-        eventSource: 'admin_audit_logs',
-        action: 'INGESTION_DRAFT_APPROVED',
-        actorUserId: REV_ID,
-        actorRole: 'reviewer',
-        actorDisplayName: 'Reviewer',
-        targetType: 'extracted_question',
-        targetId: drafts[0]?.id ?? 'draft-1',
-        batchId: batches[0]?.id ?? 'batch-1',
-        batchName: batches[0]?.name ?? 'Batch 1',
-        sourceDocumentId: docs[0]?.id ?? 'doc-1',
-        documentFilename: docs[0]?.originalFilename ?? 'paper.pdf',
-        examId: exam.id,
-        examName: exam.name,
-        targetClass: 6,
-        questionNumber: 1,
-        sourcePage: 1,
-        notes: null,
-        metadata: {},
-        createdAt: '2026-12-14T06:00:00.000Z',
-      },
-    ],
+    listAuditEvents: async (filter) => {
+      const baseEvents: IngestionAuditEventRecord[] = [
+        {
+          eventId: 'crh:audit-1',
+          eventSource: 'content_review_history',
+          action: 'APPROVED',
+          actorUserId: REV_ID,
+          actorRole: 'reviewer',
+          actorDisplayName: 'Reviewer',
+          targetType: 'extracted_question',
+          targetId: drafts[0]?.id ?? 'draft-1',
+          batchId: batches[0]?.id ?? 'batch-1',
+          batchName: batches[0]?.name ?? 'Batch 1',
+          sourceDocumentId: docs[0]?.id ?? 'doc-1',
+          documentFilename: docs[0]?.originalFilename ?? 'paper.pdf',
+          examId: exam.id,
+          examName: exam.name,
+          targetClass: 6,
+          questionNumber: 1,
+          sourcePage: 1,
+          notes: 'Approved via 4-eyes',
+          metadata: { answerKeyVerified: true },
+          createdAt: '2026-12-14T06:00:00.000Z',
+        },
+        {
+          eventId: 'aal:dup-audit-1',
+          eventSource: 'admin_audit_logs',
+          action: 'INGESTION_DRAFT_APPROVED',
+          actorUserId: REV_ID,
+          actorRole: 'reviewer',
+          actorDisplayName: 'Reviewer',
+          targetType: 'extracted_question',
+          targetId: drafts[0]?.id ?? 'draft-1',
+          batchId: batches[0]?.id ?? 'batch-1',
+          batchName: batches[0]?.name ?? 'Batch 1',
+          sourceDocumentId: docs[0]?.id ?? 'doc-1',
+          documentFilename: docs[0]?.originalFilename ?? 'paper.pdf',
+          examId: exam.id,
+          examName: exam.name,
+          targetClass: 6,
+          questionNumber: 1,
+          sourcePage: 1,
+          notes: null,
+          metadata: {},
+          createdAt: '2026-12-14T06:00:00.000Z',
+        },
+      ];
+      return baseEvents.slice(0, filter.limit);
+    },
     promoteApprovedDraftToBank: async (input): Promise<QuestionVersionRecord> => ({
       id: 'qv-1',
       questionId: 'q-1',
@@ -353,6 +356,7 @@ function createIngestionWorld() {
     exam,
     drafts,
     docs,
+    repo,
     adminAuthService: new AdminAuthService(authRepo),
     adminIngestionService: new AdminIngestionService(repo, storage),
   };
@@ -1104,5 +1108,69 @@ describe('Phase 3.0 Admin Ingestion API Routes (TDD)', () => {
     expect(auditBody.items).toHaveLength(1);
     expect(auditBody.items[0].eventId).toBe('crh:audit-1');
     expect(() => assertSafeIngestionReportPayload(auditBody)).not.toThrow();
+
+    // Audit pagination rejects limit > 100 from public API (400), while limit=100 paginates cleanly across 105 events
+    const overLimitAudit = await getAuditHistory(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/audit-history?limit=101', {
+        headers: { cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-rev` },
+      })
+    );
+    expect(overLimitAudit.status).toBe(400);
+
+    const pagedDataset = Array.from({ length: 105 }, (_, i) => ({
+      eventId: `crh:00000000-0000-0000-0000-000000001${String(i).padStart(3, '0')}`,
+      eventSource: 'content_review_history' as const,
+      action: 'EDITED',
+      actorUserId: CM_ID,
+      actorRole: 'content_manager',
+      actorDisplayName: 'CM',
+      targetType: 'extracted_question',
+      targetId: 'draft-1',
+      batchId: 'batch-1',
+      batchName: 'Batch 1',
+      sourceDocumentId: 'doc-1',
+      documentFilename: 'paper.pdf',
+      examId: world.exam.id,
+      examName: 'AISSEE',
+      targetClass: 6 as const,
+      questionNumber: 1,
+      sourcePage: 1,
+      notes: `Event ${i}`,
+      metadata: {},
+      createdAt: `2026-12-14T08:00:00.${String(999999 - i).padStart(6, '0')}Z`,
+    }));
+    world.repo.listAuditEvents = async (filter) => {
+      const slice = pagedDataset.filter((ev) => {
+        if (!filter.cursorCreatedAt || !filter.cursorId) return true;
+        return (
+          ev.createdAt < filter.cursorCreatedAt ||
+          (ev.createdAt === filter.cursorCreatedAt && ev.eventId > filter.cursorId)
+        );
+      });
+      return slice.slice(0, filter.limit);
+    };
+
+    const p1Res = await getAuditHistory(
+      new NextRequest('http://localhost:3000/api/admin/ingestion/audit-history?limit=100', {
+        headers: { cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-rev` },
+      })
+    );
+    expect(p1Res.status).toBe(200);
+    const p1Body = await p1Res.json();
+    expect(p1Body.items).toHaveLength(100);
+    expect(p1Body.hasMore).toBe(true);
+    expect(p1Body.nextCursor).toBeTruthy();
+
+    const p2Res = await getAuditHistory(
+      new NextRequest(
+        `http://localhost:3000/api/admin/ingestion/audit-history?limit=100&cursor=${encodeURIComponent(p1Body.nextCursor)}`,
+        { headers: { cookie: `${GUARDIAN_ACCESS_COOKIE}=jwt-rev` } }
+      )
+    );
+    expect(p2Res.status).toBe(200);
+    const p2Body = await p2Res.json();
+    expect(p2Body.items).toHaveLength(5);
+    expect(p2Body.hasMore).toBe(false);
+    expect(p2Body.nextCursor).toBeNull();
   });
 });
