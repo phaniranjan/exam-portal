@@ -112,6 +112,95 @@ CREATE TRIGGER trg_extracted_questions_clear_stale_classification
   FOR EACH ROW
   EXECUTE FUNCTION public.clear_stale_classification_verification();
 
+-- Clear stale expected_question_count verification whenever source PDF binary, storage object,
+-- lineage, page count (once known), or pdf_kind (once classified) changes.
+CREATE OR REPLACE FUNCTION public.clear_stale_expected_question_count_verification()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF OLD.expected_question_count_verified_by IS NOT NULL
+     OR OLD.expected_question_count IS NOT NULL THEN
+    IF NEW.sha256_checksum IS DISTINCT FROM OLD.sha256_checksum
+       OR NEW.storage_object_path IS DISTINCT FROM OLD.storage_object_path
+       OR NEW.storage_bucket IS DISTINCT FROM OLD.storage_bucket
+       OR NEW.file_size_bytes IS DISTINCT FROM OLD.file_size_bytes
+       OR NEW.reprocess_revision IS DISTINCT FROM OLD.reprocess_revision
+       OR NEW.exam_id IS DISTINCT FROM OLD.exam_id
+       OR NEW.target_class IS DISTINCT FROM OLD.target_class
+       OR NEW.year IS DISTINCT FROM OLD.year
+       OR (OLD.page_count IS NOT NULL AND NEW.page_count IS DISTINCT FROM OLD.page_count)
+       OR (OLD.pdf_kind <> 'UNKNOWN' AND NEW.pdf_kind IS DISTINCT FROM OLD.pdf_kind) THEN
+      NEW.expected_question_count := NULL;
+      NEW.expected_question_count_verified_by := NULL;
+      NEW.expected_question_count_verified_at := NULL;
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.clear_stale_expected_question_count_verification() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_source_documents_clear_stale_expected_count ON public.source_documents;
+CREATE TRIGGER trg_source_documents_clear_stale_expected_count
+  BEFORE UPDATE ON public.source_documents
+  FOR EACH ROW
+  EXECUTE FUNCTION public.clear_stale_expected_question_count_verification();
+
+-- Clear stale expected_question_count verification when an ingestion job for the same
+-- source document is retried or a subsequent job is queued against it.
+CREATE OR REPLACE FUNCTION public.clear_stale_expected_count_on_job_reprocess()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_should_clear BOOLEAN := false;
+BEGIN
+  IF TG_OP = 'UPDATE' THEN
+    IF OLD.status IN ('FAILED', 'DEAD_LETTER', 'CANCELLED') AND NEW.status = 'QUEUED' THEN
+      v_should_clear := true;
+    END IF;
+  ELSIF TG_OP = 'INSERT' THEN
+    IF EXISTS (
+      SELECT 1
+      FROM public.ingestion_jobs ij
+      WHERE ij.source_document_id = NEW.source_document_id
+        AND ij.id <> NEW.id
+    ) THEN
+      v_should_clear := true;
+    END IF;
+  END IF;
+
+  IF v_should_clear THEN
+    UPDATE public.source_documents
+    SET
+      expected_question_count = NULL,
+      expected_question_count_verified_by = NULL,
+      expected_question_count_verified_at = NULL,
+      updated_at = clock_timestamp()
+    WHERE id = NEW.source_document_id
+      AND (
+        expected_question_count IS NOT NULL
+        OR expected_question_count_verified_by IS NOT NULL
+      );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.clear_stale_expected_count_on_job_reprocess() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_ingestion_jobs_clear_stale_expected_count ON public.ingestion_jobs;
+CREATE TRIGGER trg_ingestion_jobs_clear_stale_expected_count
+  AFTER INSERT OR UPDATE OF status ON public.ingestion_jobs
+  FOR EACH ROW
+  EXECUTE FUNCTION public.clear_stale_expected_count_on_job_reprocess();
+
 -- ============================================================================
 -- 2. Audited Write RPCs (service_role only)
 -- ============================================================================
@@ -130,6 +219,17 @@ DECLARE
   v_curr public.source_documents%ROWTYPE;
   v_updated public.source_documents%ROWTYPE;
 BEGIN
+  IF p_actor_user_id IS NULL OR NOT EXISTS (
+    SELECT 1
+    FROM public.profiles p
+    WHERE p.id = p_actor_user_id
+      AND p.account_type = 'staff'
+      AND p.account_status = 'active'
+  ) THEN
+    RAISE EXCEPTION 'Authenticated active staff actor profile is required'
+      USING ERRCODE = '22023';
+  END IF;
+
   IF p_actor_role NOT IN ('admin', 'content_manager') THEN
     RAISE EXCEPTION 'Insufficient role % to update source document expected question count', p_actor_role
       USING ERRCODE = '22023';
@@ -209,6 +309,17 @@ DECLARE
   v_next_errors JSONB;
   v_trimmed_notes TEXT := NULLIF(btrim(COALESCE(p_notes, '')), '');
 BEGIN
+  IF p_actor_user_id IS NULL OR NOT EXISTS (
+    SELECT 1
+    FROM public.profiles p
+    WHERE p.id = p_actor_user_id
+      AND p.account_type = 'staff'
+      AND p.account_status = 'active'
+  ) THEN
+    RAISE EXCEPTION 'Authenticated active staff actor profile is required'
+      USING ERRCODE = '22023';
+  END IF;
+
   IF p_actor_role NOT IN ('admin', 'reviewer') THEN
     RAISE EXCEPTION 'Insufficient role % to independently verify classification', p_actor_role
       USING ERRCODE = '22023';

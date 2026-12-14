@@ -19,11 +19,16 @@ describe('Migration 023 Phase 4.2 Content Coverage & Readiness contract', () => 
     expect(sql).toMatch(/expected_question_count\s+INT\s+NULL/i);
     expect(sql).toMatch(/classification_verified_by\s+UUID\s+NULL/i);
     expect(sql).toMatch(/clear_stale_classification_verification/i);
+    expect(sql).toMatch(/clear_stale_expected_question_count_verification/i);
+    expect(sql).toMatch(/clear_stale_expected_count_on_job_reprocess/i);
+    expect(sql).toMatch(/Authenticated active staff actor profile is required/i);
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_get_content_coverage_raw\(/i);
     expect(sql).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_get_paper_readiness_detail_raw\(/i);
     expect(sql).toMatch(/STABLE\s+SECURITY INVOKER/i);
     expect(sql).toMatch(/REVOKE ALL ON FUNCTION public\.admin_get_content_coverage_raw[\s\S]*FROM PUBLIC, anon, authenticated/i);
     expect(sql).toMatch(/GRANT EXECUTE ON FUNCTION public\.admin_get_content_coverage_raw[\s\S]*TO service_role/i);
     expect(rollback).toMatch(/Refusing rollback 023/i);
+    expect(rollback).toMatch(/trg_source_documents_clear_stale_expected_count/i);
+    expect(rollback).toMatch(/trg_ingestion_jobs_clear_stale_expected_count/i);
   });
 });

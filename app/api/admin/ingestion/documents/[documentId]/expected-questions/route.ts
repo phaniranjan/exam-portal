@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAdminRequest } from '@/lib/adminAuthServer';
+import { parseExpectedQuestionCountBody } from '@/lib/adminCoveragePayload';
 import { toAdminErrorResponse } from '@/lib/adminHttpError';
 import { assertSameOriginForCookieMutation } from '@/lib/authServer';
 import { assertSafeCoverageReportPayload } from '@/src/application/dto/serverAssertions';
-import { InvalidAdminInputError } from '@/src/domain/admin';
 import { createAdminCoverageService } from '@/src/infrastructure/supabase/adminRepository';
 
 export async function PATCH(
@@ -15,23 +15,17 @@ export async function PATCH(
     const principal = await authenticateAdminRequest(req, 'manage_ingestion');
     const { documentId } = await context.params;
 
-    let body: { expectedQuestionCount?: unknown };
+    let rawBody: unknown;
     try {
-      body = (await req.json()) as { expectedQuestionCount?: unknown };
+      rawBody = await req.json();
     } catch {
       return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
     }
 
-    if (
-      body.expectedQuestionCount !== null &&
-      typeof body.expectedQuestionCount !== 'number'
-    ) {
-      throw new InvalidAdminInputError('expectedQuestionCount must be an integer or null.');
-    }
-
+    const parsed = parseExpectedQuestionCountBody(rawBody);
     const updated = await createAdminCoverageService(
       principal.id
-    ).setDocumentExpectedQuestionCount(principal, documentId, body.expectedQuestionCount);
+    ).setDocumentExpectedQuestionCount(principal, documentId, parsed.expectedQuestionCount);
     assertSafeCoverageReportPayload(updated);
     return NextResponse.json(updated, {
       status: 200,

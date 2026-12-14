@@ -42,6 +42,12 @@ DROP FUNCTION IF EXISTS public.admin_get_content_coverage_raw(UUID, INT, INT, IN
 DROP FUNCTION IF EXISTS public.admin_verify_extracted_classification_tx(UUID, TEXT, UUID, UUID, UUID, TEXT, TEXT);
 DROP FUNCTION IF EXISTS public.admin_set_source_document_expected_questions_tx(UUID, TEXT, UUID, INT);
 
+DROP TRIGGER IF EXISTS trg_ingestion_jobs_clear_stale_expected_count ON public.ingestion_jobs;
+DROP FUNCTION IF EXISTS public.clear_stale_expected_count_on_job_reprocess();
+
+DROP TRIGGER IF EXISTS trg_source_documents_clear_stale_expected_count ON public.source_documents;
+DROP FUNCTION IF EXISTS public.clear_stale_expected_question_count_verification();
+
 DROP TRIGGER IF EXISTS trg_extracted_questions_clear_stale_classification ON public.extracted_questions;
 DROP FUNCTION IF EXISTS public.clear_stale_classification_verification();
 

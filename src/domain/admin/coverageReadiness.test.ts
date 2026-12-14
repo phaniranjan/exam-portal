@@ -371,4 +371,39 @@ describe('Phase 4.2 Content Coverage & Readiness Domain Rules (Red -> Green TDD)
     expect(csv).toContain('historical_playback_status');
     expect(csv).toContain("'=cmd|badTitle");
   });
+
+  it('prevents zero-extracted-question papers and hidden or unpublished papers from reaching READY', () => {
+    const zeroExtractedPaper = makeBaseRow({
+      extractedQuestionCount: 0,
+      linkedQuestionCount: 0,
+      linkedQuestionsPublishedCount: 0,
+      draftPromotedCount: 0,
+      answerKeyVerifiedCount: 0,
+      subjectVerifiedCount: 0,
+      topicVerifiedCount: 0,
+      mockEligibleQuestionCount: 0,
+      expectedQuestionCount: null,
+    });
+    const evalZero = evaluateCoverageItemReadiness(zeroExtractedPaper);
+    expect(evalZero.historicalPlayback.status).toBe('BLOCKED');
+    expect(evalZero.historicalPlayback.blockerCodes).toContain('NO_LINKED_QUESTIONS');
+    expect(evalZero.metrics.expectedQuestions.state).toBe('UNMEASURED');
+
+    const hiddenPublishedPaper = makeBaseRow({
+      paperLifecycleStatus: 'published',
+      isPublished: true,
+      isStudentVisible: false,
+    });
+    const evalHidden = evaluateCoverageItemReadiness(hiddenPublishedPaper);
+    expect(evalHidden.historicalPlayback.status).toBe('BLOCKED');
+    expect(evalHidden.historicalPlayback.blockerCodes).toContain('HIDDEN_FROM_STUDENTS');
+
+    const approvedNotPublishedPaper = makeBaseRow({
+      paperLifecycleStatus: 'approved',
+      isPublished: false,
+      isStudentVisible: false,
+    });
+    const evalApprovedUnpublished = evaluateCoverageItemReadiness(approvedNotPublishedPaper);
+    expect(evalApprovedUnpublished.historicalPlayback.status).toBe('PENDING_REVIEW');
+  });
 });

@@ -13,15 +13,19 @@ DO $$
 DECLARE
   v_user_cm UUID := '88888888-8888-8888-8888-888888880231';
   v_user_rev UUID := '88888888-8888-8888-8888-888888880232';
+  v_user_student UUID := '88888888-8888-8888-8888-888888880239';
   v_exam_id UUID := 'a0000000-0000-0000-0000-000000000001';
   v_other_exam_id UUID := 'a0000000-0000-0000-0000-000000000002';
   v_subj6_id UUID;
   v_sec6_id UUID;
   v_subj9_id UUID;
   v_batch_id UUID := 'c2300000-0000-0000-0000-000000000001';
+  v_batch2_id UUID := 'c2300000-0000-0000-0000-000000000002';
   v_paper_id UUID;
   v_doc1_id UUID;
+  v_doc2_id UUID;
   v_job1_id UUID;
+  v_job2_id UUID;
   v_draft_id UUID;
   v_draft_rec public.extracted_questions%ROWTYPE;
   v_doc_rec public.source_documents%ROWTYPE;
@@ -32,18 +36,52 @@ DECLARE
   v_priv BOOLEAN;
   v_threw BOOLEAN;
 BEGIN
-  -- 1. Privilege lockdown verification outside transaction rollback block
+  -- 1. Privilege lockdown verification (both catalog check and actual authenticated execution failure)
   SELECT has_function_privilege('anon', 'public.admin_get_content_coverage_raw(UUID, INT, INT, INT, INT, TEXT, TEXT)', 'EXECUTE') INTO v_priv;
   IF v_priv THEN RAISE EXCEPTION 'anon must not execute admin_get_content_coverage_raw'; END IF;
+  SELECT has_function_privilege('authenticated', 'public.admin_get_content_coverage_raw(UUID, INT, INT, INT, INT, TEXT, TEXT)', 'EXECUTE') INTO v_priv;
+  IF v_priv THEN RAISE EXCEPTION 'authenticated must not execute admin_get_content_coverage_raw'; END IF;
 
+  SELECT has_function_privilege('anon', 'public.admin_get_paper_readiness_detail_raw(TEXT, UUID)', 'EXECUTE') INTO v_priv;
+  IF v_priv THEN RAISE EXCEPTION 'anon must not execute admin_get_paper_readiness_detail_raw'; END IF;
   SELECT has_function_privilege('authenticated', 'public.admin_get_paper_readiness_detail_raw(TEXT, UUID)', 'EXECUTE') INTO v_priv;
   IF v_priv THEN RAISE EXCEPTION 'authenticated must not execute admin_get_paper_readiness_detail_raw'; END IF;
 
+  SELECT has_function_privilege('anon', 'public.admin_set_source_document_expected_questions_tx(UUID, TEXT, UUID, INT)', 'EXECUTE') INTO v_priv;
+  IF v_priv THEN RAISE EXCEPTION 'anon must not execute admin_set_source_document_expected_questions_tx'; END IF;
   SELECT has_function_privilege('authenticated', 'public.admin_set_source_document_expected_questions_tx(UUID, TEXT, UUID, INT)', 'EXECUTE') INTO v_priv;
   IF v_priv THEN RAISE EXCEPTION 'authenticated must not execute admin_set_source_document_expected_questions_tx'; END IF;
 
+  SELECT has_function_privilege('anon', 'public.admin_verify_extracted_classification_tx(UUID, TEXT, UUID, UUID, UUID, TEXT, TEXT)', 'EXECUTE') INTO v_priv;
+  IF v_priv THEN RAISE EXCEPTION 'anon must not execute admin_verify_extracted_classification_tx'; END IF;
   SELECT has_function_privilege('authenticated', 'public.admin_verify_extracted_classification_tx(UUID, TEXT, UUID, UUID, UUID, TEXT, TEXT)', 'EXECUTE') INTO v_priv;
   IF v_priv THEN RAISE EXCEPTION 'authenticated must not execute admin_verify_extracted_classification_tx'; END IF;
+
+  v_threw := false;
+  BEGIN
+    SET LOCAL ROLE authenticated;
+    PERFORM * FROM public.admin_set_source_document_expected_questions_tx(v_user_cm, 'admin', gen_random_uuid(), 50);
+  EXCEPTION WHEN SQLSTATE '42501' THEN
+    RESET ROLE;
+    v_threw := true;
+  END;
+  RESET ROLE;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'authenticated role must receive 42501 insufficient_privilege on admin_set_source_document_expected_questions_tx';
+  END IF;
+
+  v_threw := false;
+  BEGIN
+    SET LOCAL ROLE authenticated;
+    PERFORM * FROM public.admin_verify_extracted_classification_tx(v_user_rev, 'admin', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'Topic', NULL);
+  EXCEPTION WHEN SQLSTATE '42501' THEN
+    RESET ROLE;
+    v_threw := true;
+  END;
+  RESET ROLE;
+  IF NOT v_threw THEN
+    RAISE EXCEPTION 'authenticated role must receive 42501 insufficient_privilege on admin_verify_extracted_classification_tx';
+  END IF;
 
   BEGIN
     SET LOCAL ROLE service_role;
@@ -51,7 +89,8 @@ BEGIN
     INSERT INTO public.profiles (id, account_type, auth_provider, external_subject_id, display_name, account_status)
     VALUES
       (v_user_cm, 'staff', 'supabase_auth', 'sub-023-cm', 'CM 023', 'active'),
-      (v_user_rev, 'staff', 'supabase_auth', 'sub-023-rev', 'Reviewer 023', 'active')
+      (v_user_rev, 'staff', 'supabase_auth', 'sub-023-rev', 'Reviewer 023', 'active'),
+      (v_user_student, 'student', 'student_pin', 'sub-023-stu', 'Student 023', 'active')
     ON CONFLICT (id) DO NOTHING;
 
     INSERT INTO public.exams (id, slug, name, target_classes)
@@ -77,7 +116,19 @@ BEGIN
     v_doc1_id := (v_res -> 'sourceDocument' ->> 'id')::UUID;
     v_job1_id := (v_res -> 'job' ->> 'id')::UUID;
 
-    -- Verify expected_question_count starts NULL (UNMEASURED), then sets with audit + provenance
+    -- Verify expected_question_count starts NULL (UNMEASURED), rejects non-staff actor, then sets with audit + provenance
+    v_threw := false;
+    BEGIN
+      PERFORM * FROM public.admin_set_source_document_expected_questions_tx(
+        v_user_student, 'content_manager', v_doc1_id, 50
+      );
+    EXCEPTION WHEN SQLSTATE '22023' THEN
+      v_threw := true;
+    END;
+    IF NOT v_threw THEN
+      RAISE EXCEPTION 'Expected non-staff actor_user_id to be rejected in admin_set_source_document_expected_questions_tx';
+    END IF;
+
     SELECT * INTO v_doc_rec
     FROM public.admin_set_source_document_expected_questions_tx(
       v_user_cm, 'content_manager', v_doc1_id, 50
@@ -195,6 +246,60 @@ BEGIN
       IF v_detail::text ~ '(correct_option|correctOption|question_answer_keys)' THEN
         RAISE EXCEPTION 'Paper readiness detail leaked forbidden answer-key fields';
       END IF;
+    END IF;
+
+    -- 6. Stale expected_question_count invalidation proofs:
+    -- 6a. Replacing PDF storage path / checksum clears expected_question_count verification via trigger
+    UPDATE public.source_documents
+    SET storage_object_path = 'batches/023/aissee-2021-c6-replaced.pdf'
+    WHERE id = v_doc1_id
+    RETURNING * INTO v_doc_rec;
+    IF v_doc_rec.expected_question_count IS NOT NULL
+       OR v_doc_rec.expected_question_count_verified_by IS NOT NULL
+       OR v_doc_rec.expected_question_count_verified_at IS NOT NULL THEN
+      RAISE EXCEPTION 'Expected replacing storage_object_path to invalidate expected_question_count verification';
+    END IF;
+
+    -- Re-verify count on v_doc1_id, then prove retrying an ingestion job on the same document clears it too
+    PERFORM * FROM public.admin_set_source_document_expected_questions_tx(
+      v_user_cm, 'content_manager', v_doc1_id, 50
+    );
+    UPDATE public.ingestion_jobs SET status = 'FAILED' WHERE id = v_job1_id;
+    PERFORM public.ingestion_retry_or_cancel_job_tx(v_user_cm, 'content_manager', v_job1_id, 'retry');
+    SELECT * INTO v_doc_rec FROM public.source_documents WHERE id = v_doc1_id;
+    IF v_doc_rec.expected_question_count IS NOT NULL
+       OR v_doc_rec.expected_question_count_verified_by IS NOT NULL THEN
+      RAISE EXCEPTION 'Expected retrying ingestion job to clear stale expected_question_count verification';
+    END IF;
+
+    -- 6b. Explicit reprocess_revision = 2 completes EXTRACTED -> active coverage row uses rev 2 with NULL (UNMEASURED)
+    UPDATE public.ingestion_jobs SET status = 'PROCESSING', worker_id = 'w-023', started_at = now() WHERE id = v_job1_id;
+    PERFORM public.ingestion_complete_job_tx(
+      v_job1_id, 'w-023', 10, 'DIGITAL', '[]'::jsonb,
+      jsonb_build_object('pageCount', 10, 'pagesWithZeroQuestions', jsonb_build_array(), 'lowLegibilityPages', jsonb_build_array())
+    );
+    PERFORM * FROM public.admin_set_source_document_expected_questions_tx(
+      v_user_cm, 'content_manager', v_doc1_id, 50
+    );
+    v_res := public.ingestion_create_batch_document_and_job_tx(
+      v_user_cm, 'content_manager', v_batch2_id, 'Phase 4.2 Reprocess Rev 2', 1,
+      v_exam_id, 6, 2021, 'en', NULL, 'aissee-2021-c6.pdf', 'exam-source-pdfs', 'batches/023/aissee-2021-c6-rev2.pdf',
+      204800, repeat('e', 64), 2, 'DIGITAL', 'NTA Official', 'https://example.org/2021', true, 'Cleared', 'EXPLICIT_REPROCESS', true
+    );
+    v_doc2_id := (v_res -> 'sourceDocument' ->> 'id')::UUID;
+    v_job2_id := (v_res -> 'job' ->> 'id')::UUID;
+    UPDATE public.ingestion_jobs SET status = 'PROCESSING', worker_id = 'w-023-r2', started_at = now() WHERE id = v_job2_id;
+    PERFORM public.ingestion_complete_job_tx(
+      v_job2_id, 'w-023-r2', 10, 'DIGITAL', '[]'::jsonb,
+      jsonb_build_object('pageCount', 10, 'pagesWithZeroQuestions', jsonb_build_array(), 'lowLegibilityPages', jsonb_build_array())
+    );
+    v_cov := public.admin_get_content_coverage_raw(v_exam_id, 6, 2021, NULL, NULL, NULL, NULL);
+    SELECT elem INTO v_row
+    FROM jsonb_array_elements(v_cov -> 'items') AS elem
+    WHERE elem ->> 'sourceDocumentId' = v_doc2_id::text
+    LIMIT 1;
+    IF v_row IS NULL OR (v_row ->> 'expectedQuestionCount') IS NOT NULL THEN
+      RAISE EXCEPTION 'Expected reprocess_revision=2 to reset coverage expectedQuestionCount to NULL (UNMEASURED), got: %', v_row;
     END IF;
 
     RAISE EXCEPTION 'migration_023_postgres_integration rollback cleanup' USING ERRCODE = 'P0999';

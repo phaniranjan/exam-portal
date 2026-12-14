@@ -85,3 +85,73 @@ export function parseCoverageFilterFromSearchParams(sp: URLSearchParams): Covera
     pageSize: parsePositiveBoundedLimit(sp.get('pageSize'), 25, 100),
   };
 }
+
+const FORBIDDEN_ACTOR_IMPERSONATION_KEYS = [
+  'actorUserId',
+  'actor_user_id',
+  'actorRole',
+  'actor_role',
+  'verifiedBy',
+  'verified_by',
+  'expectedQuestionCountVerifiedBy',
+  'expected_question_count_verified_by',
+  'classificationVerifiedBy',
+  'classification_verified_by',
+  'preparedBy',
+  'prepared_by',
+  'approvedBy',
+  'approved_by',
+] as const;
+
+function assertSafeAdminMutationObject(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new InvalidAdminInputError('Request body must be a JSON object.');
+  }
+  const body = raw as Record<string, unknown>;
+  for (const key of FORBIDDEN_ACTOR_IMPERSONATION_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(body, key) && body[key] !== undefined) {
+      throw new InvalidAdminInputError(
+        `Client-supplied actor or verification provenance field "${key}" is forbidden; actor identity is derived exclusively from the verified session.`
+      );
+    }
+  }
+  return body;
+}
+
+export function parseExpectedQuestionCountBody(raw: unknown): {
+  readonly expectedQuestionCount: number | null;
+} {
+  const body = assertSafeAdminMutationObject(raw);
+  if (
+    body.expectedQuestionCount !== null &&
+    (typeof body.expectedQuestionCount !== 'number' || !Number.isInteger(body.expectedQuestionCount))
+  ) {
+    throw new InvalidAdminInputError('expectedQuestionCount must be an integer or null.');
+  }
+  return { expectedQuestionCount: body.expectedQuestionCount };
+}
+
+export function parseVerifyClassificationBody(raw: unknown): {
+  readonly subjectId: string;
+  readonly sectionId: string;
+  readonly topicLabel: string;
+  readonly notes: string | null;
+} {
+  const body = assertSafeAdminMutationObject(raw);
+  if (
+    typeof body.subjectId !== 'string' ||
+    typeof body.sectionId !== 'string' ||
+    typeof body.topicLabel !== 'string'
+  ) {
+    throw new InvalidAdminInputError('subjectId, sectionId, and topicLabel strings are required.');
+  }
+  if (body.notes !== undefined && body.notes !== null && typeof body.notes !== 'string') {
+    throw new InvalidAdminInputError('notes must be a string or null.');
+  }
+  return {
+    subjectId: body.subjectId,
+    sectionId: body.sectionId,
+    topicLabel: body.topicLabel,
+    notes: typeof body.notes === 'string' ? body.notes : null,
+  };
+}
