@@ -53,7 +53,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: manual-load-test-${{ github.ref }}
+  group: manual-load-test-${{ inputs.target_env }}
   cancel-in-progress: false
 
 jobs:
@@ -122,16 +122,27 @@ jobs:
         run: |
           node scripts/run-live-load.mjs --run-id "$LOAD_RUN_ID" --profile "$LOAD_PROFILE" --network-mode "$LOAD_NETWORK_MODE" --target-env "$LOAD_TARGET_ENV" --target-url "$LOAD_TARGET_URL" --vus "$LOAD_MAX_VUS" --duration "$LOAD_DURATION_SECONDS" --operator "$GITHUB_ACTOR" --trigger-source "workflow_dispatch"
 
-      - name: Run PostgreSQL telemetry diagnostics snapshot on failure or cancellation
+      - name: Capture supplementary PostgreSQL telemetry diagnostics into uploaded report directory
         if: always() && inputs.target_env == 'staging'
+        continue-on-error: true
         env:
+          LOAD_RUN_ID: ${{ inputs.run_id }}
           STAGING_LOAD_DB_URL: ${{ secrets.STAGING_LOAD_DB_URL }}
         run: |
+          mkdir -p load-tests/reports
+          DIAG_FILE="load-tests/reports/pg-telemetry-diagnostics-${LOAD_RUN_ID}.log"
+          REPORT_MD="load-tests/reports/load-validation-${LOAD_RUN_ID}.md"
           if [ -n "${STAGING_LOAD_DB_URL:-}" ]; then
-            psql "$STAGING_LOAD_DB_URL" -v ON_ERROR_STOP=1 -f load-tests/sql/pg_telemetry_probes.sql
+            psql "$STAGING_LOAD_DB_URL" -v ON_ERROR_STOP=1 -f load-tests/sql/pg_telemetry_probes.sql > "$DIAG_FILE" 2>&1 || true
           else
-            echo "STAGING_LOAD_DB_URL missing; cannot execute mandatory PG telemetry probes."
-            exit 1
+            echo "STAGING_LOAD_DB_URL unavailable for supplementary diagnostic capture." > "$DIAG_FILE"
+          fi
+          if [ -f "$REPORT_MD" ]; then
+            {
+              echo ""
+              echo "## Supplementary Post-Run PG Diagnostic Snapshot"
+              echo "- Saved to \`pg-telemetry-diagnostics-${LOAD_RUN_ID}.log\` (informational only; does not alter acceptance outcome)."
+            } >> "$REPORT_MD"
           fi
 
       - name: Upload redacted Phase 5.2 load validation artifacts

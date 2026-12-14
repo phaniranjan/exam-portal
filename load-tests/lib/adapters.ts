@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import approvedTargetsConfig from '../config/approved-targets.json';
 import type { SyntheticCleanupVerificationCounts } from './fixtures';
@@ -15,8 +15,14 @@ export interface PostgresDatabaseIsolationInfo {
   readonly pgVersion: string;
 }
 
+export interface DatabaseRunLockHandle {
+  readonly runId: string;
+  readonly release: () => Promise<void>;
+}
+
 export interface PostgresDatabaseAdapter {
   readonly verifyDatabaseIsolation: () => Promise<PostgresDatabaseIsolationInfo>;
+  readonly acquireRunOwnershipLock: (runId: string) => Promise<DatabaseRunLockHandle>;
   readonly executeSqlStatements: (sql: string) => Promise<void>;
   readonly collectPgTelemetry: () => Promise<PgTelemetrySummary>;
   readonly verifyCleanupQuery: (sql: string) => Promise<SyntheticCleanupVerificationCounts>;
@@ -76,15 +82,7 @@ async function defaultExecPsql(
   }
 }
 
-const PG_TELEMETRY_BUNDLE_SQL = `
-SELECT COALESCE(json_agg(t), '[]'::json)::text
-FROM (
-  SELECT
-    (SELECT COUNT(*)::int FROM public.pg_stat_activity_compat_noop) AS dummy_unused
-) t;
-`.trim();
-
-// Note: Uses standard PostgreSQL system catalogs + application tables matching load-tests/sql/pg_telemetry_probes.sql
+// Uses standard PostgreSQL system catalogs + application tables matching load-tests/sql/pg_telemetry_probes.sql
 const PG_LIVE_TELEMETRY_JSON_SQL = `
 SELECT json_build_array(json_build_object(
   'active_connections', (SELECT COUNT(*)::int FROM pg_stat_activity WHERE datname = current_database()),
@@ -137,17 +135,125 @@ SELECT json_build_array(json_build_object(
 ))::text;
 `.trim();
 
-void PG_TELEMETRY_BUNDLE_SQL;
-
 export function createPsqlDatabaseAdapter(input: {
   readonly connectionString: string;
   readonly expectedDatabaseName?: string;
   readonly runSqlCommand?: (sql: string) => Promise<string>;
+  readonly acquireLock?: (runId: string) => Promise<DatabaseRunLockHandle>;
 }): PostgresDatabaseAdapter {
   const parsedUrl = validateNonProductionDbUrl(input.connectionString);
   const runSql = input.runSqlCommand ?? ((sql: string) => defaultExecPsql(parsedUrl.toString(), sql));
 
+  const defaultAcquireLock = async (runId: string): Promise<DatabaseRunLockHandle> => {
+    const child = spawn(
+      'psql',
+      [parsedUrl.toString(), '-X', '-q', '-t', '-A', '-v', 'ON_ERROR_STOP=1'],
+      {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          PGCONNECT_TIMEOUT: '5',
+        },
+      }
+    );
+
+    const acquired = await new Promise<boolean>((resolve, reject) => {
+      let stdoutBuf = '';
+      let stderrBuf = '';
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error('Timed out acquiring PostgreSQL lifecycle ownership lock.'));
+      }, 10_000);
+
+      const onData = (chunk: Buffer) => {
+        stdoutBuf += chunk.toString('utf8');
+        const line = stdoutBuf
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .find((s) => s === 't' || s === 'f');
+        if (line) {
+          clearTimeout(timer);
+          cleanupListeners();
+          resolve(line === 't');
+        }
+      };
+
+      const onErrData = (chunk: Buffer) => {
+        stderrBuf += chunk.toString('utf8');
+      };
+
+      const onError = (err: Error) => {
+        clearTimeout(timer);
+        cleanupListeners();
+        reject(new Error(`PostgreSQL lock session failed: ${redactDbConnectionError(err)}`));
+      };
+
+      const onExit = (code: number | null) => {
+        clearTimeout(timer);
+        cleanupListeners();
+        reject(
+          new Error(
+            `PostgreSQL lock session exited unexpectedly (${code}): ${redactDbConnectionError(stderrBuf)}`
+          )
+        );
+      };
+
+      const cleanupListeners = () => {
+        child.stdout?.off('data', onData);
+        child.stderr?.off('data', onErrData);
+        child.off('error', onError);
+        child.off('exit', onExit);
+      };
+
+      child.stdout?.on('data', onData);
+      child.stderr?.on('data', onErrData);
+      child.once('error', onError);
+      child.once('exit', onExit);
+      child.stdin?.write(
+        "SELECT pg_try_advisory_lock(hashtext('ep-load-test-db-owner'), 1);\n"
+      );
+    });
+
+    if (!acquired) {
+      child.kill('SIGTERM');
+      throw new Error(
+        `Database busy: another active load-test run already holds the PostgreSQL lifecycle ownership lock (blocking runId="${runId}").`
+      );
+    }
+
+    let released = false;
+    return {
+      runId,
+      async release() {
+        if (released) return;
+        released = true;
+        await new Promise<void>((resolve) => {
+          const killTimer = setTimeout(() => {
+            child.kill('SIGKILL');
+            resolve();
+          }, 3000);
+          child.once('exit', () => {
+            clearTimeout(killTimer);
+            resolve();
+          });
+          try {
+            child.stdin?.write(
+              "SELECT pg_advisory_unlock(hashtext('ep-load-test-db-owner'), 1);\n\\q\n"
+            );
+            child.stdin?.end();
+          } catch {
+            child.kill('SIGKILL');
+            clearTimeout(killTimer);
+            resolve();
+          }
+        });
+      },
+    };
+  };
+
   return {
+    acquireRunOwnershipLock: input.acquireLock ?? defaultAcquireLock,
+
     async verifyDatabaseIsolation(): Promise<PostgresDatabaseIsolationInfo> {
       const isolationSql = `SELECT json_agg(t)::text FROM (SELECT current_database() AS db_name, version() AS pg_version) t;`;
       const raw = await runSql(isolationSql);

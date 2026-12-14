@@ -580,6 +580,53 @@ describe('Phase 5.2 Live Staging Runner, Lifecycle, Cancellation & Fail-Closed G
     expect(telemetry.activeConnections).toBe(5);
     expect(telemetry.duplicateEvaluations).toBe(0);
 
+    // Cross-ref / cross-operator DB lock contention must block BEFORE seed or HTTP traffic and always release held locks
+    const releaseSpy = vi.fn(async () => {});
+    const lockBusySeedSpy = vi.fn(async () => {});
+    const lockBusyRes = await runLiveLoadValidation({
+      runId: 'p52dblock',
+      profileId: 'smoke',
+      targetEnv: 'staging',
+      targetUrl: 'https://approved-ephemeral-staging.example.invalid',
+      allowStagingRun: true,
+      stagingAllowlistOverride: ['https://approved-ephemeral-staging.example.invalid'],
+      openDecisionsApproved: true,
+      outDir: tempReportDir,
+      lifecycleHooks: {
+        acquireRunOwnershipLock: async () => {
+          throw new Error('Database busy: another active load-test run already holds the PostgreSQL lifecycle ownership lock.');
+        },
+        seed: lockBusySeedSpy,
+        collectPgTelemetry: async () => telemetry,
+        cleanup: async () => {},
+        verifyCleanup: async () => ZERO_CLEANUP_COUNTS,
+      },
+    });
+    expect(lockBusySeedSpy).not.toHaveBeenCalled();
+    expect(lockBusyRes.executed).toBe(false);
+    expect(lockBusyRes.sloEvaluation.overallStatus).toBe('NOT_EXECUTED');
+
+    const cancelController = new AbortController();
+    const lockHeldAbortRes = await runLiveLoadValidation({
+      runId: 'p52lockrel',
+      profileId: 'smoke',
+      targetEnv: 'local',
+      targetUrl: 'http://127.0.0.1:3100',
+      localAllowlistOverride: ['http://127.0.0.1:3100'],
+      outDir: tempReportDir,
+      abortSignal: cancelController.signal,
+      lifecycleHooks: {
+        acquireRunOwnershipLock: async () => ({ runId: 'p52lockrel', release: releaseSpy }),
+        seed: async () => {
+          cancelController.abort('cancel_with_lock');
+        },
+        cleanup: async () => {},
+        verifyCleanup: async () => ZERO_CLEANUP_COUNTS,
+      },
+    });
+    expect(lockHeldAbortRes.sloEvaluation.overallStatus).toBe('CANCELLED');
+    expect(releaseSpy).toHaveBeenCalledTimes(1);
+
     // Invoke real CLI script against blocked staging target -> must exit non-zero and emit BLOCKED report without "Preflight ready"
     let cliExit = 0;
     let cliStdout = '';

@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import type { PostgresDatabaseAdapter } from './adapters';
+import type { DatabaseRunLockHandle, PostgresDatabaseAdapter } from './adapters';
 import {
   assertLoadArtifactSafe,
   buildSyntheticCleanupSql,
@@ -60,6 +60,9 @@ export interface LiveRunLifecycleContext {
 
 export interface LiveRunLifecycleHooks {
   readonly verifyDatabaseIsolation?: () => Promise<{ readonly databaseName: string; readonly pgVersion: string }>;
+  readonly acquireRunOwnershipLock?: (
+    runId: string
+  ) => Promise<DatabaseRunLockHandle | { readonly release: () => Promise<void> }>;
   readonly seed?: (ctx: LiveRunLifecycleContext) => Promise<void | SyntheticRunManifest>;
   readonly collectPgTelemetry?: (ctx: LiveRunLifecycleContext) => Promise<PgTelemetrySummary>;
   readonly cleanup?: (ctx: LiveRunLifecycleContext) => Promise<void>;
@@ -179,6 +182,9 @@ function buildEffectiveHooks(input: RunLiveLoadValidationInput): LiveRunLifecycl
   return {
     verifyDatabaseIsolation:
       hooks.verifyDatabaseIsolation ?? (adapter ? () => adapter.verifyDatabaseIsolation() : undefined),
+    acquireRunOwnershipLock:
+      hooks.acquireRunOwnershipLock ??
+      (adapter ? (runId: string) => adapter.acquireRunOwnershipLock(runId) : undefined),
     seed:
       hooks.seed ??
       (adapter
@@ -319,12 +325,14 @@ export async function runLiveLoadValidation(
 
   if (
     mandatoryLifecycleRequired &&
-    (!effectiveHooks.seed ||
+    (!effectiveHooks.acquireRunOwnershipLock ||
+      !effectiveHooks.seed ||
       !effectiveHooks.collectPgTelemetry ||
       !effectiveHooks.cleanup ||
       !effectiveHooks.verifyCleanup)
   ) {
     const missingNames = [
+      !effectiveHooks.acquireRunOwnershipLock ? 'acquireRunOwnershipLock' : null,
       !effectiveHooks.seed ? 'seed' : null,
       !effectiveHooks.collectPgTelemetry ? 'collectPgTelemetry' : null,
       !effectiveHooks.cleanup ? 'cleanup' : null,
@@ -436,10 +444,15 @@ export async function runLiveLoadValidation(
   let shouldRunCleanup = false;
   let cleanupVerification: SyntheticCleanupVerificationResult | null = null;
   let cleanupStatus: SyntheticCleanupStatus = 'NOT_REQUIRED';
+  let heldRunLock: { readonly release: () => Promise<void> } | null = null;
 
   try {
     if (!cancelled && effectiveHooks.verifyDatabaseIsolation) {
       await effectiveHooks.verifyDatabaseIsolation();
+    }
+
+    if (!cancelled && effectiveHooks.acquireRunOwnershipLock) {
+      heldRunLock = await effectiveHooks.acquireRunOwnershipLock(runId);
     }
 
     if (!cancelled && effectiveHooks.seed) {
@@ -566,6 +579,18 @@ export async function runLiveLoadValidation(
           requiresEphemeralDbReset: true,
           details: [cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)],
         };
+      }
+    }
+    if (heldRunLock) {
+      try {
+        await heldRunLock.release();
+      } catch (lockReleaseErr) {
+        if (!executionError) {
+          executionError =
+            lockReleaseErr instanceof Error
+              ? lockReleaseErr.message
+              : String(lockReleaseErr);
+        }
       }
     }
   }

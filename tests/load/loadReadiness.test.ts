@@ -775,5 +775,15 @@ describe('Phase 5.2 Live Staging Readiness, Schema Seed, Scenarios & Reporting C
     expect(workflowYml).not.toContain('skipping live staging cleanup');
     expect(workflowYml).toContain('if: always()');
     expect(workflowYml).not.toContain('Preflight ready');
+    expect(workflowYml).toContain('manual-load-test-${{ inputs.target_env }}');
+    expect(workflowYml).toContain('continue-on-error: true');
+    expect(workflowYml).toContain('load-tests/reports/pg-telemetry-diagnostics-');
+
+    const adaptersSource = readFileSync(
+      path.join(repoRoot, 'load-tests/lib/adapters.ts'),
+      'utf8'
+    );
+    expect(adaptersSource).not.toContain('PG_TELEMETRY_BUNDLE_SQL');
+    expect(adaptersSource).not.toContain('compat_noop');
   });
 });

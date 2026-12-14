@@ -237,4 +237,40 @@ BANK_EXAM_ID="$(read_manifest_field "$TMP_DIR/manifest_bank.json" "m.examId")"
 # 10. Execute PostgreSQL 16 telemetry probes end-to-end
 psql_cmd -f load-tests/sql/pg_telemetry_probes.sql >/dev/null
 
-echo "PASS: Generated load seed collision guard, advisory serialization, full bank constraints, PG telemetry probes, and manifest teardown verified on $PGDATABASE"
+# 11. Verify database-backed lifecycle ownership advisory lock serializes concurrent runs across operators/refs
+LOCK_READY_FILE="$TMP_DIR/db_owner_lock_ready"
+{
+  echo "SELECT CASE WHEN pg_try_advisory_lock(hashtext('ep-load-test-db-owner'), 1) THEN 't' ELSE 'f' END;"
+  echo "\\! touch '$LOCK_READY_FILE'"
+  echo "SELECT pg_sleep(1.2);"
+  echo "SELECT pg_advisory_unlock(hashtext('ep-load-test-db-owner'), 1);"
+} | psql -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" -X -t -A -v ON_ERROR_STOP=1 > "$TMP_DIR/db_owner_s1.out" 2>&1 &
+PID_DB_LOCK=$!
+
+for _ in $(seq 1 50); do
+  if [ -f "$LOCK_READY_FILE" ]; then
+    break
+  fi
+  sleep 0.1
+done
+if [ ! -f "$LOCK_READY_FILE" ]; then
+  echo "Timed out waiting for DB owner advisory lock Session 1"
+  wait "$PID_DB_LOCK" || true
+  exit 1
+fi
+
+second_acquire="$(psql -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" -X -t -A -v ON_ERROR_STOP=1 -c "SELECT CASE WHEN pg_try_advisory_lock(hashtext('ep-load-test-db-owner'), 1) THEN 't' ELSE 'f' END;")"
+if [ "$second_acquire" != "f" ]; then
+  echo "Expected concurrent second run to be rejected by active DB ownership lock (got '$second_acquire')"
+  wait "$PID_DB_LOCK" || true
+  exit 1
+fi
+
+wait "$PID_DB_LOCK"
+reacquired="$(psql -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" -X -t -A -v ON_ERROR_STOP=1 -c "SELECT pg_try_advisory_lock(hashtext('ep-load-test-db-owner'), 1), pg_advisory_unlock(hashtext('ep-load-test-db-owner'), 1);")"
+if ! echo "$reacquired" | grep -q "^t|t$"; then
+  echo "Expected DB ownership lock to be acquirable again after Session 1 release (got '$reacquired')"
+  exit 1
+fi
+
+echo "PASS: Generated load seed collision guard, DB-backed lifecycle lock, full bank constraints, PG telemetry probes, and manifest teardown verified on $PGDATABASE"
