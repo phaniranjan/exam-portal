@@ -26,6 +26,81 @@ export class CsrfForbiddenError extends AuthorizationError {
   }
 }
 
+export class PayloadTooLargeError extends Error {
+  constructor(message = 'Request payload exceeds maximum permitted size.') {
+    super(message);
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
+export class InvalidJsonBodyError extends Error {
+  constructor(message = 'Invalid JSON request body.') {
+    super(message);
+    this.name = 'InvalidJsonBodyError';
+  }
+}
+
+/**
+ * Reads and parses a JSON request body while strictly enforcing `maxBytes` across both
+ * declared Content-Length and chunked transfer streams so oversized requests fail closed (413).
+ */
+export async function readBoundedJsonBody<T = Record<string, unknown>>(
+  req: Request,
+  maxBytes = 64 * 1024
+): Promise<T> {
+  const declaredLenHeader = req.headers.get('content-length')?.trim();
+  if (declaredLenHeader) {
+    const declaredLen = Number(declaredLenHeader);
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      throw new PayloadTooLargeError(
+        `Request payload exceeds maximum permitted size of ${maxBytes} bytes.`
+      );
+    }
+  }
+
+  let textBody: string;
+  if (req.body) {
+    const reader = req.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    const chunks: string[] = [];
+    let totalBytes = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new PayloadTooLargeError(
+            `Request payload exceeds maximum permitted size of ${maxBytes} bytes.`
+          );
+        }
+        chunks.push(decoder.decode(value, { stream: true }));
+      }
+    }
+    chunks.push(decoder.decode());
+    textBody = chunks.join('');
+  } else {
+    textBody = await req.text();
+    if (Buffer.byteLength(textBody, 'utf8') > maxBytes) {
+      throw new PayloadTooLargeError(
+        `Request payload exceeds maximum permitted size of ${maxBytes} bytes.`
+      );
+    }
+  }
+
+  if (!textBody.trim()) {
+    throw new InvalidJsonBodyError('Invalid JSON request body.');
+  }
+
+  try {
+    return JSON.parse(textBody) as T;
+  } catch {
+    throw new InvalidJsonBodyError('Invalid JSON request body.');
+  }
+}
+
 export interface AuthenticatedUser {
   userId: string;
   email: string | null;

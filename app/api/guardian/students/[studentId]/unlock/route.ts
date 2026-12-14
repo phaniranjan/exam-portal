@@ -72,7 +72,10 @@ export async function POST(
       studentUserId: normalizedStudentId,
     });
 
-    return NextResponse.json({ credential }, { status: 200 });
+    return NextResponse.json(
+      { credential },
+      { status: 200, headers: { 'Cache-Control': 'no-store' } }
+    );
   } catch (err) {
     return toGuardianErrorResponse(err);
   }

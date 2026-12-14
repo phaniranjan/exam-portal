@@ -22,7 +22,7 @@ export async function POST(req: NextRequest) {
           alreadyExpiredOrRevoked: false,
           cookieCleared: true,
         },
-        { status: 200 }
+        { status: 200, headers: { 'Cache-Control': 'no-store' } }
       );
       clearStudentSessionCookie(res);
       return res;
@@ -42,7 +42,7 @@ export async function POST(req: NextRequest) {
         alreadyExpiredOrRevoked: result.alreadyExpiredOrRevoked,
         cookieCleared: true,
       },
-      { status: 200 }
+      { status: 200, headers: { 'Cache-Control': 'no-store' } }
     );
     clearStudentSessionCookie(res);
     return res;

@@ -23,6 +23,8 @@ export const MathText: React.FC<MathTextProps> = ({ text, className = '' }) => {
           const html = katex.renderToString(math, {
             displayMode: true,
             throwOnError: false,
+            trust: false,
+            maxExpand: 500,
           });
           return (
             <span
@@ -40,6 +42,8 @@ export const MathText: React.FC<MathTextProps> = ({ text, className = '' }) => {
           const html = katex.renderToString(math, {
             displayMode: false,
             throwOnError: false,
+            trust: false,
+            maxExpand: 500,
           });
           return (
             <span
