@@ -67,15 +67,16 @@ flowchart LR
   - `admin_audit_logs` tracking all administrative mutations (`SEC-009`).
 - **Exit Criteria:** Four-eyes constraint verified by integration tests (`preparer !== reviewer`); historical & generated versions immutable once published/started; generator fails closed on insufficient eligible questions; re-evaluation preserves original scores.
 
-### Phase 4 — Bulk 20-Year Python/Gemini PDF Ingestion & Quality Review (Operational MVP Prerequisite)
-- **Objective:** Digitize ~20 years of historical AISSEE/JNVST papers across digital and scanned PDFs accurately with AI assistance, advisory classification/confidence signals, and mandatory human verification.
+### Phase 4 — Bulk 20-Year Python/Gemini PDF Ingestion, Quality Review & Coverage Readiness *(4.1–4.2 Software Implemented; Multi-Year Archive Ingestion Pending)*
+- **Objective:** Digitize ~20 years of historical AISSEE/JNVST papers across digital and scanned PDFs accurately with AI assistance, advisory classification/confidence signals, mandatory human verification, and auditable readiness tracking.
 - **Dependencies:** Phase 3 Question Bank & Object Storage ready; durable queue (`OD-ARCH-02`) selected.
 - **Deliverables:**
-  - Standalone Python worker (`/ingestion`) using `pdf2image`, `google-genai`, and Pydantic/JSON Schema validation + `pytest` suite.
+  - Standalone Python worker (`/ingestion`) using `pdf2image`, `google-genai`, and Pydantic/JSON Schema validation + `pytest` suite (`Phase 4.1.1` hardened).
   - Single & bulk PDF batch upload (`ingestion_batches`, `ingestion_jobs`) with SHA-256 duplicate PDF detection, digital & scanned/OCR page processing, per-document retries/partial-batch failure isolation, and copyright verification metadata (`FR-017`, `FR-020`, `SEC-008`).
   - Diagram cropping, shared passage linking, LaTeX math formatting, AI-assisted classification suggestions (`subject`, `topic`, `subtopic`, `difficulty`), near-duplicate detection (`text_fingerprint`), advisory `confidence_score` signals, and bounding-box/page provenance capture.
-  - Extraction quality dashboard, prioritized review queues, manual fallback correction workflow for degraded/failed scans, and side-by-side PDF review UI (`FR-018`) requiring independent answer-key verification and four-eyes approval before promoting drafts to `question_versions`.
-- **Exit Criteria:** Multi-year sample AISSEE Class 6 & 9 PDFs (digital & scanned) bulk-ingested, partial batch failures isolated, answers & classifications independently verified against source PDFs, approved by a second reviewer, and playable as both historical papers and generated mocks.
+  - Extraction quality dashboard, prioritized review queues, manual fallback correction workflow for degraded/failed scans, and side-by-side PDF review UI (`FR-018`) requiring independent answer-key verification and four-eyes approval before promoting drafts to `question_versions` (`Phase 4.1.2`, `022`).
+  - **Phase 4.2 Content Coverage & Readiness (`[Implemented]`):** Exam/class/year/paper coverage matrix, `MEASURED | UNMEASURED | PENDING_REVIEW | BLOCKED` metrics, 9-gate readiness engine separating historical playback from mock-generation eligibility, verified `expected_question_count` & four-eyes classification verification (`023`), CSV export, and `/admin/coverage` drill-down console (`docs/PHASE_4_2_CONTENT_COVERAGE_READINESS.md`).
+- **Exit Criteria:** Multi-year sample AISSEE Class 6 & 9 PDFs (digital & scanned) bulk-ingested, partial batch failures isolated, answers & classifications independently verified against source PDFs, approved by a second reviewer, verified `READY` in `/admin/coverage`, and playable as both historical papers and generated mocks.
 
 ### Phase 5 — Pilot, Performance, Security & Infrastructure Validation *(5.1 Readiness Implemented; 500-User Staging Gate Pending)*
 - **Objective:** Validate scalability, security, reliability, and child-privacy compliance under realistic load before public launch.

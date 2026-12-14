@@ -132,3 +132,11 @@ export function assertSafeLearningPlanPayload(value: unknown, currentPath = 'roo
 export function assertSafeIngestionReportPayload(value: unknown, currentPath = 'root'): void {
   assertNoForbiddenKeys(value, FORBIDDEN_INGESTION_REPORT_KEYS, currentPath);
 }
+
+/**
+ * Enforces zero leakage of answer keys, raw extraction JSON, storage paths, signed URLs,
+ * or secrets on Content Coverage & Readiness API/SSR payloads.
+ */
+export function assertSafeCoverageReportPayload(value: unknown, currentPath = 'root'): void {
+  assertNoForbiddenKeys(value, FORBIDDEN_INGESTION_REPORT_KEYS, currentPath);
+}

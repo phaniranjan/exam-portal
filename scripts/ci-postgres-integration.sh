@@ -55,7 +55,9 @@ psql -h "$PG_HOST" -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
   -f supabase/migrations/021_unified_student_analytics.sql \
   -f tests/db/migration_021_postgres_integration.sql \
   -f supabase/migrations/022_ingestion_quality_audit_and_review_hardening.sql \
-  -f tests/db/migration_022_postgres_integration.sql
+  -f tests/db/migration_022_postgres_integration.sql \
+  -f supabase/migrations/023_content_coverage_and_readiness.sql \
+  -f tests/db/migration_023_postgres_integration.sql
 
 bash tests/db/test_load_seed_collision_guard.sh
 bash tests/db/test_migration_007_session_rotation_race.sh
@@ -166,6 +168,14 @@ if psql -h "$PG_HOST" -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
   exit 1
 fi
 
+psql -h "$PG_HOST" -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+  -c "INSERT INTO public.profiles (id, account_type, auth_provider, external_subject_id, display_name, account_status) VALUES ('44444444-4444-4444-4444-444444440023', 'staff', 'supabase_auth', 'sub-guard-023', 'Guard Staff 023', 'active') ON CONFLICT (id) DO NOTHING; INSERT INTO public.admin_audit_logs (actor_user_id, actor_role, action, target_type, target_id, metadata_json) VALUES ('44444444-4444-4444-4444-444444440023', 'admin', 'INGESTION_DOCUMENT_EXPECTED_COUNT_UPDATED', 'source_document', 'guard-023', '{}'::jsonb);"
+if psql -h "$PG_HOST" -U postgres -d exam_portal_test -v ON_ERROR_STOP=1 \
+  -f supabase/rollbacks/023_content_coverage_and_readiness_rollback.sql; then
+  echo "Rollback 023 should have refused because Phase 4.2 expected-count audit metadata exists"
+  exit 1
+fi
+
 psql -h "$PG_HOST" -U postgres -d postgres -v ON_ERROR_STOP=1 \
   -c "DROP DATABASE IF EXISTS exam_portal_lifecycle_guard_test;" \
   -c "CREATE DATABASE exam_portal_lifecycle_guard_test;"
@@ -252,6 +262,10 @@ psql -h "$PG_HOST" -U postgres -d exam_portal_rollback_test -v ON_ERROR_STOP=1 \
   -f supabase/rollbacks/022_ingestion_quality_audit_and_review_hardening_rollback.sql \
   -f tests/db/migration_013_postgres_integration.sql \
   -f supabase/migrations/022_ingestion_quality_audit_and_review_hardening.sql \
-  -f tests/db/migration_022_postgres_integration.sql
+  -f tests/db/migration_022_postgres_integration.sql \
+  -f supabase/migrations/023_content_coverage_and_readiness.sql \
+  -f supabase/rollbacks/023_content_coverage_and_readiness_rollback.sql \
+  -f supabase/migrations/023_content_coverage_and_readiness.sql \
+  -f tests/db/migration_023_postgres_integration.sql
 
 PGDATABASE=exam_portal_rollback_test bash tests/db/test_load_seed_collision_guard.sh

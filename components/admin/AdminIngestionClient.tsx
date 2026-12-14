@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useState } from 'react';
 import {
@@ -535,9 +536,18 @@ export default function AdminIngestionClient({
               Private PDF upload with SHA-256 duplicate checks, asynchronous Python/Gemini extraction, quality &amp; audit reporting, and mandatory four-eyes human review before Question Bank promotion.
             </p>
           </div>
-          <div className="inline-flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-950">
-            <ShieldAlert className="h-4 w-4 text-amber-800" />
-            <span>Zero Auto-Publication: AI drafts always require 4-eyes approval</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              href="/admin/coverage"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
+            >
+              <BarChart3 className="h-4 w-4" />
+              <span>Coverage &amp; Readiness Matrix</span>
+            </Link>
+            <div className="inline-flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-950">
+              <ShieldAlert className="h-4 w-4 text-amber-800" />
+              <span>Zero Auto-Publication: AI drafts always require 4-eyes approval</span>
+            </div>
           </div>
         </div>
 

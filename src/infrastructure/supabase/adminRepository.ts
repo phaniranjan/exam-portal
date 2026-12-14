@@ -37,7 +37,22 @@ import {
   AdminMockService,
   type AdminMockRepository,
 } from '@/src/application/services/adminMockService';
-import type { AdminMockPaperQuestionItemDto } from '@/src/application/dto/admin';
+import {
+  AdminCoverageService,
+  type AdminCoverageRepository,
+  type CoverageDocumentRawSummary,
+} from '@/src/application/services/adminCoverageService';
+import type {
+  AdminCoverageAuditSummaryItem,
+  AdminCoverageQuestionReadinessDetail,
+  AdminCoverageSourceDocumentDetail,
+  AdminMockPaperQuestionItemDto,
+} from '@/src/application/dto/admin';
+import type {
+  CoverageMatrixInputRow,
+  CoverageTargetType,
+  NormalizedCoverageMatrixFilter,
+} from '@/src/domain/admin/coverageReadiness';
 import type {
   GeneratedMockPaperRecord,
   GeneratedPaperRunRecord,
@@ -2499,4 +2514,159 @@ export class SupabaseAdminMockRepository implements AdminMockRepository {
 
 export function createAdminMockService(actorUserId: string): AdminMockService {
   return new AdminMockService(new SupabaseAdminMockRepository(actorUserId));
+}
+
+export class SupabaseAdminCoverageRepository implements AdminCoverageRepository {
+  private readonly normalizedActorUserId: string;
+
+  constructor(actorUserId: string) {
+    const trimmed = actorUserId?.trim() ?? '';
+    if (!trimmed) {
+      throw new Error('Authenticated staff actorUserId is required for AdminCoverageRepository.');
+    }
+    this.normalizedActorUserId = trimmed;
+  }
+
+  private getClient(reason: string) {
+    return createPrivilegedServiceRoleClient({
+      authorizedBy: 'rbac_admin',
+      reason,
+      actorId: this.normalizedActorUserId,
+    });
+  }
+
+  async fetchCoverageRaw(filter: NormalizedCoverageMatrixFilter): Promise<{
+    readonly documentSummary: CoverageDocumentRawSummary;
+    readonly items: readonly CoverageMatrixInputRow[];
+  }> {
+    const client = this.getClient('Aggregate content coverage & readiness metrics in PostgreSQL');
+    const { data, error } = await client.rpc('admin_get_content_coverage_raw', {
+      p_exam_id: filter.examId ?? null,
+      p_target_class: filter.targetClass ?? null,
+      p_year: filter.year ?? null,
+      p_year_from: filter.yearFrom ?? null,
+      p_year_to: filter.yearTo ?? null,
+      p_pdf_kind: filter.pdfKind ?? null,
+      p_ingestion_status: filter.ingestionStatus ?? null,
+    });
+    if (error || !data || typeof data !== 'object') {
+      throw mapAdminDbError(error ?? { message: 'Failed to load content coverage report' });
+    }
+    const payload = data as {
+      documentSummary?: CoverageDocumentRawSummary;
+      items?: CoverageMatrixInputRow[];
+    };
+    if (!payload.documentSummary || !Array.isArray(payload.items)) {
+      throw new Error('Malformed content coverage response from PostgreSQL.');
+    }
+    return {
+      documentSummary: payload.documentSummary,
+      items: payload.items,
+    };
+  }
+
+  async fetchPaperReadinessDetailRaw(
+    targetType: CoverageTargetType,
+    targetId: string
+  ): Promise<{
+    readonly row: CoverageMatrixInputRow;
+    readonly sourceDocuments: readonly AdminCoverageSourceDocumentDetail[];
+    readonly questions: readonly AdminCoverageQuestionReadinessDetail[];
+    readonly reviewHistory: readonly AdminCoverageAuditSummaryItem[];
+  } | null> {
+    const client = this.getClient('Load paper/document readiness drill-down from PostgreSQL');
+    const { data, error } = await client.rpc('admin_get_paper_readiness_detail_raw', {
+      p_target_type: targetType,
+      p_target_id: targetId,
+    });
+    if (error) {
+      if (error.code === 'P0002') {
+        return null;
+      }
+      throw mapAdminDbError(error);
+    }
+    if (!data || typeof data !== 'object') {
+      return null;
+    }
+    const payload = data as {
+      row?: CoverageMatrixInputRow;
+      sourceDocuments?: AdminCoverageSourceDocumentDetail[];
+      questions?: AdminCoverageQuestionReadinessDetail[];
+      reviewHistory?: AdminCoverageAuditSummaryItem[];
+    };
+    if (!payload.row) return null;
+    return {
+      row: payload.row,
+      sourceDocuments: Array.isArray(payload.sourceDocuments) ? payload.sourceDocuments : [],
+      questions: Array.isArray(payload.questions) ? payload.questions : [],
+      reviewHistory: Array.isArray(payload.reviewHistory) ? payload.reviewHistory : [],
+    };
+  }
+
+  async setSourceDocumentExpectedQuestionsTx(input: {
+    readonly actorUserId: string;
+    readonly actorRole: 'admin' | 'content_manager';
+    readonly sourceDocumentId: string;
+    readonly expectedQuestionCount: number | null;
+  }): Promise<{
+    readonly sourceDocumentId: string;
+    readonly expectedQuestionCount: number | null;
+    readonly verifiedAt: string | null;
+  }> {
+    const client = this.getClient('Update verified expected_question_count on source_document');
+    const { data, error } = await client.rpc('admin_set_source_document_expected_questions_tx', {
+      p_actor_user_id: input.actorUserId,
+      p_actor_role: input.actorRole,
+      p_source_document_id: input.sourceDocumentId,
+      p_expected_question_count: input.expectedQuestionCount,
+    });
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(error ?? { message: 'Failed to update expected question count' });
+    }
+    return {
+      sourceDocumentId: String(row.id),
+      expectedQuestionCount:
+        typeof row.expected_question_count === 'number' ? row.expected_question_count : null,
+      verifiedAt: row.expected_question_count_verified_at
+        ? String(row.expected_question_count_verified_at)
+        : null,
+    };
+  }
+
+  async verifyExtractedClassificationTx(input: {
+    readonly actorUserId: string;
+    readonly actorRole: 'admin' | 'reviewer';
+    readonly draftId: string;
+    readonly subjectId: string;
+    readonly sectionId: string;
+    readonly topicLabel: string;
+    readonly notes: string | null;
+  }): Promise<{
+    readonly draftId: string;
+    readonly classificationVerifiedAt: string;
+  }> {
+    const client = this.getClient('Verify extracted draft subject/topic classification atomically');
+    const { data, error } = await client.rpc('admin_verify_extracted_classification_tx', {
+      p_actor_user_id: input.actorUserId,
+      p_actor_role: input.actorRole,
+      p_draft_id: input.draftId,
+      p_subject_id: input.subjectId,
+      p_section_id: input.sectionId,
+      p_topic_label: input.topicLabel,
+      p_notes: input.notes,
+    });
+    const row = firstRpcRow(data);
+    if (error || !row) {
+      throw mapAdminDbError(error ?? { message: 'Failed to verify draft classification' });
+    }
+    return {
+      draftId: String(row.id),
+      classificationVerifiedAt: String(row.classification_verified_at),
+    };
+  }
+}
+
+export function createAdminCoverageService(actorUserId: string): AdminCoverageService {
+  return new AdminCoverageService(new SupabaseAdminCoverageRepository(actorUserId));
 }

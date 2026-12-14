@@ -81,6 +81,7 @@ Vitest (`npm run test:run`), ESLint (`npm run lint`), TypeScript checks (`npm ru
   4. **Multi-tab conflict:** Open same attempt in Tab 2, verify conflict notice prevents silent data loss.
   5. **Timer expiry (`TIME_EXPIRED`):** Deadline expires → automatic submission with zero grace period using last synchronized responses → persistent `/results/[attemptId]` view.
 - Admin journey: Upload PDF → inspect extracted draft → verify independent answer-key verification & self-approval block → approve as second reviewer → verify visible on student `/dashboard`.
+- **Phase 4.2 Content Coverage & Readiness Gates (`[Implemented]`):** Domain unit tests (`src/domain/admin/coverageReadiness.test.ts` covering all 9 readiness gates, historical vs. mock eligibility separation, `UNMEASURED` missing/duplicate semantics, four-eyes & copyright checks, year gaps, formula-safe CSV), service & API RBAC/CSRF/no-leak tests (`tests/application/adminCoverageService.test.ts`, `tests/api/adminCoverageRoutes.test.ts`), Admin UI/boundary tests (`tests/components/adminCoverageClient.test.ts`, `tests/security/serverBoundary.test.ts`), and PostgreSQL 16 integration/trigger/RLS/rollback checks (`tests/db/migration_023_postgres_integration.sql`, `tests/db/migration_023.test.ts`). See [PHASE_4_2_CONTENT_COVERAGE_READINESS.md](./PHASE_4_2_CONTENT_COVERAGE_READINESS.md).
 
 ---
 
