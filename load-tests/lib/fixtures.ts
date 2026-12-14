@@ -324,6 +324,8 @@ export function buildSyntheticSeedSql(input: {
   const seedSql = [
     'BEGIN;',
     `-- Synthetic Phase 5.1 Load-Test Run Seed (runId=${runId}, namespace=${expectedPrefix})`,
+    "SET LOCAL lock_timeout = '5s';",
+    `SELECT pg_advisory_xact_lock(hashtext('ep-load-run-seed'), hashtext(${sqlLiteral(runId)}));`,
     'DO $$',
     'BEGIN',
     '  IF EXISTS (',
@@ -424,6 +426,8 @@ export function buildSyntheticCleanupSql(manifest: SyntheticRunManifest): string
   return [
     'BEGIN;',
     `-- Ownership-verified manifest cleanup for runId=${manifest.runId} (namespace=${expectedPrefix})`,
+    "SET LOCAL lock_timeout = '5s';",
+    `SELECT pg_advisory_xact_lock(hashtext('ep-load-run-seed'), hashtext(${sqlLiteral(normalizedRunId)}));`,
     'DO $$',
     'BEGIN',
     '  IF EXISTS (',
