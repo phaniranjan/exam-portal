@@ -764,7 +764,12 @@ export default function AdminIngestionClient({
             </p>
 
             {breakdowns.length > 0 && (
-              <div className="overflow-x-auto">
+              <div
+                tabIndex={0}
+                role="region"
+                aria-label="Quality report breakdown table"
+                className="overflow-x-auto"
+              >
                 <table className="min-w-full divide-y divide-slate-200 text-xs">
                   <thead className="bg-slate-50 text-left font-semibold uppercase text-slate-700">
                     <tr>
@@ -974,7 +979,12 @@ export default function AdminIngestionClient({
               No PDF ingestion batches registered yet.
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <div
+              tabIndex={0}
+              role="region"
+              aria-label="Ingestion batches table"
+              className="overflow-x-auto"
+            >
               <table className="min-w-full divide-y divide-slate-200 text-sm">
                 <thead className="bg-slate-50 text-left text-xs font-semibold uppercase text-slate-700">
                   <tr>
@@ -1610,7 +1620,12 @@ export default function AdminIngestionClient({
               No ingestion audit events recorded for the selected filters.
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <div
+              tabIndex={0}
+              role="region"
+              aria-label="Audit history table"
+              className="overflow-x-auto"
+            >
               <table className="min-w-full divide-y divide-slate-200 text-xs">
                 <thead className="bg-slate-50 text-left font-semibold uppercase text-slate-700">
                   <tr>
