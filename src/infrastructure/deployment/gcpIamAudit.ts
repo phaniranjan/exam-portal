@@ -124,21 +124,6 @@ function evaluateManagedBindingMatch(
   return actualExpr === match.expectedConditionExpression ? 'allowed' : 'condition_mismatch';
 }
 
-function isSensitiveProjectRole(role: string): boolean {
-  return (
-    role === 'roles/owner' ||
-    role === 'roles/editor' ||
-    role === 'roles/viewer' ||
-    role === 'roles/browser' ||
-    /^roles\/resourcemanager\./i.test(role) ||
-    /\.serviceAgent$/i.test(role) ||
-    /^roles\/secretmanager\./i.test(role) ||
-    /^roles\/run\./i.test(role) ||
-    /^roles\/artifactregistry\./i.test(role) ||
-    /^roles\/cloudsql\./i.test(role) ||
-    /^roles\/iam\./i.test(role)
-  );
-}
 
 interface ExpectedRoleAllowlist {
   readonly [role: string]: ReadonlySet<string>;
@@ -356,15 +341,16 @@ export function auditStagingIamPosture(
         continue;
       }
 
-      if (isSensitiveProjectRole(role)) {
-        findings.push({
-          resource: `project:${projectId}`,
-          role,
-          member,
-          ...(conditionTitle ? { conditionTitle } : {}),
-          reason: `Disallowed inherited project-level role '${role}' for '${member}'. Grant at resource/service level only.`,
-        });
-      }
+      // Deny-by-default: reject every direct project-level role/member/condition not explicitly allowlisted above
+      findings.push({
+        resource: `project:${projectId}`,
+        role,
+        member,
+        ...(conditionTitle ? { conditionTitle } : {}),
+        reason: binding.condition
+          ? `Disallowed conditional project-level role '${role}' for '${member}'.`
+          : `Disallowed unexpected project-level role '${role}' for '${member}'.`,
+      });
     }
   }
 

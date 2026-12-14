@@ -1317,7 +1317,74 @@ describe('Phase 5.5 cloud staging provisioning & activation validation (TDD)', (
     );
     expect(serviceAccountAsAdmin.passed).toBe(false);
 
-    // 7. End-to-end pre-mutation failure in provision-staging.sh (unapproved owner OR inherited run.developer) MUST abort BEFORE mutating IAM
+    // 6e. Strict deny-by-default direct project IAM audit: reject non-allowlisted predefined & custom project roles and conditional bindings
+    for (const unexpectedRole of [
+      'roles/compute.admin',
+      'roles/storage.admin',
+      'roles/container.admin',
+      'roles/serviceusage.serviceUsageAdmin',
+      'projects/exam-portal-stg-01/roles/customStagingOperator',
+    ]) {
+      const unexpectedRes = auditStagingIamPosture(
+        {
+          ...baseInput,
+          projectPolicy: {
+            bindings: [
+              ...(baseInput.projectPolicy.bindings ?? []),
+              { role: unexpectedRole, members: ['user:operator@example.org'] },
+            ],
+          },
+        },
+        { mode: 'preMutation' }
+      );
+      expect(unexpectedRes.passed).toBe(false);
+      expect(
+        unexpectedRes.findings.some((f) => f.role === unexpectedRole && f.member === 'user:operator@example.org')
+      ).toBe(true);
+    }
+
+    const unexpectedConditionalProjectRole = auditStagingIamPosture(
+      {
+        ...baseInput,
+        projectPolicy: {
+          bindings: [
+            ...(baseInput.projectPolicy.bindings ?? []),
+            {
+              role: 'roles/logging.viewer',
+              members: ['user:owner@example.org'],
+              condition: { title: 'temp-read', expression: 'request.time < timestamp("2027-01-01T00:00:00Z")' },
+            },
+          ],
+        },
+      },
+      { mode: 'preMutation' }
+    );
+    expect(unexpectedConditionalProjectRole.passed).toBe(false);
+    expect(
+      unexpectedConditionalProjectRole.findings.some(
+        (f) => f.role === 'roles/logging.viewer' && f.conditionTitle === 'temp-read'
+      )
+    ).toBe(true);
+
+    // Conditional approved owner MUST still fail
+    const conditionalOwner = auditStagingIamPosture(
+      {
+        ...baseInput,
+        projectPolicy: {
+          bindings: [
+            {
+              role: 'roles/owner',
+              members: ['user:owner@example.org'],
+              condition: { title: 'cond-owner', expression: 'true' },
+            },
+          ],
+        },
+      },
+      { mode: 'preMutation' }
+    );
+    expect(conditionalOwner.passed).toBe(false);
+
+    // 7. End-to-end pre-mutation failure in provision-staging.sh (unapproved owner, inherited run.developer, or unexpected roles/compute.admin / storage.admin) MUST abort BEFORE mutating IAM
     const provisionPath = path.join(repoRoot, 'infra/gcp/provision-staging.sh');
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'p55-iam-audit-'));
     try {
@@ -1332,6 +1399,8 @@ if [[ "$CMD" == "projects describe "* ]]; then echo "123456789012"; exit 0; fi
 if [[ "$CMD" == "projects get-iam-policy "* ]]; then
   if [ "\${MOCK_AUDIT_MODE:-clean}" = "inherited_run_dev" ]; then
     echo '{"bindings":[{"role":"roles/run.developer","members":["serviceAccount:exam-portal-staging-deployer@exam-portal-stg-01.iam.gserviceaccount.com"]}]}'
+  elif [ "\${MOCK_AUDIT_MODE:-clean}" = "unexpected_compute_admin" ]; then
+    echo '{"bindings":[{"role":"roles/owner","members":["user:owner@example.org"]},{"role":"roles/compute.admin","members":["user:owner@example.org"]}]}'
   else
     echo '{"bindings":[{"role":"roles/owner","members":["user:owner@example.org"]}]}'
   fi
@@ -1368,17 +1437,19 @@ exit 0
       ).toThrow();
       expect(existsSync(iamMutationsFile)).toBe(false);
 
-      expect(() =>
-        execFileSync(
-          'bash',
-          [provisionPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1', '--approved-admin', 'user:owner@example.org'],
-          {
-            env: { ...process.env, PATH: `${tmpDir}:${process.env.PATH ?? ''}`, MOCK_AUDIT_MODE: 'inherited_run_dev' },
-            stdio: 'pipe',
-          }
-        )
-      ).toThrow();
-      expect(existsSync(iamMutationsFile)).toBe(false);
+      for (const badAuditMode of ['inherited_run_dev', 'unexpected_compute_admin']) {
+        expect(() =>
+          execFileSync(
+            'bash',
+            [provisionPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1', '--approved-admin', 'user:owner@example.org'],
+            {
+              env: { ...process.env, PATH: `${tmpDir}:${process.env.PATH ?? ''}`, MOCK_AUDIT_MODE: badAuditMode },
+              stdio: 'pipe',
+            }
+          )
+        ).toThrow();
+        expect(existsSync(iamMutationsFile)).toBe(false);
+      }
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
