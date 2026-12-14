@@ -12,6 +12,8 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // k6 runtime scripts use virtual k6/* module specifiers & k6 globals:
+    "load-tests/k6/**",
   ]),
 ]);
 
