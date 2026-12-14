@@ -28,7 +28,7 @@ BEGIN
     VALUES (v_exam_id, v_exam_slug, 'AISSEE Load (pg16guard)', ARRAY[6,9]);
 
     INSERT INTO public.test_papers (id, exam_id, title, year, target_class, duration_minutes, total_marks, sections, is_published, is_student_visible, paper_origin)
-    VALUES (v_paper_id, v_exam_id, 'Synthetic Load pg16guard', 2025, 6, 150, 150, ARRAY['Mathematics'], true, true, 'GENERATED_MOCK');
+    VALUES (v_paper_id, v_exam_id, 'Synthetic Load pg16guard', 2025, 6, 150, 150, ARRAY['Mathematics'], true, true, 'CURATED_CUSTOM');
 
     INSERT INTO public.profiles (id, account_type, auth_provider, external_subject_id, display_name, target_class, account_status)
     VALUES

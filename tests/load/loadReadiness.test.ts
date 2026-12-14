@@ -189,6 +189,7 @@ describe('Phase 5.1 Run-Scoped Synthetic Fixtures & Fail-Closed Cleanup (TDD)', 
     expect(seeded.seedSql).toContain("USING ERRCODE = 'P0409'");
     expect(seeded.seedSql).toContain('public.exams');
     expect(seeded.seedSql).toContain('public.test_papers');
+    expect(seeded.seedSql).toContain("'CURATED_CUSTOM'");
     expect(seeded.seedSql).toContain('public.profiles');
     expect(seeded.seedSql).toContain('public.student_credentials');
 
