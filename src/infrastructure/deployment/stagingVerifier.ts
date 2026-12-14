@@ -84,9 +84,29 @@ export async function verifyDeployedStagingEndpoints(
   if (readyRes.status !== 200) {
     throw new Error(`/api/ready returned HTTP ${readyRes.status}`);
   }
-  const readyJson = JSON.parse(readyBody) as { status?: string };
+  const readyJson = JSON.parse(readyBody) as {
+    status?: string;
+    checks?: {
+      supabaseConfigured?: boolean;
+      serviceRoleConfigured?: boolean;
+      studentSessionConfigured?: boolean;
+      databaseReachable?: boolean;
+    };
+  };
   if (readyJson.status !== 'ready') {
     throw new Error(`/api/ready status was '${String(readyJson.status)}'`);
+  }
+  const checks = readyJson.checks;
+  if (
+    !checks ||
+    checks.supabaseConfigured !== true ||
+    checks.serviceRoleConfigured !== true ||
+    checks.studentSessionConfigured !== true ||
+    checks.databaseReachable !== true
+  ) {
+    throw new Error(
+      `/api/ready reported incomplete runtime readiness checks (databaseReachable=${String(checks?.databaseReachable)}, supabaseConfigured=${String(checks?.supabaseConfigured)}, serviceRoleConfigured=${String(checks?.serviceRoleConfigured)}, studentSessionConfigured=${String(checks?.studentSessionConfigured)}).`
+    );
   }
 
   for (const requiredHeader of [

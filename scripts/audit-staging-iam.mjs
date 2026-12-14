@@ -38,5 +38,5 @@ if (!result.passed) {
 }
 
 console.log(
-  `[IAM_AUDIT_PASSED] mode=${result.mode} temporaryExceptions=${result.temporaryExceptions.length} scopeBoundary="${result.scopeBoundary}"`
+  `[IAM_AUDIT_PASSED] mode=${result.mode} ancestorAuditStatus=${result.ancestorAuditStatus} temporaryExceptions=${result.temporaryExceptions.length} scopeBoundary="${result.scopeBoundary}"`
 );

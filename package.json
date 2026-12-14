@@ -14,6 +14,8 @@
     "test:e2e:smoke": "playwright test --grep @smoke",
     "test:load:smoke": "node scripts/run-load-smoke.mjs && npx vitest run tests/load/loadReadiness.test.ts tests/load/liveStagingRunner.test.ts tests/integration/loadHarnessSimulation.test.ts",
     "test:load:live": "node scripts/run-live-load.mjs",
+    "phase55:staging:validate": "node scripts/run-phase55-staging-validation.mjs",
+    "phase56:preflight": "node scripts/phase56-preflight.mjs",
     "verify:bundle": "node scripts/verify-bundle-security.mjs"
   },
   "dependencies": {
