@@ -447,7 +447,7 @@ describe('Phase 5.5 cloud staging provisioning & activation validation (TDD)', (
       expect(() =>
         execFileSync(
           'bash',
-          [scriptPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1'],
+          [scriptPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1', '--approved-admin', 'user:owner@example.org'],
           { env: { ...mockEnv, MOCK_GCLOUD_MODE: 'perm_denied' }, stdio: 'pipe' }
         )
       ).toThrow();
@@ -455,12 +455,12 @@ describe('Phase 5.5 cloud staging provisioning & activation validation (TDD)', (
       // Case 13: First run creates all resources; second run verifies existing resources idempotently
       execFileSync(
         'bash',
-        [scriptPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1'],
+        [scriptPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1', '--approved-admin', 'user:owner@example.org'],
         { env: mockEnv, stdio: 'pipe' }
       );
       const secondOut = execFileSync(
         'bash',
-        [scriptPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1'],
+        [scriptPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1', '--approved-admin', 'user:owner@example.org'],
         { env: mockEnv, encoding: 'utf8' }
       );
       expect(secondOut).toContain('verified');
@@ -477,7 +477,7 @@ describe('Phase 5.5 cloud staging provisioning & activation validation (TDD)', (
         expect(() =>
           execFileSync(
             'bash',
-            [scriptPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1'],
+            [scriptPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1', '--approved-admin', 'user:owner@example.org'],
             { env: { ...mockEnv, MOCK_GCLOUD_MODE: badWifMode }, stdio: 'pipe' }
           )
         ).toThrow();
@@ -497,6 +497,8 @@ describe('Phase 5.5 cloud staging provisioning & activation validation (TDD)', (
             'phaniranjan/exam-portal',
             '--region',
             'asia-south1',
+            '--approved-admin',
+            'user:owner@example.org',
           ],
           { env: mockEnv, stdio: 'pipe' }
         )
@@ -515,6 +517,8 @@ describe('Phase 5.5 cloud staging provisioning & activation validation (TDD)', (
           'phaniranjan/exam-portal',
           '--region',
           'asia-south1',
+          '--approved-admin',
+          'user:owner@example.org',
         ],
         { env: mockEnv, encoding: 'utf8' }
       );
@@ -638,7 +642,7 @@ describe('Phase 5.5 cloud staging provisioning & activation validation (TDD)', (
       // 2. Owner bootstrap via provision-staging.sh creates worker (--no-allow-unauthenticated) and binds deployer roles/run.invoker strictly
       execFileSync(
         'bash',
-        [provisionPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1'],
+        [provisionPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1', '--approved-admin', 'user:owner@example.org'],
         { env: envWithMock, stdio: 'pipe' }
       );
       expect(readFileSync(bindCallsFile, 'utf8').trim().split('\n')).toHaveLength(1);
@@ -978,6 +982,7 @@ describe('Phase 5.5 cloud staging provisioning & activation validation (TDD)', (
       githubRepo: 'phaniranjan/exam-portal',
       region: 'asia-south1',
       artifactRepo: 'exam-portal-staging',
+      approvedProjectAdmins: ['user:owner@example.org'],
       projectPolicy: {
         bindings: [
           { role: 'roles/owner', members: ['user:owner@example.org'] },
@@ -1272,7 +1277,47 @@ describe('Phase 5.5 cloud staging provisioning & activation validation (TDD)', (
     expect(unexpectedAgentCondition.passed).toBe(false);
     expect(unexpectedAgentCondition.findings.length).toBeGreaterThanOrEqual(2);
 
-    // 7. End-to-end pre-mutation failure in provision-staging.sh MUST abort BEFORE mutating any IAM binding
+    // 6d. Explicit project-admin allowlist: reject unlisted owners, arbitrary editors/viewers, service accounts on primitive roles, or conditional owners
+    const unapprovedEmptyAdminList = auditStagingIamPosture(
+      {
+        ...baseInput,
+        approvedProjectAdmins: [],
+      },
+      { mode: 'preMutation' }
+    );
+    expect(unapprovedEmptyAdminList.passed).toBe(false);
+    expect(unapprovedEmptyAdminList.findings.some((f) => f.role === 'roles/owner' && f.member === 'user:owner@example.org')).toBe(true);
+
+    const rogueOwnerAndEditor = auditStagingIamPosture(
+      {
+        ...baseInput,
+        projectPolicy: {
+          bindings: [
+            { role: 'roles/owner', members: ['user:owner@example.org', 'user:rogue-owner@example.org'] },
+            { role: 'roles/editor', members: ['user:rogue-editor@example.org', 'serviceAccount:extra-sa@exam-portal-stg-01.iam.gserviceaccount.com'] },
+            { role: 'roles/viewer', members: ['user:unexpected-viewer@example.org'] },
+          ],
+        },
+      },
+      { mode: 'preMutation' }
+    );
+    expect(rogueOwnerAndEditor.passed).toBe(false);
+    expect(rogueOwnerAndEditor.findings.some((f) => f.member === 'user:rogue-owner@example.org')).toBe(true);
+    expect(rogueOwnerAndEditor.findings.some((f) => f.member === 'user:rogue-editor@example.org')).toBe(true);
+    expect(rogueOwnerAndEditor.findings.some((f) => f.member === 'serviceAccount:extra-sa@exam-portal-stg-01.iam.gserviceaccount.com')).toBe(true);
+    expect(rogueOwnerAndEditor.findings.some((f) => f.member === 'user:unexpected-viewer@example.org')).toBe(true);
+
+    // Even an approved admin cannot hold roles/editor unconditionally unless permitted (only roles/owner permitted), and serviceAccount cannot be passed as an approved human admin
+    const serviceAccountAsAdmin = auditStagingIamPosture(
+      {
+        ...baseInput,
+        approvedProjectAdmins: ['serviceAccount:bot@exam-portal-stg-01.iam.gserviceaccount.com'],
+      },
+      { mode: 'preMutation' }
+    );
+    expect(serviceAccountAsAdmin.passed).toBe(false);
+
+    // 7. End-to-end pre-mutation failure in provision-staging.sh (unapproved owner OR inherited run.developer) MUST abort BEFORE mutating IAM
     const provisionPath = path.join(repoRoot, 'infra/gcp/provision-staging.sh');
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'p55-iam-audit-'));
     try {
@@ -1310,10 +1355,23 @@ exit 0
       );
       chmodSync(mockGcloud, 0o755);
 
+      // Without --approved-admin, existing user:owner@example.org MUST be rejected before any IAM mutation
       expect(() =>
         execFileSync(
           'bash',
           [provisionPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1'],
+          {
+            env: { ...process.env, PATH: `${tmpDir}:${process.env.PATH ?? ''}`, MOCK_AUDIT_MODE: 'clean' },
+            stdio: 'pipe',
+          }
+        )
+      ).toThrow();
+      expect(existsSync(iamMutationsFile)).toBe(false);
+
+      expect(() =>
+        execFileSync(
+          'bash',
+          [provisionPath, '--project-id', 'exam-portal-stg-01', '--github-repo', 'phaniranjan/exam-portal', '--region', 'asia-south1', '--approved-admin', 'user:owner@example.org'],
           {
             env: { ...process.env, PATH: `${tmpDir}:${process.env.PATH ?? ''}`, MOCK_AUDIT_MODE: 'inherited_run_dev' },
             stdio: 'pipe',

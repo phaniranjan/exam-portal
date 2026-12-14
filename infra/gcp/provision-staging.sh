@@ -12,6 +12,7 @@ PROJECT_NUMBER="${STAGING_GCP_PROJECT_NUMBER:-}"
 REGION="${STAGING_GCP_REGION:-asia-south1}"
 GITHUB_REPO="${GITHUB_REPOSITORY:-phaniranjan/exam-portal}"
 ARTIFACT_REPO="${STAGING_ARTIFACT_REPO:-exam-portal-staging}"
+APPROVED_ADMINS_CSV="${STAGING_APPROVED_PROJECT_ADMINS:-}"
 DRY_RUN=false
 
 while [ "$#" -gt 0 ]; do
@@ -39,6 +40,11 @@ while [ "$#" -gt 0 ]; do
     --artifact-repo)
       [ "$#" -ge 2 ] || { echo "Missing value for --artifact-repo" >&2; exit 2; }
       ARTIFACT_REPO="$2"
+      shift 2
+      ;;
+    --approved-admin)
+      [ "$#" -ge 2 ] || { echo "Missing value for --approved-admin" >&2; exit 2; }
+      APPROVED_ADMINS_CSV="${APPROVED_ADMINS_CSV:+${APPROVED_ADMINS_CSV},}$2"
       shift 2
       ;;
     --dry-run)
@@ -445,6 +451,7 @@ run_iam_audit() {
     AUDIT_GITHUB_REPO="${GITHUB_REPO}" \
     AUDIT_REGION="${REGION}" \
     AUDIT_ARTIFACT_REPO="${ARTIFACT_REPO}" \
+    AUDIT_APPROVED_ADMINS="${APPROVED_ADMINS_CSV}" \
     AUDIT_PROJ_POL="${proj_pol:-null}" \
     AUDIT_AR_POL="${ar_pol:-null}" \
     AUDIT_DEP_POL="${dep_pol:-null}" \
@@ -459,12 +466,17 @@ run_iam_audit() {
     AUDIT_WRK_CR_POL="${wrk_cr_pol:-null}" \
     node -e '
       const parseOpt = (v) => (!v || v === "null" ? null : JSON.parse(v));
+      const approvedProjectAdmins = (process.env.AUDIT_APPROVED_ADMINS || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
       console.log(JSON.stringify({
         projectId: process.env.AUDIT_PROJECT_ID,
         projectNumber: process.env.AUDIT_PROJECT_NUMBER,
         githubRepo: process.env.AUDIT_GITHUB_REPO,
         region: process.env.AUDIT_REGION,
         artifactRepo: process.env.AUDIT_ARTIFACT_REPO,
+        approvedProjectAdmins,
         projectPolicy: JSON.parse(process.env.AUDIT_PROJ_POL || "{}"),
         artifactRepoPolicy: parseOpt(process.env.AUDIT_AR_POL),
         serviceAccountPolicies: {

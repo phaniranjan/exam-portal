@@ -20,6 +20,7 @@ export interface GcpIamAuditInput {
   readonly githubRepo: string;
   readonly region: string;
   readonly artifactRepo: string;
+  readonly approvedProjectAdmins?: readonly string[];
   readonly projectPolicy: GcpIamPolicy;
   readonly artifactRepoPolicy?: GcpIamPolicy | null;
   readonly serviceAccountPolicies?: {
@@ -125,16 +126,17 @@ function evaluateManagedBindingMatch(
 
 function isSensitiveProjectRole(role: string): boolean {
   return (
+    role === 'roles/owner' ||
+    role === 'roles/editor' ||
+    role === 'roles/viewer' ||
+    role === 'roles/browser' ||
+    /^roles\/resourcemanager\./i.test(role) ||
     /\.serviceAgent$/i.test(role) ||
     /^roles\/secretmanager\./i.test(role) ||
     /^roles\/run\./i.test(role) ||
     /^roles\/artifactregistry\./i.test(role) ||
     /^roles\/cloudsql\./i.test(role) ||
-    role === 'roles/iam.workloadIdentityUser' ||
-    role === 'roles/iam.serviceAccountUser' ||
-    role === 'roles/iam.serviceAccountTokenCreator' ||
-    role === 'roles/iam.serviceAccountOpenIdTokenCreator' ||
-    role === 'roles/iam.serviceAccountAdmin'
+    /^roles\/iam\./i.test(role)
   );
 }
 
@@ -257,6 +259,21 @@ export function auditStagingIamPosture(
   const expectedWifPrincipal = `principalSet://iam.googleapis.com/projects/${projectNumber}/locations/global/workloadIdentityPools/github-staging-pool/attribute.repo_env/${githubRepo}:staging`;
   const expectedProjectManaged = getExpectedProjectManagedBindings(projectNumber);
 
+  const approvedAdminSet = new Set<string>();
+  for (const rawAdmin of input.approvedProjectAdmins ?? []) {
+    const adminMember = String(rawAdmin || '').trim();
+    if (!/^(user|group):[^\s@]+@[^\s@]+\.[^\s@]+$/i.test(adminMember)) {
+      findings.push({
+        resource: `project:${projectId}`,
+        role: 'roles/owner',
+        member: adminMember || '<empty>',
+        reason: `Invalid approvedProjectAdmins entry '${adminMember}': only explicit user: or group: principals are permitted.`,
+      });
+      continue;
+    }
+    approvedAdminSet.add(adminMember);
+  }
+
   // 1. Direct Project-Level IAM Audit (always fail-closed on unexpected/excess/conditional grants)
   for (const binding of input.projectPolicy.bindings ?? []) {
     const role = String(binding.role || '');
@@ -317,6 +334,16 @@ export function auditStagingIamPosture(
       }
 
       if (role === 'roles/owner') {
+        if (!approvedAdminSet.has(member)) {
+          findings.push({
+            resource: `project:${projectId}`,
+            role,
+            member,
+            ...(conditionTitle ? { conditionTitle } : {}),
+            reason: `Unapproved project owner '${member}'. Only explicitly allowlisted human/group administrators may hold roles/owner.`,
+          });
+          continue;
+        }
         if (binding.condition) {
           findings.push({
             resource: `project:${projectId}`,
