@@ -10,13 +10,16 @@ DECLARE
   v_guardian UUID := '53000000-0000-0000-0000-000000000003';
   v_question_1 UUID := 'd0000000-0000-0000-0000-000000000001';
   v_question_2 UUID := 'd0000000-0000-0000-0000-000000000002';
+  v_paper_1 UUID := 'b0000000-0000-0000-0000-000000000001';
+  v_attempt_1 UUID := 'e5300000-0000-0000-0000-000000000001';
+  v_attempt_2 UUID := 'e5300000-0000-0000-0000-000000000002';
   v_count INT;
   v_threw BOOLEAN;
   v_sqlstate TEXT;
   v_tbl TEXT;
   v_recovery_id UUID;
 BEGIN
-  -- 1. Provision isolated Student 1, Student 2, Guardian & bookmarks under service_role
+  -- 1. Provision isolated Student 1, Student 2, Guardian, bookmarks & attempts under service_role
   SET LOCAL ROLE service_role;
 
   INSERT INTO public.profiles (id, account_type, auth_provider, display_name, target_class, account_status)
@@ -31,6 +34,14 @@ BEGIN
     (v_student_1, v_question_1),
     (v_student_2, v_question_2)
   ON CONFLICT (user_id, question_id) DO NOTHING;
+
+  INSERT INTO public.user_attempts (
+    id, user_id, paper_id, status, started_at, expires_at, active_session_token
+  )
+  VALUES
+    (v_attempt_1, v_student_1, v_paper_1, 'IN_PROGRESS', now(), now() + interval '25 minutes', 'tok-phase53-1'),
+    (v_attempt_2, v_student_2, v_paper_1, 'IN_PROGRESS', now(), now() + interval '25 minutes', 'tok-phase53-2')
+  ON CONFLICT (id) DO NOTHING;
 
   -- Sensitive metadata JSONB check + append-only trigger check on account_recovery_events
   v_threw := false;
@@ -86,8 +97,6 @@ BEGIN
       'account_recovery_events',
       'bookmarked_questions',
       'user_attempts',
-      'attempt_evaluations',
-      'attempt_evaluation_items',
       'question_answer_keys',
       'admin_audit_logs',
       'student_practice_sessions',
@@ -105,6 +114,16 @@ BEGIN
         RAISE EXCEPTION 'Expected anon SELECT on public.% to fail with 42501', v_tbl;
       END IF;
     END LOOP;
+
+    SELECT COUNT(*) INTO v_count FROM public.attempt_evaluations;
+    IF v_count <> 0 THEN
+      RAISE EXCEPTION 'Expected anon SELECT on RLS-protected attempt_evaluations to return 0 rows, got %', v_count;
+    END IF;
+
+    SELECT COUNT(*) INTO v_count FROM public.attempt_evaluation_items;
+    IF v_count <> 0 THEN
+      RAISE EXCEPTION 'Expected anon SELECT on RLS-protected attempt_evaluation_items to return 0 rows, got %', v_count;
+    END IF;
 
     v_threw := false;
     BEGIN
@@ -147,16 +166,38 @@ BEGIN
       RAISE EXCEPTION 'Expected authenticated direct INSERT on bookmarked_questions to fail';
     END IF;
 
+    SELECT COUNT(*) INTO v_count FROM public.user_attempts WHERE user_id = v_student_1;
+    IF v_count <> 1 THEN
+      RAISE EXCEPTION 'Expected Student 1 authenticated SELECT to see 1 own user_attempt, got %', v_count;
+    END IF;
+
+    SELECT COUNT(*) INTO v_count FROM public.user_attempts WHERE user_id = v_student_2;
+    IF v_count <> 0 THEN
+      RAISE EXCEPTION 'Cross-student RLS violation: Student 1 saw % user_attempts belonging to Student 2', v_count;
+    END IF;
+
+    v_threw := false;
+    BEGIN
+      INSERT INTO public.user_attempts (user_id, paper_id) VALUES (v_student_1, v_paper_1);
+    EXCEPTION WHEN insufficient_privilege THEN
+      v_threw := true;
+    END;
+    IF NOT v_threw THEN
+      RAISE EXCEPTION 'Expected authenticated direct INSERT on user_attempts to fail';
+    END IF;
+
     FOREACH v_tbl IN ARRAY ARRAY[
       'profiles',
+      'user_roles',
+      'guardian_student_links',
+      'consent_records',
       'student_credentials',
       'auth_sessions',
       'account_recovery_events',
-      'user_attempts',
-      'attempt_evaluations',
       'question_answer_keys',
       'admin_audit_logs',
-      'student_practice_sessions'
+      'student_practice_sessions',
+      'student_practice_session_items'
     ]
     LOOP
       v_threw := false;
@@ -199,6 +240,16 @@ BEGIN
     SELECT COUNT(*) INTO v_count FROM public.bookmarked_questions WHERE user_id = v_student_1;
     IF v_count <> 0 THEN
       RAISE EXCEPTION 'Cross-student RLS violation: Student 2 saw % bookmarks belonging to Student 1', v_count;
+    END IF;
+
+    SELECT COUNT(*) INTO v_count FROM public.user_attempts WHERE user_id = v_student_2;
+    IF v_count <> 1 THEN
+      RAISE EXCEPTION 'Expected Student 2 to read 1 own user_attempt, got %', v_count;
+    END IF;
+
+    SELECT COUNT(*) INTO v_count FROM public.user_attempts WHERE user_id = v_student_1;
+    IF v_count <> 0 THEN
+      RAISE EXCEPTION 'Cross-student RLS violation: Student 2 saw % user_attempts belonging to Student 1', v_count;
     END IF;
 
     RESET ROLE;
