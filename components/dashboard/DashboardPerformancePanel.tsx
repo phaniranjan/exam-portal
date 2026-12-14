@@ -249,6 +249,13 @@ export default function DashboardPerformancePanel({
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <Link
+              href="/analytics"
+              className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/70 text-blue-800 dark:text-blue-200 text-xs sm:text-sm font-semibold transition-colors"
+            >
+              <TrendingUp className="w-4 h-4" />
+              <span>Full Analytics</span>
+            </Link>
+            <Link
               href="/results"
               className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs sm:text-sm font-semibold transition-colors"
             >
