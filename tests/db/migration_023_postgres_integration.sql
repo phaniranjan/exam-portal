@@ -25,6 +25,7 @@ DECLARE
   v_draft_id UUID;
   v_draft_rec public.extracted_questions%ROWTYPE;
   v_doc_rec public.source_documents%ROWTYPE;
+  v_res JSONB;
   v_cov JSONB;
   v_detail JSONB;
   v_row JSONB;
@@ -68,18 +69,13 @@ BEGIN
     WHERE s.exam_id = v_exam_id AND s.target_class = 9
     LIMIT 1;
 
-    INSERT INTO public.ingestion_batches (id, name, description, total_documents, status, created_by)
-    VALUES (v_batch_id, 'Phase 4.2 Coverage Test Batch', 'PG16 verification', 1, 'IN_PROGRESS', v_user_cm)
-    ON CONFLICT (id) DO NOTHING;
-
-    SELECT (public.admin_register_ingestion_document_tx(
-      v_user_cm, 'content_manager', v_batch_id, v_exam_id, 6, 2021, 'en', NULL,
-      'aissee-2021-c6.pdf', 'exam-source-pdfs', 'batches/023/aissee-2021-c6.pdf',
-      'application/pdf', 204800, repeat('e', 64), 'DIGITAL', 'NTA Official', 'https://example.org/2021',
-      true, 'Cleared', 'UNIQUE'
-    )).source_document_id INTO v_doc1_id;
-
-    v_job1_id := (SELECT id FROM public.ingestion_jobs WHERE source_document_id = v_doc1_id LIMIT 1);
+    v_res := public.ingestion_create_batch_document_and_job_tx(
+      v_user_cm, 'content_manager', v_batch_id, 'Phase 4.2 Coverage Test Batch', 1,
+      v_exam_id, 6, 2021, 'en', NULL, 'aissee-2021-c6.pdf', 'exam-source-pdfs', 'batches/023/aissee-2021-c6.pdf',
+      204800, repeat('e', 64), 1, 'DIGITAL', 'NTA Official', 'https://example.org/2021', true, 'Cleared', 'UNIQUE', true
+    );
+    v_doc1_id := (v_res -> 'sourceDocument' ->> 'id')::UUID;
+    v_job1_id := (v_res -> 'job' ->> 'id')::UUID;
 
     -- Verify expected_question_count starts NULL (UNMEASURED), then sets with audit + provenance
     SELECT * INTO v_doc_rec
@@ -90,26 +86,25 @@ BEGIN
       RAISE EXCEPTION 'Expected expected_question_count=50 verified by cm';
     END IF;
 
-    -- Save one extracted draft with UNKNOWN_TAXONOMY flag
+    -- Claim and complete exact job v_job1_id with one extracted draft carrying UNKNOWN_TAXONOMY flag
     UPDATE public.ingestion_jobs SET status = 'PROCESSING', worker_id = 'w-023', started_at = now() WHERE id = v_job1_id;
-    PERFORM * FROM public.worker_complete_ingestion_job_tx(
-      v_job1_id, 'w-023', 'DIGITAL', 10, '{}'::jsonb,
+    PERFORM public.ingestion_complete_job_tx(
+      v_job1_id, 'w-023', 10, 'DIGITAL',
       jsonb_build_array(jsonb_build_object(
-        'source_page', 1,
-        'question_number', 1,
-        'question_text', 'Coverage Q1 sample',
+        'sourcePage', 1,
+        'questionNumber', 1,
+        'questionText', 'Coverage Q1 sample',
         'options', jsonb_build_object('A', '1', 'B', '2', 'C', '3', 'D', '4'),
-        'suggested_correct_option', 'A',
-        'suggested_marks', 3,
-        'suggested_negative_marks', 0,
-        'suggested_topic_label', 'Fractions',
-        'confidence_score', 0.90,
-        'text_fingerprint', 'fp-023-1',
-        'extraction_flags', ARRAY['UNKNOWN_TAXONOMY'],
-        'validation_errors', '[]'::jsonb,
-        'raw_extraction_json', jsonb_build_object('question_number', 1, 'suggested_correct_option', 'A')
+        'suggestedCorrectOption', 'A',
+        'suggestedMarks', 3,
+        'suggestedNegativeMarks', 0,
+        'suggestedTopicLabel', 'Fractions',
+        'confidenceScore', 0.90,
+        'textFingerprint', 'fp-023-1',
+        'extractionFlags', jsonb_build_array('UNKNOWN_TAXONOMY'),
+        'validationErrors', '[]'::jsonb
       )),
-      v_user_cm
+      jsonb_build_object('pageCount', 10, 'pagesWithZeroQuestions', jsonb_build_array(), 'lowLegibilityPages', jsonb_build_array())
     );
     SELECT id INTO v_draft_id FROM public.extracted_questions WHERE source_document_id = v_doc1_id LIMIT 1;
 
