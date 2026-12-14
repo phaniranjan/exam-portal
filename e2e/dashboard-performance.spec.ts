@@ -315,10 +315,11 @@ test.describe('Phase 3.3.4.2 Dashboard Performance & Learning Panel E2E', () => 
 
     // Recent completed activities
     await expect(page.getByText('Mathematics Focused Practice')).toBeVisible();
-    await expect(page.getByText('Subject Practice')).toBeVisible();
+    await expect(page.getByText('Subject Practice', { exact: true })).toBeVisible();
     await expect(page.getByText('AISSEE Class 6 Mock Test 4')).toBeVisible();
     await expect(page.getByText('Mock Test', { exact: true })).toBeVisible();
     await expect(page.getByText('AISSEE 2023 Official Question Paper')).toBeVisible();
+    await expect(page.getByText('Official Paper', { exact: true })).toBeVisible();
     await expect(page.getByText('Legacy Aggregate')).toBeVisible();
 
     const reviewLinks = page.getByRole('link', { name: 'Review' });
