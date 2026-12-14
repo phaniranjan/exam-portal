@@ -165,6 +165,9 @@ describe('Phase 5.1 Run-Scoped Synthetic Fixtures & Fail-Closed Cleanup (TDD)', 
       runPrefix: 'run_beta_02',
     });
     expect(paperA.paperId).not.toBe(paperB.paperId);
+    expect(paperA.examId).not.toBe(paperB.examId);
+    expect(paperA.examSlug).not.toBe(paperB.examSlug);
+    expect(paperA.examSlug).toMatch(/^load-[a-z0-9]+-aissee$/);
     expect(paperA.questions[0]!.id).not.toBe(paperB.questions[0]!.id);
     expect(paperA.questions).toHaveLength(50);
     expect(JSON.stringify(paperA.publicPaperBundle)).not.toMatch(
@@ -177,23 +180,43 @@ describe('Phase 5.1 Run-Scoped Synthetic Fixtures & Fail-Closed Cleanup (TDD)', 
       paperFixture: paperA,
     });
     expect(seeded.manifest.runId).toBe('run_alpha_01');
+    expect(seeded.manifest.examId).toBe(paperA.examId);
+    expect(seeded.manifest.examSlug).toBe(paperA.examSlug);
     expect(seeded.manifest.studentIds).toHaveLength(5);
     expect(seeded.seedSql).toContain('load_s_run_alpha_01_0001');
+    expect(seeded.seedSql).not.toContain('ON CONFLICT (slug) DO NOTHING');
 
     // Teardown uses explicit manifest IDs + ownership check — NEVER broad LIKE 'load_s_%'
     const cleanupSql = buildSyntheticCleanupSql(seeded.manifest);
     expect(cleanupSql).not.toContain("LIKE 'load_s_%'");
     expect(cleanupSql).toContain(cohortA[0]!.studentId);
     expect(cleanupSql).toContain(paperA.paperId);
+    expect(cleanupSql).toContain(paperA.examId);
+    expect(cleanupSql).toContain(paperA.examSlug);
+    expect(cleanupSql).toContain('DELETE FROM public.exams');
     expect(cleanupSql).toContain('load_s_run_alpha_01_%');
 
-    // Fail closed if manifest contains any non-synthetic ID (e.g. baseline seed UUID or tampered student ID)
+    // Fail closed if manifest contains any non-synthetic ID or invalid exam ownership
     expect(() =>
       buildSyntheticCleanupSql({
         ...seeded.manifest,
         studentIds: ['a0000000-0000-0000-0000-000000000001'],
       })
     ).toThrow(/non-synthetic|ownership/i);
+
+    expect(() =>
+      buildSyntheticCleanupSql({
+        ...seeded.manifest,
+        examId: 'a0000000-0000-0000-0000-000000000001',
+      })
+    ).toThrow(/non-synthetic|ownership/i);
+
+    expect(() =>
+      buildSyntheticCleanupSql({
+        ...seeded.manifest,
+        examSlug: 'aissee',
+      })
+    ).toThrow(/ownership|slug/i);
 
     expect(() =>
       buildSyntheticCleanupSql({
@@ -381,10 +404,14 @@ describe('Phase 5.1 Sync Durability Telemetry, k6 Hardening & Workflow Contracts
     expect(k6Source).toContain('approved-targets.json');
     expect(k6Source).not.toContain('SUPABASE_SERVICE_ROLE_KEY');
 
-    // Finding 5: Double-start batch probe, question/option order verification, and practice sync check
+    // Finding 5 + Re-review: k6 requires non-empty evaluated answerKey evidence and distinguishes HTTP replay vs DB uniqueness
     expect(k6Source).toContain('questionOrder');
     expect(k6Source).toContain('questionOptionOrders');
     expect(k6Source).toContain('http.batch');
+    expect(k6Source).toContain('r1.answerKey.length > 0');
+    expect(k6Source).toContain('submit_missing_answer_key_evidence');
+    expect(k6Source).toContain('http_duplicate_submit_mismatch');
+    expect(k6Source).toContain('REQUIRES_SQL_POST_CHECK');
 
     // Finding 6: Network modes (shared_nat_school vs distributed_clients)
     expect(k6Source).toContain('shared_nat_school');

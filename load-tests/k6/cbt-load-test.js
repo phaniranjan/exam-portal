@@ -24,6 +24,7 @@ const TARGET_ENV = (__ENV.LOAD_TARGET_ENV || 'local').trim().toLowerCase();
 const RAW_TARGET_URL = (__ENV.LOAD_TARGET_URL || 'http://127.0.0.1:3100').trim().replace(/\/+$/, '');
 const ALLOW_STAGING = (__ENV.ALLOW_STAGING_LOAD_TEST || 'false').trim().toLowerCase() === 'true';
 const NETWORK_MODE = (__ENV.LOAD_NETWORK_MODE || 'shared_nat_school').trim().toLowerCase();
+const EXAM_SLUG = (__ENV.LOAD_EXAM_SLUG || 'load-sim-aissee').trim();
 const PAPER_ID = (__ENV.LOAD_PAPER_ID || 'd5100000-0000-4000-a000-000000000101').trim();
 const SUBJECT_ID = (__ENV.LOAD_SUBJECT_ID || 'd5100000-0000-4000-b000-000000000006').trim();
 const EXPIRY_PAPER_ID = (__ENV.LOAD_EXPIRY_PAPER_ID || '').trim();
@@ -112,7 +113,8 @@ const acknowledgedResponseLoss = new Counter('acknowledged_response_loss');
 const doubleStartChecksPassed = new Counter('double_start_checks_passed');
 const doubleStartFailures = new Counter('double_start_failures');
 const idempotentSubmitRetriesVerified = new Counter('idempotent_submit_retries_verified');
-const duplicateEvaluations = new Counter('duplicate_evaluations');
+const submitMissingAnswerKeyEvidence = new Counter('submit_missing_answer_key_evidence');
+const httpDuplicateSubmitMismatch = new Counter('http_duplicate_submit_mismatch');
 
 export const options = {
   scenarios: {
@@ -139,8 +141,9 @@ export const options = {
     first_question_ms: ['p(95)<2000'],
     unacknowledged_sync_requests: ['count==0'],
     acknowledged_response_loss: ['count==0'],
+    submit_missing_answer_key_evidence: ['count==0'],
     double_start_failures: ['count==0'],
-    duplicate_evaluations: ['count==0'],
+    http_duplicate_submit_mismatch: ['count==0'],
   },
 };
 
@@ -353,16 +356,40 @@ export function runCbtExamJourney() {
     check(s2, { 'submit 2 succeeded 200': (r) => r.status === 200 });
 
     if (s1.status === 200 && s2.status === 200) {
-      const r1 = s1.json();
-      const r2 = s2.json();
-      if (r1.attemptId !== r2.attemptId || r1.score !== r2.score || r1.correctCount !== r2.correctCount) {
-        duplicateEvaluations.add(1);
+      let r1 = null;
+      let r2 = null;
+      try {
+        r1 = s1.json();
+        r2 = s2.json();
+      } catch {
+        r1 = null;
+        r2 = null;
+      }
+
+      if (!r1 || !r2 || r1.attemptId !== r2.attemptId || r1.score !== r2.score || r1.correctCount !== r2.correctCount) {
+        httpDuplicateSubmitMismatch.add(1);
       } else {
         idempotentSubmitRetriesVerified.add(1);
       }
 
-      // Post-submit ack durability verification: every acknowledged option must appear in evaluated answerKey
-      if (Array.isArray(r1.answerKey)) {
+      // Mandatory post-submit durability evidence: missing or empty answerKey fails verification cleanly
+      const hasEvaluatedEvidence =
+        Boolean(r1) &&
+        typeof r1 === 'object' &&
+        r1.attemptId === attemptId &&
+        typeof r1.score === 'number' &&
+        Array.isArray(r1.answerKey) &&
+        r1.answerKey.length > 0;
+
+      check(s1, {
+        'submit returns non-empty evaluated answerKey durability evidence': () =>
+          Boolean(hasEvaluatedEvidence),
+      });
+
+      if (!hasEvaluatedEvidence) {
+        submitMissingAnswerKeyEvidence.add(1);
+        acknowledgedResponseLoss.add(Math.max(1, Object.keys(acknowledgedResponses).length));
+      } else {
         const answerMap = {};
         for (let i = 0; i < r1.answerKey.length; i += 1) {
           const item = r1.answerKey[i];
@@ -377,7 +404,7 @@ export function runCbtExamJourney() {
         }
       }
     } else {
-      acknowledgedResponseLoss.add(1);
+      acknowledgedResponseLoss.add(Math.max(1, Object.keys(acknowledgedResponses).length));
     }
   });
 }
@@ -398,7 +425,7 @@ export function runPracticeJourney() {
     const startRes = http.post(
       `${RAW_TARGET_URL}/api/student/practice-sessions`,
       JSON.stringify({
-        examSlug: 'aissee',
+        examSlug: EXAM_SLUG,
         subjectId: SUBJECT_ID,
         targetClass: 6,
         questionCount: 5,
@@ -474,7 +501,8 @@ export function handleSummary(data) {
         targetOrigin: RAW_TARGET_URL,
         expiryCohortConfigured: Boolean(EXPIRY_PAPER_ID && EXPIRY_WAIT_SECONDS > 0),
         timeExpiredCheckStatus: EXPIRY_PAPER_ID && EXPIRY_WAIT_SECONDS > 0 ? 'EXECUTED' : 'UNMEASURED',
-        dbPostCheckRequired: 'Run load-tests/sql/pg_telemetry_probes.sql to verify zero duplicate attempt_evaluations rows.',
+        dbDuplicateEvaluationInvariant: 'REQUIRES_SQL_POST_CHECK',
+        dbPostCheckRequired: 'Run load-tests/sql/pg_telemetry_probes.sql Section 6 to verify zero duplicate attempt_evaluations rows in PostgreSQL.',
         metrics: {
           dashboard_latency_ms: data.metrics.dashboard_latency_ms || null,
           first_question_ms: data.metrics.first_question_ms || null,
@@ -488,10 +516,11 @@ export function handleSummary(data) {
           sync_retries_total: data.metrics.sync_retries_total || null,
           unacknowledged_sync_requests: data.metrics.unacknowledged_sync_requests || null,
           acknowledged_response_loss: data.metrics.acknowledged_response_loss || null,
+          submit_missing_answer_key_evidence: data.metrics.submit_missing_answer_key_evidence || null,
           double_start_checks_passed: data.metrics.double_start_checks_passed || null,
           double_start_failures: data.metrics.double_start_failures || null,
           idempotent_submit_retries_verified: data.metrics.idempotent_submit_retries_verified || null,
-          duplicate_evaluations: data.metrics.duplicate_evaluations || null,
+          http_duplicate_submit_mismatch: data.metrics.http_duplicate_submit_mismatch || null,
         },
       },
       null,

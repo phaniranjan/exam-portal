@@ -239,7 +239,7 @@ export async function runConcurrentCbtLoadSimulation(
     const reqs = buildStudentCbtFlowRequests({
       targetOrigin: target.origin,
       paperId: effectivePaperId,
-      examSlug: 'aissee',
+      examSlug: paperFixture.examSlug,
       targetClass: 6,
       username: student.username,
       pin,
@@ -420,7 +420,20 @@ export async function runConcurrentCbtLoadSimulation(
 
     const submitBody = submitResults[0]!.response.body as {
       readonly submissionReason?: string;
+      readonly answerKey?: readonly { readonly questionId: string; readonly userOption: string | null }[];
     };
+    const answerKeyList = Array.isArray(submitBody?.answerKey) ? submitBody.answerKey : null;
+    if (!answerKeyList || answerKeyList.length === 0) {
+      acknowledgedLossCount += Math.max(1, Object.keys(expectedPersistedResponses).length);
+    } else {
+      const answerByQ = new Map(answerKeyList.map((item) => [item.questionId, item.userOption]));
+      for (const [qId, ackOpt] of Object.entries(expectedPersistedResponses)) {
+        if (answerByQ.get(qId) !== ackOpt) {
+          acknowledgedLossCount += 1;
+        }
+      }
+    }
+
     const snap = input.inspectInvariants?.();
     if (snap) {
       const persisted = snap.persistedResponsesByAttemptId[startBody.attemptId] ?? {};
@@ -454,7 +467,7 @@ export async function runConcurrentCbtLoadSimulation(
     const authReqs = buildStudentCbtFlowRequests({
       targetOrigin: target.origin,
       paperId: effectivePaperId,
-      examSlug: 'aissee',
+      examSlug: paperFixture.examSlug,
       targetClass: 6,
       username: student.username,
       pin,
@@ -474,7 +487,7 @@ export async function runConcurrentCbtLoadSimulation(
 
     const pReqs = buildPracticeLifecycleRequests({
       targetOrigin: target.origin,
-      examSlug: 'aissee',
+      examSlug: paperFixture.examSlug,
       subjectId: effectiveSubjectId,
       targetClass: 6,
       questionCount: 5,

@@ -17,7 +17,8 @@ export interface SyntheticPaperFixture {
   readonly runId: string;
   readonly namespacePrefix: string;
   readonly examId: string;
-  readonly examSlug: 'aissee' | 'jnvst';
+  readonly examSlug: string;
+  readonly baseExamSlug: 'aissee' | 'jnvst';
   readonly subjectId: string;
   readonly sectionId: string;
   readonly paperId: string;
@@ -40,6 +41,8 @@ export interface SyntheticRunManifest {
   readonly runId: string;
   readonly namespacePrefix: string;
   readonly usernamePrefix: string;
+  readonly examId: string;
+  readonly examSlug: string;
   readonly studentIds: readonly string[];
   readonly guardianIds: readonly string[];
   readonly usernames: readonly string[];
@@ -121,13 +124,15 @@ export function buildSyntheticPaperFixture(input: {
   readonly durationMinutes?: number;
   readonly runPrefix?: string;
 }): SyntheticPaperFixture {
-  const examSlug = input.examSlug ?? 'aissee';
+  const baseExamSlug = input.examSlug ?? 'aissee';
   const questionCount = Math.max(5, Math.min(150, input.questionCount ?? 50));
   const durationMinutes = input.durationMinutes ?? (input.targetClass === 6 ? 150 : 180);
   const runId = normalizeRunId(input.runPrefix ?? 'default');
   const namespacePrefix = computeRunNamespacePrefix(runId);
+  const runSlugPart = runId.replace(/[^a-z0-9]/g, '') || 'run';
+  const examSlug = `load-${runSlugPart}-${baseExamSlug}`;
 
-  const examId = deterministicRunUuid('d5000000', 'a000', examSlug === 'aissee' ? 1 : 2);
+  const examId = deterministicRunUuid(namespacePrefix, 'a001', baseExamSlug === 'aissee' ? 1 : 2);
   const subjectId = deterministicRunUuid(namespacePrefix, 'b000', input.targetClass);
   const sectionId = deterministicRunUuid(namespacePrefix, 'b100', input.targetClass);
   const paperId = deterministicRunUuid(namespacePrefix, 'a000', input.targetClass === 6 ? 101 : 102);
@@ -170,14 +175,14 @@ export function buildSyntheticPaperFixture(input: {
     exam: {
       id: examId,
       slug: examSlug,
-      name: examSlug === 'aissee' ? 'AISSEE' : 'JNVST',
+      name: `${baseExamSlug.toUpperCase()} Load (${runId})`,
       target_classes: [6, 9],
       created_at: fixedCreatedAt,
     },
     paper: {
       id: paperId,
       exam_id: examId,
-      title: `Synthetic Load (${runId}) ${examSlug.toUpperCase()} Class ${input.targetClass}`,
+      title: `Synthetic Load (${runId}) ${baseExamSlug.toUpperCase()} Class ${input.targetClass}`,
       year: 2025,
       target_class: input.targetClass,
       duration_minutes: durationMinutes,
@@ -215,6 +220,7 @@ export function buildSyntheticPaperFixture(input: {
     namespacePrefix,
     examId,
     examSlug,
+    baseExamSlug,
     subjectId,
     sectionId,
     paperId,
@@ -299,6 +305,8 @@ export function buildSyntheticSeedSql(input: {
     runId,
     namespacePrefix: expectedPrefix,
     usernamePrefix: `load_s_${runId}_`,
+    examId: paperFixture.examId,
+    examSlug: paperFixture.examSlug,
     studentIds: cohort.map((s) => s.studentId),
     guardianIds: Array.from(guardianIds),
     usernames: cohort.map((s) => s.username),
@@ -312,7 +320,7 @@ export function buildSyntheticSeedSql(input: {
   const seedSql = [
     'BEGIN;',
     `-- Synthetic Phase 5.1 Load-Test Run Seed (runId=${runId}, namespace=${expectedPrefix})`,
-    `INSERT INTO public.exams (id, slug, name, target_classes) VALUES (${sqlLiteral(paperFixture.examId)}, ${sqlLiteral(paperFixture.examSlug)}, ${sqlLiteral(paperFixture.examSlug.toUpperCase())}, ARRAY[6,9]) ON CONFLICT (slug) DO NOTHING;`,
+    `INSERT INTO public.exams (id, slug, name, target_classes) VALUES (${sqlLiteral(paperFixture.examId)}, ${sqlLiteral(paperFixture.examSlug)}, ${sqlLiteral(`${paperFixture.baseExamSlug.toUpperCase()} Load (${runId})`)}, ARRAY[6,9]) ON CONFLICT (id) DO NOTHING;`,
     `INSERT INTO public.test_papers (id, exam_id, title, year, target_class, duration_minutes, total_marks, sections, is_published, is_student_visible, paper_origin) VALUES (${sqlLiteral(paperFixture.paperId)}, ${sqlLiteral(paperFixture.examId)}, ${sqlLiteral(paperFixture.publicPaperBundle.paper.title)}, 2025, ${paperFixture.targetClass}, ${paperFixture.durationMinutes}, ${paperFixture.publicPaperBundle.paper.total_marks}, ARRAY['Mathematics','Intelligence'], true, true, 'GENERATED_MOCK') ON CONFLICT (id) DO NOTHING;`,
     `INSERT INTO public.profiles (id, account_type, auth_provider, external_subject_id, display_name, target_class, account_status) VALUES\n  ${profileRows.join(',\n  ')}\nON CONFLICT (id) DO NOTHING;`,
     `INSERT INTO public.user_roles (user_id, role) VALUES\n  ${roleRows.join(',\n  ')}\nON CONFLICT (user_id, role) DO NOTHING;`,
@@ -339,10 +347,18 @@ function assertSyntheticRunOwnedId(id: string, expectedNamespacePrefix: string, 
  * `SyntheticRunManifest` and verifies run ownership in PostgreSQL before deleting.
  */
 export function buildSyntheticCleanupSql(manifest: SyntheticRunManifest): string {
-  if (!manifest || !manifest.runId || manifest.studentIds.length === 0 || manifest.usernames.length === 0) {
-    throw new Error('Refusing teardown: non-empty SyntheticRunManifest is required.');
+  if (
+    !manifest ||
+    !manifest.runId ||
+    !manifest.examId ||
+    !manifest.examSlug ||
+    manifest.studentIds.length === 0 ||
+    manifest.usernames.length === 0
+  ) {
+    throw new Error('Refusing teardown: non-empty SyntheticRunManifest with exam ownership is required.');
   }
-  const expectedPrefix = computeRunNamespacePrefix(normalizeRunId(manifest.runId));
+  const normalizedRunId = normalizeRunId(manifest.runId);
+  const expectedPrefix = computeRunNamespacePrefix(normalizedRunId);
   if (manifest.namespacePrefix !== expectedPrefix) {
     throw new Error(
       `Refusing teardown: manifest namespace "${manifest.namespacePrefix}" does not match runId "${manifest.runId}".`
@@ -354,8 +370,16 @@ export function buildSyntheticCleanupSql(manifest: SyntheticRunManifest): string
   for (const id of manifest.passageIds) assertSyntheticRunOwnedId(id, expectedPrefix, 'passageId');
   for (const id of manifest.questionIds) assertSyntheticRunOwnedId(id, expectedPrefix, 'questionId');
   assertSyntheticRunOwnedId(manifest.paperId, expectedPrefix, 'paperId');
+  assertSyntheticRunOwnedId(manifest.examId, expectedPrefix, 'examId');
 
-  const expectedUserPrefix = `load_s_${normalizeRunId(manifest.runId)}_`;
+  const expectedSlugPrefix = `load-${normalizedRunId.replace(/[^a-z0-9]/g, '') || 'run'}-`;
+  if (!manifest.examSlug.startsWith(expectedSlugPrefix)) {
+    throw new Error(
+      `Refusing teardown: examSlug "${manifest.examSlug}" lacks run-owned prefix "${expectedSlugPrefix}".`
+    );
+  }
+
+  const expectedUserPrefix = `load_s_${normalizedRunId}_`;
   for (const u of manifest.usernames) {
     if (!u.startsWith(expectedUserPrefix)) {
       throw new Error(`Refusing teardown: username "${u}" lacks ownership prefix "${expectedUserPrefix}".`);
@@ -378,6 +402,13 @@ export function buildSyntheticCleanupSql(manifest: SyntheticRunManifest): string
     '  ) THEN',
     `    RAISE EXCEPTION 'Refusing teardown: manifest contains non-owned credential rows for run %', ${sqlLiteral(manifest.runId)};`,
     '  END IF;',
+    '  IF EXISTS (',
+    '    SELECT 1 FROM public.exams e',
+    `    WHERE e.id = ${sqlLiteral(manifest.examId)}::uuid`,
+    `      AND e.slug <> ${sqlLiteral(manifest.examSlug)}`,
+    '  ) THEN',
+    `    RAISE EXCEPTION 'Refusing teardown: manifest examId % does not match expected slug %', ${sqlLiteral(manifest.examId)}, ${sqlLiteral(manifest.examSlug)};`,
+    '  END IF;',
     'END $$;',
     `DELETE FROM public.auth_sessions WHERE user_id IN (${studentIdSql});`,
     `DELETE FROM public.attempt_evaluation_items WHERE evaluation_id IN (SELECT id FROM public.attempt_evaluations WHERE attempt_id IN (SELECT id FROM public.user_attempts WHERE user_id IN (${studentIdSql})));`,
@@ -392,7 +423,8 @@ export function buildSyntheticCleanupSql(manifest: SyntheticRunManifest): string
     `DELETE FROM public.profiles WHERE id IN (${studentIdSql});`,
     guardianIdSql ? `DELETE FROM public.user_roles WHERE user_id IN (${guardianIdSql});` : '-- no guardian roles',
     guardianIdSql ? `DELETE FROM public.profiles WHERE id IN (${guardianIdSql});` : '-- no guardians',
-    `DELETE FROM public.test_papers WHERE id = ${sqlLiteral(manifest.paperId)}::uuid;`,
+    `DELETE FROM public.test_papers WHERE id = ${sqlLiteral(manifest.paperId)}::uuid AND exam_id = ${sqlLiteral(manifest.examId)}::uuid;`,
+    `DELETE FROM public.exams WHERE id = ${sqlLiteral(manifest.examId)}::uuid AND slug = ${sqlLiteral(manifest.examSlug)};`,
     'COMMIT;',
   ].join('\n');
 }
