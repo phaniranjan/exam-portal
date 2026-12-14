@@ -300,6 +300,7 @@ describe('Phase 3.3.4.2 unified navigation & DashboardPerformancePanel (TDD)', (
     expect(html).toContain('Needs attention');
     expect(html).toContain('90 fresh');
     expect(html).toContain('/learning-plan');
+    expect(html).toContain('/analytics');
 
     // Recent completed activities capped cleanly at 5, clear activity labels, provenance tag, and safe links
     expect(html).toContain('AISSEE Class 6 Full Mock 4');
