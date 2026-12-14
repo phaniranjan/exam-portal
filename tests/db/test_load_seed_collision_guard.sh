@@ -218,10 +218,10 @@ if [ "$remaining_after_all" != "0" ]; then
   exit 1
 fi
 
-# 8. Post-cleanup verification query must confirm zero residual mutable/immutable rows for guard/conc/other
+# 8. Post-cleanup 20-table verification query must confirm zero residual mutable/immutable rows for guard/conc/other
 for key in guard conc other; do
   verify_row="$(psql_cmd -tAc "SELECT row_to_json(v) FROM ($(cat "$TMP_DIR/verify_${key}.sql" | grep -v '^--' | tr -d ';')) v;")"
-  node -e "const r=JSON.parse(process.argv[1]); const sum=Object.values(r).reduce((a,b)=>a+Number(b),0); if(sum!==0){ console.error('Cleanup verification residual for', process.argv[2], r); process.exit(1); }" "$verify_row" "$key"
+  node -e "const r=JSON.parse(process.argv[1]); const keys=Object.keys(r); if(keys.length!==20){ console.error('Expected 20 audited residual columns, got', keys.length); process.exit(1); } const sum=Object.values(r).reduce((a,b)=>a+Number(b),0); if(sum!==0){ console.error('Cleanup verification residual for', process.argv[2], r); process.exit(1); }" "$verify_row" "$key"
 done
 
 # 9. Verify full exam-bank seed (subjects, exam_sections, passages, questions, question_versions, question_answer_keys, test_paper_questions) inside an isolated rollback transaction

@@ -477,10 +477,14 @@ export function buildSyntheticCleanupSql(manifest: SyntheticRunManifest): string
   const studentIdSql = sqlUuidList(manifest.studentIds);
   const guardianIdSql = manifest.guardianIds.length > 0 ? sqlUuidList(manifest.guardianIds) : null;
   const userPrefixPattern = `${expectedUserPrefix}%`;
+  const questionIdSql =
+    manifest.questionIds.length > 0 ? sqlUuidList(manifest.questionIds) : 'NULL::uuid';
+  const passageIdSql =
+    manifest.passageIds.length > 0 ? sqlUuidList(manifest.passageIds) : 'NULL::uuid';
 
   return [
     'BEGIN;',
-    `-- Ownership-verified manifest cleanup for runId=${manifest.runId} (namespace=${expectedPrefix})`,
+    `-- Ownership-verified 20-table-aware manifest cleanup for runId=${manifest.runId} (namespace=${expectedPrefix})`,
     "SET LOCAL lock_timeout = '5s';",
     `SELECT pg_advisory_xact_lock(hashtext('ep-load-run-seed'), hashtext(${sqlLiteral(normalizedRunId)}));`,
     'DO $$',
@@ -501,39 +505,70 @@ export function buildSyntheticCleanupSql(manifest: SyntheticRunManifest): string
     '  END IF;',
     'END $$;',
     `DELETE FROM public.auth_sessions WHERE user_id IN (${studentIdSql});`,
-    `DELETE FROM public.user_attempts WHERE user_id IN (${studentIdSql}) AND status = 'IN_PROGRESS';`,
+    `DELETE FROM public.user_attempts ua WHERE ua.user_id IN (${studentIdSql}) AND NOT EXISTS (SELECT 1 FROM public.attempt_evaluations ae WHERE ae.attempt_id = ua.id);`,
     `DELETE FROM public.student_credentials WHERE student_user_id IN (${studentIdSql}) AND username LIKE ${sqlLiteral(userPrefixPattern)};`,
     `DELETE FROM public.consent_records WHERE student_user_id IN (${studentIdSql});`,
     `DELETE FROM public.guardian_student_links WHERE student_user_id IN (${studentIdSql});`,
-    `DELETE FROM public.user_roles WHERE user_id IN (${studentIdSql});`,
-    `DELETE FROM public.profiles WHERE id IN (${studentIdSql});`,
-    guardianIdSql ? `DELETE FROM public.user_roles WHERE user_id IN (${guardianIdSql});` : '-- no guardian roles',
-    guardianIdSql ? `DELETE FROM public.profiles WHERE id IN (${guardianIdSql});` : '-- no guardians',
-    `DELETE FROM public.test_papers WHERE id = ${sqlLiteral(manifest.paperId)}::uuid AND exam_id = ${sqlLiteral(manifest.examId)}::uuid;`,
-    `DELETE FROM public.exam_sections WHERE id = ${sqlLiteral(manifest.sectionId)}::uuid AND exam_id = ${sqlLiteral(manifest.examId)}::uuid;`,
-    `DELETE FROM public.subjects WHERE id = ${sqlLiteral(manifest.subjectId)}::uuid AND exam_id = ${sqlLiteral(manifest.examId)}::uuid;`,
-    `DELETE FROM public.exams WHERE id = ${sqlLiteral(manifest.examId)}::uuid AND slug = ${sqlLiteral(manifest.examSlug)};`,
+    `DELETE FROM public.user_roles ur WHERE ur.user_id IN (${studentIdSql});`,
+    guardianIdSql
+      ? `DELETE FROM public.user_roles ur WHERE ur.user_id IN (${guardianIdSql}) AND NOT EXISTS (SELECT 1 FROM public.guardian_student_links gsl WHERE gsl.guardian_user_id = ur.user_id);`
+      : '-- no guardian roles',
+    'DO $$ BEGIN',
+    `  IF NOT EXISTS (SELECT 1 FROM public.user_attempts WHERE paper_id = ${sqlLiteral(manifest.paperId)}::uuid)`,
+    `     AND EXISTS (SELECT 1 FROM public.test_papers WHERE id = ${sqlLiteral(manifest.paperId)}::uuid AND lifecycle_status NOT IN ('approved', 'published', 'archived')) THEN`,
+    `    DELETE FROM public.test_paper_questions WHERE paper_id = ${sqlLiteral(manifest.paperId)}::uuid;`,
+    '  END IF;',
+    'END $$;',
+    `DELETE FROM public.questions q WHERE q.id IN (${questionIdSql}) AND NOT EXISTS (SELECT 1 FROM public.question_versions qv WHERE qv.question_id = q.id) AND NOT EXISTS (SELECT 1 FROM public.question_answer_keys qak WHERE qak.question_id = q.id) AND NOT EXISTS (SELECT 1 FROM public.test_paper_questions tpq WHERE tpq.question_id = q.id) AND NOT EXISTS (SELECT 1 FROM public.attempt_evaluation_items aei WHERE aei.question_id = q.id);`,
+    `DELETE FROM public.passages p WHERE p.id IN (${passageIdSql}) AND NOT EXISTS (SELECT 1 FROM public.questions q WHERE q.passage_id = p.id) AND NOT EXISTS (SELECT 1 FROM public.question_versions qv WHERE qv.passage_id = p.id);`,
+    `DELETE FROM public.profiles p WHERE p.id IN (${studentIdSql}) AND NOT EXISTS (SELECT 1 FROM public.user_attempts ua WHERE ua.user_id = p.id) AND NOT EXISTS (SELECT 1 FROM public.student_practice_sessions sps WHERE sps.user_id = p.id);`,
+    guardianIdSql
+      ? `DELETE FROM public.profiles p WHERE p.id IN (${guardianIdSql}) AND NOT EXISTS (SELECT 1 FROM public.consent_records cr WHERE cr.guardian_user_id = p.id) AND NOT EXISTS (SELECT 1 FROM public.guardian_student_links gsl WHERE gsl.guardian_user_id = p.id);`
+      : '-- no guardians',
+    `DELETE FROM public.test_papers tp WHERE tp.id = ${sqlLiteral(manifest.paperId)}::uuid AND tp.exam_id = ${sqlLiteral(manifest.examId)}::uuid AND NOT EXISTS (SELECT 1 FROM public.user_attempts ua WHERE ua.paper_id = tp.id) AND NOT EXISTS (SELECT 1 FROM public.questions q WHERE q.paper_id = tp.id) AND NOT EXISTS (SELECT 1 FROM public.test_paper_questions tpq WHERE tpq.paper_id = tp.id);`,
+    `DELETE FROM public.exam_sections es WHERE es.id = ${sqlLiteral(manifest.sectionId)}::uuid AND es.exam_id = ${sqlLiteral(manifest.examId)}::uuid AND NOT EXISTS (SELECT 1 FROM public.question_versions qv WHERE qv.section_id = es.id) AND NOT EXISTS (SELECT 1 FROM public.test_paper_questions tpq WHERE tpq.section_id = es.id);`,
+    `DELETE FROM public.subjects s WHERE s.id = ${sqlLiteral(manifest.subjectId)}::uuid AND s.exam_id = ${sqlLiteral(manifest.examId)}::uuid AND NOT EXISTS (SELECT 1 FROM public.question_versions qv WHERE qv.subject_id = s.id) AND NOT EXISTS (SELECT 1 FROM public.student_practice_sessions sps WHERE sps.subject_id = s.id) AND NOT EXISTS (SELECT 1 FROM public.exam_sections es WHERE es.subject_id = s.id);`,
+    `DELETE FROM public.exams e WHERE e.id = ${sqlLiteral(manifest.examId)}::uuid AND e.slug = ${sqlLiteral(manifest.examSlug)} AND NOT EXISTS (SELECT 1 FROM public.test_papers tp WHERE tp.exam_id = e.id) AND NOT EXISTS (SELECT 1 FROM public.subjects s WHERE s.exam_id = e.id) AND NOT EXISTS (SELECT 1 FROM public.question_versions qv WHERE qv.exam_id = e.id);`,
     'COMMIT;',
   ].join('\n');
 }
 
+export type SyntheticCleanupStatus =
+  | 'NOT_REQUIRED'
+  | 'VERIFIED'
+  | 'FAILED'
+  | 'REQUIRES_DB_RESET';
+
 export interface SyntheticCleanupVerificationCounts {
+  readonly remaining_profiles: number;
+  readonly remaining_user_roles: number;
   readonly remaining_credentials: number;
   readonly remaining_auth_sessions: number;
-  readonly remaining_profiles: number;
+  readonly remaining_consent_records: number;
+  readonly remaining_guardian_student_links: number;
   readonly remaining_exams: number;
   readonly remaining_subjects: number;
+  readonly remaining_exam_sections: number;
   readonly remaining_test_papers: number;
-  readonly immutable_attempt_evaluations: number;
-  readonly immutable_practice_sessions: number;
+  readonly remaining_passages: number;
+  readonly remaining_questions: number;
+  readonly remaining_test_paper_questions: number;
+  readonly remaining_user_attempts: number;
   readonly immutable_question_versions: number;
+  readonly immutable_question_answer_keys: number;
+  readonly immutable_attempt_evaluations: number;
+  readonly immutable_attempt_evaluation_items: number;
+  readonly immutable_practice_sessions: number;
+  readonly immutable_practice_session_items: number;
 }
 
 export interface SyntheticCleanupVerificationResult {
+  readonly status: SyntheticCleanupStatus;
   readonly verifiedClean: boolean;
   readonly mutableResidualCount: number;
   readonly immutableResidualCount: number;
   readonly requiresEphemeralDbReset: boolean;
+  readonly tableResiduals?: SyntheticCleanupVerificationCounts;
   readonly details: readonly string[];
 }
 
@@ -542,54 +577,97 @@ export function buildSyntheticCleanupVerificationSql(manifest: SyntheticRunManif
   const allProfileIdsSql = sqlUuidList([...manifest.studentIds, ...manifest.guardianIds]);
   const questionIdSql =
     manifest.questionIds.length > 0 ? sqlUuidList(manifest.questionIds) : 'NULL::uuid';
+  const passageIdSql =
+    manifest.passageIds.length > 0 ? sqlUuidList(manifest.passageIds) : 'NULL::uuid';
 
   return [
-    `-- Post-cleanup verification query for runId=${manifest.runId} (namespace=${manifest.namespacePrefix})`,
+    `-- Post-cleanup 20-table verification query for runId=${manifest.runId} (namespace=${manifest.namespacePrefix})`,
     'SELECT',
+    `  (SELECT COUNT(*)::int FROM public.profiles WHERE id IN (${allProfileIdsSql})) AS remaining_profiles,`,
+    `  (SELECT COUNT(*)::int FROM public.user_roles WHERE user_id IN (${allProfileIdsSql})) AS remaining_user_roles,`,
     `  (SELECT COUNT(*)::int FROM public.student_credentials WHERE student_user_id IN (${studentIdSql}) OR username LIKE ${sqlLiteral(`${manifest.usernamePrefix}%`)}) AS remaining_credentials,`,
     `  (SELECT COUNT(*)::int FROM public.auth_sessions WHERE user_id IN (${studentIdSql})) AS remaining_auth_sessions,`,
-    `  (SELECT COUNT(*)::int FROM public.profiles WHERE id IN (${allProfileIdsSql})) AS remaining_profiles,`,
+    `  (SELECT COUNT(*)::int FROM public.consent_records WHERE student_user_id IN (${studentIdSql})) AS remaining_consent_records,`,
+    `  (SELECT COUNT(*)::int FROM public.guardian_student_links WHERE student_user_id IN (${studentIdSql})) AS remaining_guardian_student_links,`,
     `  (SELECT COUNT(*)::int FROM public.exams WHERE id = ${sqlLiteral(manifest.examId)}::uuid OR slug = ${sqlLiteral(manifest.examSlug)}) AS remaining_exams,`,
     `  (SELECT COUNT(*)::int FROM public.subjects WHERE id = ${sqlLiteral(manifest.subjectId)}::uuid) AS remaining_subjects,`,
+    `  (SELECT COUNT(*)::int FROM public.exam_sections WHERE id = ${sqlLiteral(manifest.sectionId)}::uuid) AS remaining_exam_sections,`,
     `  (SELECT COUNT(*)::int FROM public.test_papers WHERE id = ${sqlLiteral(manifest.paperId)}::uuid) AS remaining_test_papers,`,
-    `  (SELECT COUNT(*)::int FROM public.attempt_evaluations ae JOIN public.user_attempts ua ON ua.id = ae.attempt_id WHERE ua.user_id IN (${studentIdSql})) AS immutable_attempt_evaluations,`,
+    `  (SELECT COUNT(*)::int FROM public.passages WHERE id IN (${passageIdSql})) AS remaining_passages,`,
+    `  (SELECT COUNT(*)::int FROM public.questions WHERE id IN (${questionIdSql})) AS remaining_questions,`,
+    `  (SELECT COUNT(*)::int FROM public.test_paper_questions WHERE paper_id = ${sqlLiteral(manifest.paperId)}::uuid) AS remaining_test_paper_questions,`,
+    `  (SELECT COUNT(*)::int FROM public.user_attempts WHERE user_id IN (${studentIdSql}) OR paper_id = ${sqlLiteral(manifest.paperId)}::uuid) AS remaining_user_attempts,`,
+    `  (SELECT COUNT(*)::int FROM public.question_versions WHERE question_id IN (${questionIdSql})) AS immutable_question_versions,`,
+    `  (SELECT COUNT(*)::int FROM public.question_answer_keys WHERE question_id IN (${questionIdSql})) AS immutable_question_answer_keys,`,
+    `  (SELECT COUNT(*)::int FROM public.attempt_evaluations ae JOIN public.user_attempts ua ON ua.id = ae.attempt_id WHERE ua.user_id IN (${studentIdSql}) OR ua.paper_id = ${sqlLiteral(manifest.paperId)}::uuid) AS immutable_attempt_evaluations,`,
+    `  (SELECT COUNT(*)::int FROM public.attempt_evaluation_items aei JOIN public.attempt_evaluations ae ON ae.id = aei.evaluation_id JOIN public.user_attempts ua ON ua.id = ae.attempt_id WHERE ua.user_id IN (${studentIdSql}) OR ua.paper_id = ${sqlLiteral(manifest.paperId)}::uuid) AS immutable_attempt_evaluation_items,`,
     `  (SELECT COUNT(*)::int FROM public.student_practice_sessions WHERE user_id IN (${studentIdSql})) AS immutable_practice_sessions,`,
-    `  (SELECT COUNT(*)::int FROM public.question_versions WHERE question_id IN (${questionIdSql})) AS immutable_question_versions;`,
+    `  (SELECT COUNT(*)::int FROM public.student_practice_session_items spsi JOIN public.student_practice_sessions sps ON sps.id = spsi.session_id WHERE sps.user_id IN (${studentIdSql})) AS immutable_practice_session_items;`,
   ].join('\n');
 }
 
 export function evaluateCleanupVerification(
   counts: SyntheticCleanupVerificationCounts
 ): SyntheticCleanupVerificationResult {
-  const mutableResidualCount =
+  const criticalMutableResiduals =
     counts.remaining_credentials +
     counts.remaining_auth_sessions +
+    counts.remaining_consent_records +
+    counts.remaining_guardian_student_links +
+    counts.remaining_user_roles;
+
+  const mutableResidualCount =
     counts.remaining_profiles +
+    counts.remaining_user_roles +
+    counts.remaining_credentials +
+    counts.remaining_auth_sessions +
+    counts.remaining_consent_records +
+    counts.remaining_guardian_student_links +
     counts.remaining_exams +
     counts.remaining_subjects +
-    counts.remaining_test_papers;
+    counts.remaining_exam_sections +
+    counts.remaining_test_papers +
+    counts.remaining_passages +
+    counts.remaining_questions +
+    counts.remaining_test_paper_questions +
+    counts.remaining_user_attempts;
+
   const immutableResidualCount =
+    counts.immutable_question_versions +
+    counts.immutable_question_answer_keys +
     counts.immutable_attempt_evaluations +
+    counts.immutable_attempt_evaluation_items +
     counts.immutable_practice_sessions +
-    counts.immutable_question_versions;
+    counts.immutable_practice_session_items;
 
   const details: string[] = [];
   if (mutableResidualCount > 0) {
     details.push(
-      `Mutable synthetic residuals remain (creds=${counts.remaining_credentials}, sessions=${counts.remaining_auth_sessions}, profiles=${counts.remaining_profiles}, exams=${counts.remaining_exams}, subjects=${counts.remaining_subjects}, papers=${counts.remaining_test_papers}).`
+      `Mutable synthetic residuals remain (creds=${counts.remaining_credentials}, auth_sessions=${counts.remaining_auth_sessions}, profiles=${counts.remaining_profiles}, roles=${counts.remaining_user_roles}, consents=${counts.remaining_consent_records}, links=${counts.remaining_guardian_student_links}, exams=${counts.remaining_exams}, subjects=${counts.remaining_subjects}, sections=${counts.remaining_exam_sections}, papers=${counts.remaining_test_papers}, passages=${counts.remaining_passages}, questions=${counts.remaining_questions}, paper_questions=${counts.remaining_test_paper_questions}, attempts=${counts.remaining_user_attempts}).`
     );
   }
   if (immutableResidualCount > 0) {
     details.push(
-      `Immutable synthetic records remain (attempt_evaluations=${counts.immutable_attempt_evaluations}, practice_sessions=${counts.immutable_practice_sessions}, question_versions=${counts.immutable_question_versions}); ephemeral DB reset/restore required.`
+      `Immutable synthetic records remain (question_versions=${counts.immutable_question_versions}, answer_keys=${counts.immutable_question_answer_keys}, attempt_evaluations=${counts.immutable_attempt_evaluations}, eval_items=${counts.immutable_attempt_evaluation_items}, practice_sessions=${counts.immutable_practice_sessions}, practice_items=${counts.immutable_practice_session_items}); ephemeral DB reset/restore required.`
     );
   }
 
+  let status: SyntheticCleanupStatus;
+  if (criticalMutableResiduals > 0 || (mutableResidualCount > 0 && immutableResidualCount === 0)) {
+    status = 'FAILED';
+  } else if (immutableResidualCount > 0) {
+    status = 'REQUIRES_DB_RESET';
+  } else {
+    status = 'VERIFIED';
+  }
+
   return {
-    verifiedClean: mutableResidualCount === 0 && immutableResidualCount === 0,
+    status,
+    verifiedClean: status === 'VERIFIED',
     mutableResidualCount,
     immutableResidualCount,
     requiresEphemeralDbReset: immutableResidualCount > 0,
+    tableResiduals: counts,
     details,
   };
 }

@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import type { PostgresDatabaseAdapter } from './adapters';
 import {
   assertLoadArtifactSafe,
   buildSyntheticCleanupSql,
@@ -9,11 +10,13 @@ import {
   buildSyntheticStudentCohort,
   evaluateCleanupVerification,
   redactSensitiveLoadTestValues,
+  type SyntheticCleanupStatus,
   type SyntheticCleanupVerificationCounts,
   type SyntheticCleanupVerificationResult,
   type SyntheticRunManifest,
 } from './fixtures';
 import {
+  LOAD_PROFILES,
   buildLoadStageSchedule,
   evaluateStagingExecutionReadiness,
   getScenarioVuAllocation,
@@ -23,13 +26,27 @@ import {
   type NetworkTestMode,
   type Phase5ReadyProfileId,
 } from './profiles';
-import { runConcurrentCbtLoadSimulation, type ConcurrentSimulationReport, type RouteHttpExecutor } from './smokeRunner';
+import {
+  runConcurrentCbtLoadSimulation,
+  type ConcurrentSimulationReport,
+  type RouteHttpExecutor,
+} from './smokeRunner';
 import {
   evaluateSloCompliance,
   formatLoadReportMarkdown,
   type LoadSloEvaluation,
   type PgTelemetrySummary,
 } from './telemetry';
+
+export class PartialSeedFailureError extends Error {
+  readonly partialManifest: SyntheticRunManifest;
+
+  constructor(message: string, partialManifest: SyntheticRunManifest) {
+    super(message);
+    this.name = 'PartialSeedFailureError';
+    this.partialManifest = partialManifest;
+  }
+}
 
 export interface LiveRunLifecycleContext {
   readonly runId: string;
@@ -42,7 +59,8 @@ export interface LiveRunLifecycleContext {
 }
 
 export interface LiveRunLifecycleHooks {
-  readonly seed?: (ctx: LiveRunLifecycleContext) => Promise<void>;
+  readonly verifyDatabaseIsolation?: () => Promise<{ readonly databaseName: string; readonly pgVersion: string }>;
+  readonly seed?: (ctx: LiveRunLifecycleContext) => Promise<void | SyntheticRunManifest>;
   readonly collectPgTelemetry?: (ctx: LiveRunLifecycleContext) => Promise<PgTelemetrySummary>;
   readonly cleanup?: (ctx: LiveRunLifecycleContext) => Promise<void>;
   readonly verifyCleanup?: (
@@ -55,11 +73,13 @@ export interface RunLiveLoadValidationInput {
   readonly profileId: Phase5ReadyProfileId;
   readonly targetEnv: LoadTargetEnvironment;
   readonly targetUrl: string;
+  readonly requestedVus?: number;
   readonly networkMode?: NetworkTestMode;
   readonly allowStagingRun?: boolean;
   readonly stagingAllowlistOverride?: readonly string[];
   readonly localAllowlistOverride?: readonly string[];
   readonly openDecisionsApproved?: boolean;
+  readonly requireFullLifecycle?: boolean;
   readonly operator?: string;
   readonly triggerSource?: string;
   readonly gitSha?: string;
@@ -73,6 +93,7 @@ export interface RunLiveLoadValidationInput {
   readonly outDir: string;
   readonly abortSignal?: AbortSignal;
   readonly executor?: RouteHttpExecutor;
+  readonly pgAdapter?: PostgresDatabaseAdapter;
   readonly forceExpiryForAttempt?: (attemptId: string) => void;
   readonly onPayloadInspected?: (label: string, payload: unknown) => void;
   readonly lifecycleHooks?: LiveRunLifecycleHooks;
@@ -82,10 +103,13 @@ export interface LiveLoadValidationResult {
   readonly runId: string;
   readonly executed: boolean;
   readonly cancelled: boolean;
+  readonly cleanupStatus: SyntheticCleanupStatus;
   readonly cleanupVerified: boolean;
   readonly cleanupVerification: SyntheticCleanupVerificationResult | null;
   readonly blockers: readonly string[];
   readonly schedule: LoadStageSchedule;
+  readonly environmentModeLabel: string;
+  readonly requestedVus: number;
   readonly simulation: ConcurrentSimulationReport | null;
   readonly pgTelemetrySummary: PgTelemetrySummary | null;
   readonly sloEvaluation: LoadSloEvaluation;
@@ -116,6 +140,63 @@ function writeRedactedArtifactPair(input: {
   return { jsonReportPath, markdownReportPath };
 }
 
+function resolveEffectiveVuSplit(
+  profileId: Phase5ReadyProfileId,
+  requestedVus?: number
+): { readonly totalVus: number; readonly cbtVus: number; readonly practiceVus: number } {
+  const baseAlloc = getScenarioVuAllocation(profileId);
+  const maxAllowed = LOAD_PROFILES[profileId].concurrentActiveTestTakers;
+  if (requestedVus === undefined) {
+    return {
+      totalVus: baseAlloc.totalVus,
+      cbtVus: baseAlloc.cbtVus,
+      practiceVus: baseAlloc.practiceVus,
+    };
+  }
+  if (!Number.isInteger(requestedVus) || requestedVus < 1 || requestedVus > maxAllowed) {
+    throw new Error(
+      `Requested VUs (${requestedVus}) must be between 1 and ${maxAllowed} for profile "${profileId}".`
+    );
+  }
+  if (requestedVus === baseAlloc.totalVus) {
+    return {
+      totalVus: baseAlloc.totalVus,
+      cbtVus: baseAlloc.cbtVus,
+      practiceVus: baseAlloc.practiceVus,
+    };
+  }
+  const practiceVus = requestedVus >= 2 ? Math.max(1, Math.round(requestedVus * 0.1)) : 0;
+  return {
+    totalVus: requestedVus,
+    cbtVus: requestedVus - practiceVus,
+    practiceVus,
+  };
+}
+
+function buildEffectiveHooks(input: RunLiveLoadValidationInput): LiveRunLifecycleHooks {
+  const adapter = input.pgAdapter;
+  const hooks = input.lifecycleHooks ?? {};
+  return {
+    verifyDatabaseIsolation:
+      hooks.verifyDatabaseIsolation ?? (adapter ? () => adapter.verifyDatabaseIsolation() : undefined),
+    seed:
+      hooks.seed ??
+      (adapter
+        ? async (ctx) => {
+            await adapter.executeSqlStatements(ctx.seedSql);
+            return ctx.manifest;
+          }
+        : undefined),
+    collectPgTelemetry:
+      hooks.collectPgTelemetry ?? (adapter ? () => adapter.collectPgTelemetry() : undefined),
+    cleanup:
+      hooks.cleanup ?? (adapter ? (ctx) => adapter.executeSqlStatements(ctx.cleanupSql) : undefined),
+    verifyCleanup:
+      hooks.verifyCleanup ??
+      (adapter ? (ctx) => adapter.verifyCleanupQuery(ctx.cleanupVerificationSql) : undefined),
+  };
+}
+
 export async function runLiveLoadValidation(
   input: RunLiveLoadValidationInput
 ): Promise<LiveLoadValidationResult> {
@@ -124,6 +205,7 @@ export async function runLiveLoadValidation(
     durationSeconds: input.durationSeconds,
     perRequestTimeoutMs: input.perRequestTimeoutMs,
   });
+  const vuSplit = resolveEffectiveVuSplit(input.profileId, input.requestedVus);
   const gitSha = input.gitSha ?? 'unknown';
   const operator = input.operator ?? 'manual-operator';
   const triggerSource = input.triggerSource ?? 'cli';
@@ -137,6 +219,14 @@ export async function runLiveLoadValidation(
     openDecisionsApproved: input.openDecisionsApproved,
   });
 
+  const environmentModeLabel = input.executor
+    ? 'in_process_simulation'
+    : readiness.targetEnv === 'staging'
+      ? 'live_staging_http'
+      : readiness.targetEnv === 'ci_ephemeral'
+        ? 'ci_ephemeral_http'
+        : 'local_http';
+
   if (!readiness.ready) {
     const blockedSlo = evaluateSloCompliance({
       profileId: input.profileId,
@@ -144,6 +234,9 @@ export async function runLiveLoadValidation(
       executed: false,
       blockedReason: readiness.reason,
       openDecisionBlockers: readiness.blockers,
+      cleanupStatus: 'NOT_REQUIRED',
+      cleanupVerified: false,
+      environmentModeLabel,
       dashboardApiLatenciesMs: [],
       firstQuestionLatenciesMs: [],
       inTestNavigationLatenciesMs: [],
@@ -174,7 +267,7 @@ export async function runLiveLoadValidation(
       operator,
       triggerSource,
       environmentNotes: [
-        `Target origin=${readiness.targetOrigin} (env=${readiness.targetEnv}) was blocked fail-closed prior to seeding or traffic generation.`,
+        `Target origin=${readiness.targetOrigin} (env=${readiness.targetEnv}, mode=${environmentModeLabel}) was blocked fail-closed prior to seeding or traffic generation.`,
       ],
       openDecisionBlockers: readiness.blockers,
     });
@@ -184,10 +277,13 @@ export async function runLiveLoadValidation(
       operator,
       triggerSource,
       gitSha,
+      environmentModeLabel,
+      requestedVus: vuSplit.totalVus,
       schedule,
       executed: false,
       cancelled: false,
-      cleanupVerified: true,
+      cleanupStatus: 'NOT_REQUIRED' as const,
+      cleanupVerified: false,
       blockers: readiness.blockers,
       sloEvaluation: blockedSlo,
     };
@@ -202,10 +298,13 @@ export async function runLiveLoadValidation(
       runId,
       executed: false,
       cancelled: false,
-      cleanupVerified: true,
+      cleanupStatus: 'NOT_REQUIRED',
+      cleanupVerified: false,
       cleanupVerification: null,
       blockers: readiness.blockers,
       schedule,
+      environmentModeLabel,
+      requestedVus: vuSplit.totalVus,
       simulation: null,
       pgTelemetrySummary: null,
       sloEvaluation: blockedSlo,
@@ -214,9 +313,93 @@ export async function runLiveLoadValidation(
     };
   }
 
-  const vuAlloc = getScenarioVuAllocation(input.profileId);
+  const effectiveHooks = buildEffectiveHooks(input);
+  const mandatoryLifecycleRequired =
+    readiness.targetEnv === 'staging' || Boolean(input.requireFullLifecycle);
+
+  if (
+    mandatoryLifecycleRequired &&
+    (!effectiveHooks.seed ||
+      !effectiveHooks.collectPgTelemetry ||
+      !effectiveHooks.cleanup ||
+      !effectiveHooks.verifyCleanup)
+  ) {
+    const missingNames = [
+      !effectiveHooks.seed ? 'seed' : null,
+      !effectiveHooks.collectPgTelemetry ? 'collectPgTelemetry' : null,
+      !effectiveHooks.cleanup ? 'cleanup' : null,
+      !effectiveHooks.verifyCleanup ? 'verifyCleanup' : null,
+    ].filter((n): n is string => Boolean(n));
+
+    const notExecReason = `Mandatory live lifecycle steps missing (${missingNames.join(', ')}). Refusing execution.`;
+    const slo = evaluateSloCompliance({
+      profileId: input.profileId,
+      targetEnv: readiness.targetEnv,
+      executed: false,
+      cleanupStatus: 'NOT_REQUIRED',
+      cleanupVerified: false,
+      environmentModeLabel,
+      dashboardApiLatenciesMs: [],
+      firstQuestionLatenciesMs: [],
+      inTestNavigationLatenciesMs: [],
+      compressedQuestionPayloadBytes: null,
+      acknowledgedResponseLoss: 0,
+      duplicateEvaluations: 0,
+    });
+
+    const md = formatLoadReportMarkdown({
+      report: slo,
+      gitSha,
+      runner: 'live-staging-runner',
+      runId,
+      operator,
+      triggerSource,
+      environmentNotes: [notExecReason],
+      openDecisionBlockers: readiness.blockers,
+    });
+
+    const { jsonReportPath, markdownReportPath } = writeRedactedArtifactPair({
+      outDir: input.outDir,
+      runId,
+      jsonPayload: {
+        runId,
+        operator,
+        triggerSource,
+        gitSha,
+        environmentModeLabel,
+        requestedVus: vuSplit.totalVus,
+        schedule,
+        executed: false,
+        cancelled: false,
+        cleanupStatus: 'NOT_REQUIRED',
+        cleanupVerified: false,
+        executionError: notExecReason,
+        sloEvaluation: slo,
+      },
+      markdownContent: md,
+    });
+
+    return {
+      runId,
+      executed: false,
+      cancelled: false,
+      cleanupStatus: 'NOT_REQUIRED',
+      cleanupVerified: false,
+      cleanupVerification: null,
+      blockers: readiness.blockers,
+      schedule,
+      environmentModeLabel,
+      requestedVus: vuSplit.totalVus,
+      simulation: null,
+      pgTelemetrySummary: null,
+      sloEvaluation: slo,
+      jsonReportPath,
+      markdownReportPath,
+    };
+  }
+
   const cohort = buildSyntheticStudentCohort({
-    count: vuAlloc.totalVus,
+    count: vuSplit.totalVus,
     runPrefix: runId,
     targetClass: 6,
   });
@@ -232,36 +415,67 @@ export async function runLiveLoadValidation(
     paperFixture,
     includeQuestionBank: input.includeQuestionBankInSeed,
   });
-  const cleanupSql = buildSyntheticCleanupSql(manifest);
-  const cleanupVerificationSql = buildSyntheticCleanupVerificationSql(manifest);
 
-  const lifecycleCtx: LiveRunLifecycleContext = {
+  let activeManifest: SyntheticRunManifest = manifest;
+  const makeCtx = (m: SyntheticRunManifest): LiveRunLifecycleContext => ({
     runId,
     targetOrigin: readiness.targetOrigin,
     targetEnv: readiness.targetEnv,
-    manifest,
+    manifest: m,
     seedSql,
-    cleanupSql,
-    cleanupVerificationSql,
-  };
+    cleanupSql: buildSyntheticCleanupSql(m),
+    cleanupVerificationSql: buildSyntheticCleanupVerificationSql(m),
+  });
 
   let cancelled = Boolean(input.abortSignal?.aborted);
   let simulation: ConcurrentSimulationReport | null = null;
+  let httpExecutionStarted = false;
   let pgTelemetrySummary: PgTelemetrySummary | null = null;
   let executionError: string | null = null;
+  let seedConfirmed = false;
+  let shouldRunCleanup = false;
   let cleanupVerification: SyntheticCleanupVerificationResult | null = null;
-  let cleanupVerified = true;
+  let cleanupStatus: SyntheticCleanupStatus = 'NOT_REQUIRED';
 
   try {
-    if (!cancelled && input.lifecycleHooks?.seed) {
-      await input.lifecycleHooks.seed(lifecycleCtx);
+    if (!cancelled && effectiveHooks.verifyDatabaseIsolation) {
+      await effectiveHooks.verifyDatabaseIsolation();
+    }
+
+    if (!cancelled && effectiveHooks.seed) {
+      try {
+        const seedRes = await effectiveHooks.seed(makeCtx(manifest));
+        if (seedRes && typeof seedRes === 'object') {
+          activeManifest = seedRes;
+        }
+        seedConfirmed = true;
+        shouldRunCleanup = true;
+      } catch (seedErr) {
+        if (seedErr instanceof PartialSeedFailureError) {
+          activeManifest = seedErr.partialManifest;
+          shouldRunCleanup = true;
+          executionError = seedErr.message;
+        } else {
+          const msg = seedErr instanceof Error ? seedErr.message : String(seedErr);
+          executionError = msg;
+          // Never run cleanup against colliding pre-existing data on P0409 collision
+          shouldRunCleanup = !/P0409|Refusing load seed/i.test(msg);
+        }
+        throw seedErr;
+      }
     }
 
     if (input.abortSignal?.aborted) {
       cancelled = true;
+      shouldRunCleanup = Boolean(effectiveHooks.cleanup);
+    }
+
+    if (mandatoryLifecycleRequired && !seedConfirmed) {
+      throw new Error('Staging lifecycle cannot execute HTTP load without a confirmed seed manifest.');
     }
 
     if (!cancelled) {
+      httpExecutionStarted = true;
       simulation = await runConcurrentCbtLoadSimulation({
         profileId: input.profileId,
         runPrefix: runId,
@@ -272,8 +486,8 @@ export async function runLiveLoadValidation(
         allowStagingRun: input.allowStagingRun,
         stagingAllowlistOverride: input.stagingAllowlistOverride,
         localAllowlistOverride: input.localAllowlistOverride,
-        cbtStudents: vuAlloc.cbtVus,
-        practiceStudents: vuAlloc.practiceVus,
+        cbtStudents: vuSplit.cbtVus,
+        practiceStudents: vuSplit.practiceVus,
         syncWavesPerStudent: input.syncWavesPerStudent ?? 2,
         paperId: input.paperId ?? paperFixture.paperId,
         subjectId: input.subjectId ?? paperFixture.subjectId,
@@ -289,45 +503,85 @@ export async function runLiveLoadValidation(
         cancelled = true;
       }
 
-      if (!cancelled && input.lifecycleHooks?.collectPgTelemetry) {
-        pgTelemetrySummary = await input.lifecycleHooks.collectPgTelemetry(lifecycleCtx);
+      if (!cancelled && effectiveHooks.collectPgTelemetry) {
+        pgTelemetrySummary = await effectiveHooks.collectPgTelemetry(makeCtx(activeManifest));
+        if (
+          (pgTelemetrySummary.databaseErrors?.length ?? 0) > 0 ||
+          (pgTelemetrySummary.duplicateActiveAttempts ?? 0) > 0 ||
+          (pgTelemetrySummary.duplicateEvaluations ?? 0) > 0 ||
+          (pgTelemetrySummary.duplicateActivePracticeSessions ?? 0) > 0
+        ) {
+          executionError = [
+            ...(pgTelemetrySummary.databaseErrors ?? []),
+            (pgTelemetrySummary.duplicateActiveAttempts ?? 0) > 0
+              ? `Duplicate active attempts detected (${pgTelemetrySummary.duplicateActiveAttempts})`
+              : '',
+            (pgTelemetrySummary.duplicateEvaluations ?? 0) > 0
+              ? `Duplicate evaluations detected (${pgTelemetrySummary.duplicateEvaluations})`
+              : '',
+            (pgTelemetrySummary.duplicateActivePracticeSessions ?? 0) > 0
+              ? `Duplicate active practice sessions detected (${pgTelemetrySummary.duplicateActivePracticeSessions})`
+              : '',
+          ]
+            .filter(Boolean)
+            .join('; ');
+        }
       }
     }
   } catch (err) {
     if (input.abortSignal?.aborted) {
       cancelled = true;
-    } else {
+      shouldRunCleanup = Boolean(effectiveHooks.cleanup);
+    } else if (!executionError) {
       executionError = err instanceof Error ? err.message : String(err);
     }
+    if (seedConfirmed && !cancelled && effectiveHooks.collectPgTelemetry && !pgTelemetrySummary) {
+      try {
+        pgTelemetrySummary = await effectiveHooks.collectPgTelemetry(makeCtx(activeManifest));
+      } catch {
+        // Ignore telemetry error after primary execution failure; preserve original error
+      }
+    }
   } finally {
-    try {
-      if (input.lifecycleHooks?.cleanup) {
-        await input.lifecycleHooks.cleanup(lifecycleCtx);
+    const cleanupContext = makeCtx(activeManifest);
+    if (shouldRunCleanup && (effectiveHooks.cleanup || effectiveHooks.verifyCleanup)) {
+      try {
+        if (effectiveHooks.cleanup) {
+          await effectiveHooks.cleanup(cleanupContext);
+        }
+        if (effectiveHooks.verifyCleanup) {
+          const counts = await effectiveHooks.verifyCleanup(cleanupContext);
+          cleanupVerification = evaluateCleanupVerification(counts);
+          cleanupStatus = cleanupVerification.status;
+        } else if (mandatoryLifecycleRequired) {
+          cleanupStatus = 'FAILED';
+        }
+      } catch (cleanupErr) {
+        cleanupStatus = 'FAILED';
+        cleanupVerification = {
+          status: 'FAILED',
+          verifiedClean: false,
+          mutableResidualCount: -1,
+          immutableResidualCount: -1,
+          requiresEphemeralDbReset: true,
+          details: [cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)],
+        };
       }
-      if (input.lifecycleHooks?.verifyCleanup) {
-        const counts = await input.lifecycleHooks.verifyCleanup(lifecycleCtx);
-        cleanupVerification = evaluateCleanupVerification(counts);
-        cleanupVerified = cleanupVerification.verifiedClean;
-      }
-    } catch (cleanupErr) {
-      cleanupVerified = false;
-      cleanupVerification = {
-        verifiedClean: false,
-        mutableResidualCount: -1,
-        immutableResidualCount: -1,
-        requiresEphemeralDbReset: true,
-        details: [cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)],
-      };
     }
   }
 
-  const finalSlo = simulation
+  const cleanupVerified = cleanupStatus === 'VERIFIED';
+
+  const baseSlo = simulation
     ? evaluateSloCompliance({
         profileId: input.profileId,
         targetEnv: readiness.targetEnv,
         executed: simulation.executed,
-        cancelled: cancelled || Boolean(executionError),
+        cancelled,
+        cleanupStatus,
         cleanupVerified,
+        environmentModeLabel,
+        executionError,
         requestsPerSecond: simulation.metrics.requestsPerSecond,
         timeoutCount: simulation.metrics.timeoutCount,
         authFailureCount: simulation.metrics.authFailureCount,
@@ -346,8 +600,11 @@ export async function runLiveLoadValidation(
         profileId: input.profileId,
         targetEnv: readiness.targetEnv,
         executed: false,
-        cancelled: cancelled || Boolean(executionError),
+        cancelled,
+        cleanupStatus,
         cleanupVerified,
+        environmentModeLabel,
+        executionError,
         dashboardApiLatenciesMs: [],
         firstQuestionLatenciesMs: [],
         inTestNavigationLatenciesMs: [],
@@ -356,25 +613,44 @@ export async function runLiveLoadValidation(
         duplicateEvaluations: 0,
       });
 
-  // Preserve latencyStats and check results computed inside simulation when run completed
+  const mergedOverallStatus: LoadSloEvaluation['overallStatus'] =
+    cleanupStatus === 'FAILED'
+      ? 'CLEANUP_FAILED'
+      : cancelled
+        ? 'CANCELLED'
+        : executionError
+          ? simulation || httpExecutionStarted
+            ? 'FAIL'
+            : 'NOT_EXECUTED'
+          : simulation
+            ? simulation.sloEvaluation.overallStatus
+            : baseSlo.overallStatus;
+
   const mergedSlo: LoadSloEvaluation = simulation
     ? {
         ...simulation.sloEvaluation,
         cancelled,
         cleanupVerified,
-        overallStatus:
-          cancelled || !cleanupVerified || Boolean(executionError)
-            ? 'FAIL'
-            : simulation.sloEvaluation.overallStatus,
+        cleanupStatus,
+        environmentModeLabel,
+        overallStatus: mergedOverallStatus,
       }
-    : finalSlo;
+    : {
+        ...baseSlo,
+        overallStatus: mergedOverallStatus,
+      };
 
   const envNotes: string[] = [
-    `Target origin=${readiness.targetOrigin} (env=${readiness.targetEnv}, networkMode=${input.networkMode ?? 'shared_nat_school'}).`,
+    `Execution mode: ${environmentModeLabel} | target=${readiness.targetOrigin} (env=${readiness.targetEnv}, networkMode=${input.networkMode ?? 'shared_nat_school'}, VUs=${vuSplit.totalVus}).`,
     `Stage schedule: rampUp=${schedule.rampUpSeconds}s, steadyState=${schedule.steadyStateSeconds}s, rampDown=${schedule.rampDownSeconds}s.`,
   ];
-  if (executionError) envNotes.push(`Execution error recorded: ${executionError}`);
-  if (cleanupVerification && !cleanupVerification.verifiedClean) {
+  if (!input.executor && readiness.targetEnv !== 'staging') {
+    envNotes.push(
+      'Local/ci_ephemeral execution metrics reflect non-staging infrastructure only and do not establish live staging 500-VU capacity.'
+    );
+  }
+  if (executionError) envNotes.push(`Execution failure recorded: ${executionError}`);
+  if (cleanupVerification && cleanupVerification.details.length > 0) {
     envNotes.push(...cleanupVerification.details);
   }
 
@@ -395,9 +671,12 @@ export async function runLiveLoadValidation(
     operator,
     triggerSource,
     gitSha,
+    environmentModeLabel,
+    requestedVus: vuSplit.totalVus,
     schedule,
     executed: Boolean(simulation),
     cancelled,
+    cleanupStatus,
     cleanupVerified,
     cleanupVerification,
     executionError,
@@ -417,10 +696,13 @@ export async function runLiveLoadValidation(
     runId,
     executed: Boolean(simulation),
     cancelled,
+    cleanupStatus,
     cleanupVerified,
     cleanupVerification,
     blockers: readiness.blockers,
     schedule,
+    environmentModeLabel,
+    requestedVus: vuSplit.totalVus,
     simulation,
     pgTelemetrySummary,
     sloEvaluation: mergedSlo,

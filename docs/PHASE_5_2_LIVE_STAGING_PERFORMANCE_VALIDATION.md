@@ -1,20 +1,20 @@
-# Phase 5.2 — Live Staging Performance Validation
+# Phase 5.2 — Live Staging Performance Validation & Remediation
 
-> **Status:** Live Staging Validation Orchestration Implemented | **Staging Execution:** `BLOCKED` (awaiting explicit approval/provisioning for `OD-ARCH-01`, `OD-TEST-01`, `OD-TEST-02`, and `OD-PRD-01`)
-> **Branch Scope:** Extends Phase 5.1 (`load-tests/`, `scripts/`, `.github/workflows/load-test-manual.yml`) without altering production architecture, student/admin/worker flows, or weakening security/immutability guarantees.
+> **Status:** Production-Grade Live Load Orchestration Implemented | **Live Staging Execution:** `BLOCKED` (awaiting explicit approval/provisioning for `OD-ARCH-01`, `OD-TEST-01`, `OD-TEST-02`, and `OD-PRD-01`)
+> **Branch Scope:** `feat/phase5-2-live-staging-validation` extends Phase 5.1 (`load-tests/`, `scripts/`, `.github/workflows/load-test-manual.yml`) without altering production application behavior or weakening RLS/immutability triggers.
 
 ---
 
-## 1. Gap Analysis: Phase 5.1 Readiness vs. Phase 5.2 Requirements
+## 1. Gap Analysis & PR #46 Remediation Architecture
 
-| Area | Phase 5.1 Baseline | Phase 5.2 Implementation | Remaining External Blockers |
-| :--- | :--- | :--- | :--- |
-| **Target Governance & Run IDs** | `assertNonProductionTarget` & empty `approvedStagingTargets` (`[]`) | Added `validateLoadRunId` (`3-20` lowercase slug keeping `load_s_<runId>_0001` <= `32` PostgreSQL chars), `evaluateStagingExecutionReadiness` (`BLOCKED` fail-closed status), and `buildLoadStageSchedule` (ramp-up / steady / ramp-down / per-request timeouts) in [profiles.ts](file:///home/phaniranjan/projects/exam-portal/load-tests/lib/profiles.ts). | `OD-TEST-02` (`approvedStagingTargets` remains `[]`), `OD-ARCH-01`, `OD-TEST-01`, `OD-PRD-01`. |
-| **Synthetic Seed & Teardown** | `buildSyntheticSeedSql` seeded `exams`, `test_papers`, `profiles`, `user_roles`, `guardian_student_links`, `consent_records`, and placeholder `student_credentials` PIN hash. | Added real verifiable Argon2id hash (`DEFAULT_SYNTHETIC_PIN_ARGON2ID_HASH` for `482915`), always seeds `subjects` & `exam_sections`, supports `includeQuestionBank: true` (`passages`, `questions`, published `SEED_IMPORT` `question_versions`, `question_answer_keys`, `test_paper_questions`), and adds `buildSyntheticCleanupVerificationSql` + `evaluateCleanupVerification` in [fixtures.ts](file:///home/phaniranjan/projects/exam-portal/load-tests/lib/fixtures.ts). | Live staging DB write-heavy tests must target a resettable/ephemeral staging DB (`attempt_evaluations`, `question_versions`, `question_answer_keys`, `student_practice_sessions` retain production `BEFORE DELETE` immutability triggers). |
-| **Scenarios A–E Coverage** | Missing `/api/student/mocks/[paperId]`, `resume` order parity check, `marked_for_review`, post-submit `/api/student/results/[attemptId]`, `/api/student/practice-sessions/[sessionId]`, `/api/student/analytics/unified`, and sync conflict retry accounting (`syncRetriesTotal = 0`). | Completed all Scenario A–E steps across [scenarios.ts](file:///home/phaniranjan/projects/exam-portal/load-tests/lib/smokeRunner.ts), [smokeRunner.ts](file:///home/phaniranjan/projects/exam-portal/load-tests/lib/smokeRunner.ts), and [cbt-load-test.js](file:///home/phaniranjan/projects/exam-portal/load-tests/k6/cbt-load-test.js), including pre-submit answer-key non-leak assertions and bounded sync retry recovery. | `inTestNavigationP95Ms` remains `UNMEASURED` at API/k6 layer (requires Playwright/browser timing). |
-| **Live Orchestration & Cancellation** | Preflight script only (`scripts/run-load-smoke.mjs`, `Live Load Execution: false`). | Added [liveRunner.ts](file:///home/phaniranjan/projects/exam-portal/load-tests/lib/liveRunner.ts) and [run-live-load.mjs](file:///home/phaniranjan/projects/exam-portal/scripts/run-live-load.mjs) with `seed -> run -> pgTelemetry -> cleanup -> verifyCleanup` guarantees (even on `AbortSignal` abort/failure) and redacted JSON/Markdown outputs. | No provisioned live staging target yet (`OD-TEST-02`). |
-| **Telemetry & PG Probes** | Latency percentiles + basic PG probes; no `BLOCKED` state, HTTP status distribution, RPS, timeouts, or >2s query probe. | Added `BLOCKED` outcome, `httpStatusCounts`, `requestsPerSecond`, `timeoutCount`, `authFailureCount`, `syncRetriesTotal`, cancellation/cleanup flags, operator metadata in [telemetry.ts](file:///home/phaniranjan/projects/exam-portal/load-tests/lib/telemetry.ts), and >2s active query / practice duplicate / active session probes in [pg_telemetry_probes.sql](file:///home/phaniranjan/projects/exam-portal/load-tests/sql/pg_telemetry_probes.sql). | Live staging `pg_stat_statements` requires cloud DB extension configuration. |
-| **CI Manual Workflow** | Preflight-only `workflow_dispatch` without `run_id`, cleanup verification, or PG probe step. | Updated [.github/workflows/load-test-manual.yml](file:///home/phaniranjan/projects/exam-portal/.github/workflows/load-test-manual.yml) with `run_id`, live readiness/validation runner, optional PG telemetry execution, and `if: always()` cleanup + redacted artifact upload. | Live CI run against remote staging awaits `STAGING_LOAD_DB_URL` and approved staging origin (`OD-TEST-02`). |
+| Capability | Phase 5.1 / Initial 5.2 | PR #46 Remediation State |
+| :--- | :--- | :--- |
+| **Executable CLI & Adapters** | `scripts/run-live-load.mjs` exited `0` without wiring live orchestration. | [run-live-load.mjs](file:///home/phaniranjan/projects/exam-portal/scripts/run-live-load.mjs) loads TypeScript orchestration directly via `jiti`, wires real `fetch()` HTTP execution and `createPsqlDatabaseAdapter` ([adapters.ts](file:///home/phaniranjan/projects/exam-portal/load-tests/lib/adapters.ts)), honours requested VUs/duration/target/mode, handles `SIGINT`/`SIGTERM` cancellation cleanup, and exits non-zero on `BLOCKED`, `NOT_EXECUTED`, `FAIL`, `CANCELLED`, or `CLEANUP_FAILED`. |
+| **Mandatory Staging Lifecycle** | Hooks were optional even when targeting staging. | [liveRunner.ts](file:///home/phaniranjan/projects/exam-portal/load-tests/lib/liveRunner.ts) requires verified DB isolation, confirmed synthetic seed manifest (`PartialSeedFailureError` support), live HTTP execution, PG telemetry collection, `finally`-based cleanup, and independent verification whenever `targetEnv === 'staging'` or `requireFullLifecycle` is enabled. |
+| **20-Table Synthetic Cleanup Audit** | Audited 9 table counts and could conflate `BLOCKED` cleanup states. | [fixtures.ts](file:///home/phaniranjan/projects/exam-portal/load-tests/lib/fixtures.ts) audits **all 20 seeded/execution tables** (`profiles`, `user_roles`, `student_credentials`, `auth_sessions`, `consent_records`, `guardian_student_links`, `exams`, `subjects`, `exam_sections`, `test_papers`, `passages`, `questions`, `question_versions`, `question_answer_keys`, `test_paper_questions`, `user_attempts`, `attempt_evaluations`, `attempt_evaluation_items`, `student_practice_sessions`, `student_practice_session_items`) and classifies cleanup strictly as `NOT_REQUIRED`, `VERIFIED`, `FAILED`, or `REQUIRES_DB_RESET` without weakening immutability triggers. |
+| **DB Ownership, Lock & Isolation Safety** | Transaction-level lock only during full seed. | [adapters.ts](file:///home/phaniranjan/projects/exam-portal/load-tests/lib/adapters.ts) verifies non-production DB host/database names (`verifyDatabaseIsolation`), rejects `P0409` collisions without cleaning colliding runs, runs PG advisory lock guards, and captures connection/query errors safely. |
+| **End-to-End PostgreSQL Telemetry** | `pg_telemetry_probes.sql` existed as static SQL only. | `createPsqlDatabaseAdapter.collectPgTelemetry()` queries live PG activity, `>2s` long queries, lock waits, pool backends, rollbacks/deadlocks, duplicate active attempts/evaluations/practice sessions, active `auth_sessions`, and reports missing `pg_stat_statements` cleanly as `UNMEASURED`. |
+| **Outcome & Environment Reporting** | Partial report states and `cleanupVerified: true` on `BLOCKED`. | [telemetry.ts](file:///home/phaniranjan/projects/exam-portal/load-tests/lib/telemetry.ts) distinguishes `BLOCKED`, `NOT_EXECUTED`, `PASS`, `FAIL`, `CANCELLED`, `CLEANUP_FAILED`, and `PARTIAL_UNMEASURED`; labels `environmentModeLabel` explicitly (`in_process_simulation`, `local_http`, `ci_ephemeral_http`, `live_staging_http`); and keeps `inTestQuestionNavigation` `UNMEASURED` without real browser instrumentation. |
 
 ---
 
@@ -24,42 +24,41 @@
   - `smoke`: `10` VUs (`8` CBT + `2` Practice)
   - `baseline_100`: `100` VUs (`90` CBT + `10` Practice)
   - `mvp_acceptance_500`: `500` VUs (`450` CBT + `50` Practice) — manual execution only; never auto-triggered in PR CI.
-  - `growth_2000` / `expansion_5000`: remain reserved for future Phase 9 work and blocked from Phase 5.2 execution.
-- **Unresolved Decisions Kept Open:**
-  - `OD-ARCH-01`: Cloud provider & PgBouncer/pooling strategy (`Open`)
-  - `OD-TEST-01`: Formal load testing tool selection (`k6` recommended, `Open`)
+  - `growth_2000` / `expansion_5000`: remain reserved for Phase 9 scaling and are blocked in Phase 5.2.
+- **Unresolved Decisions Preserved as `Open`:**
+  - `OD-ARCH-01`: Cloud provider & pooling strategy (`Open`)
+  - `OD-TEST-01`: Load testing tooling formal sign-off (`k6` recommended, `Open`)
   - `OD-TEST-02`: Provisioned non-production staging target (`approvedStagingTargets: []`, `Open`)
   - `OD-PRD-01`: DPDP parental consent / legal sign-off (`Open`)
-- **Fail-Closed Guarantee:** Running `runLiveLoadValidation` or `scripts/run-live-load.mjs` against `targetEnv=staging` currently halts **before seeding or HTTP traffic** and writes a redacted artifact recording `overallStatus: "BLOCKED"` alongside explicit blocker IDs. Production targets are rejected unconditionally.
+- **Blocked Behavior:** Targeting `staging` currently halts before DB connection verification, synthetic seeding, or HTTP traffic, emits redacted artifacts marked `overallStatus: "BLOCKED"` and `cleanupStatus: "NOT_REQUIRED"`, and exits non-zero (`1`) in [run-live-load.mjs](file:///home/phaniranjan/projects/exam-portal/scripts/run-live-load.mjs).
 
 ---
 
 ## 3. Isolated Synthetic Data Lifecycle & PostgreSQL Immutability Boundaries
 
-- Every synthetic run occupies a disjoint namespace:
-  - Student usernames: `load_s_<run_id>_0001` .. `load_s_<run_id>_<NNNN>` (`<= 32` chars, compliant with `student_credentials`).
-  - UUID namespace: deterministic `d5<sha256(runId)[0..5]>-0000-4000-...` ranges.
-- **Argon2id Compatibility:** `buildSyntheticSeedSql` defaults `student_credentials.pin_hash` to `DEFAULT_SYNTHETIC_PIN_ARGON2ID_HASH` (matching `src/infrastructure/auth/pinHasher.ts` for `482915`), enabling authentic `POST /api/auth/student/login` authentication during live HTTP runs.
-- **Production Immutability Preservation:** PostgreSQL migrations `002`, `010`, `014`, and `020` enforce `BEFORE DELETE` triggers on `attempt_evaluations`, `attempt_evaluation_items`, `question_versions`, `question_answer_keys`, and `student_practice_sessions`. Phase 5.2 **does not weaken those triggers**.
-  - Mutable synthetic rows (`auth_sessions`, un-evaluated `user_attempts`, `student_credentials`, `consent_records`, `guardian_student_links`, `user_roles`, `test_papers`, `exam_sections`, `subjects`, `exams`, `profiles`) are deleted cleanly by `buildSyntheticCleanupSql(manifest)`.
-  - `buildSyntheticCleanupVerificationSql(manifest)` reports both remaining mutable counts and remaining immutable assessment rows (`immutable_attempt_evaluations`, `immutable_practice_sessions`, `immutable_question_versions`).
-  - Therefore, write-heavy live staging runs must target an **ephemeral or snapshot-restorable non-production staging database**; `evaluateCleanupVerification` marks runs dirty (`verifiedClean: false`) whenever non-zero residual records remain.
+- **Namespace Isolation:** Every run uses unique `load_s_<runId>_*` student usernames (`runId` 3–20 lowercase `[a-z0-9_-]`) and deterministic `d5<sha256(runId)[0..5]>-0000-4000-...` UUIDs.
+- **Argon2id Seed Fidelity:** `buildSyntheticSeedSql` uses `DEFAULT_SYNTHETIC_PIN_ARGON2ID_HASH` (`482915`, matching `src/infrastructure/auth/pinHasher.ts`) alongside `subjects`, `exam_sections`, and optional full exam-bank seeding (`includeQuestionBank: true`).
+- **PostgreSQL Immutability & Ephemeral Staging Requirement:**
+  - Production migrations `002`, `010`, `014`, and `020` enforce `BEFORE DELETE` triggers on `question_versions`, `question_answer_keys`, `attempt_evaluations`, `attempt_evaluation_items`, and `student_practice_sessions`.
+  - Cleanup deletes all deletable synthetic PII, credential, session, consent, role, and unused catalog records within an ownership-verified transaction without disabling triggers.
+  - Residual checks across all 20 tables mark any residual PII/credential/session rows as **`FAILED`** (driving `CLEANUP_FAILED`), whereas immutable assessment history leftover after completed live submissions classifies explicitly as **`REQUIRES_DB_RESET`** — requiring snapshot restore or ephemeral staging DB reset after staging runs.
 
 ---
 
-## 4. Measured Local Verification & Blocked Staging Status
+## 4. Separation of Simulated, Local/PG16, and Blocked Staging Evidence
 
-| Check / Environment | Result | Notes |
-| :--- | :--- | :--- |
-| **Genuine TCP HTTP Smoke (`liveStagingRunner.test.ts`)** | `PASS` (local HTTP server + in-memory services) | Verified Scenarios A–E over real `fetch` + TCP loopback with Cookie jars, sync 409 retry recovery, resume order parity, `marked_for_review`, post-submit results, PG hook, cleanup verification, cancellation cleanup, and redaction. |
-| **100-VU Concurrent In-Process Baseline (`loadHarnessSimulation.test.ts`)** | `PARTIAL_UNMEASURED` (route SLOs `PASS`; UI nav `UNMEASURED`) | `90` CBT + `10` Practice (`100` total), `270/270` acked syncs, `0` loss, `0` duplicate attempts/evaluations, `90` post-submit results verified. |
-| **Staging 100-VU Baseline & 500-VU MVP Acceptance** | **`BLOCKED`** | Pending `OD-ARCH-01`, `OD-TEST-01`, `OD-TEST-02` (`approvedStagingTargets: []`), and `OD-PRD-01`. Infrastructure latency under real PgBouncer/CDN/WAF remains **`UNMEASURED`**. |
+| Surface | Status | What Is Verified | What Remains Unmeasured / Blocked |
+| :--- | :--- | :--- | :--- |
+| **In-Process Next.js Route Simulation** | `PARTIAL_UNMEASURED` (route SLOs `PASS`; UI nav `UNMEASURED`) | `100`-VU (`90` CBT + `10` Practice) concurrent route execution in `tests/integration/loadHarnessSimulation.test.ts` (`270/270` acked syncs, `0` loss, `0` duplicates). | Real PgBouncer, reverse proxy, network RTT, browser navigation (`p95 < 200ms` UI nav). |
+| **Local TCP HTTP & Adapter Failure Suite** | `PASS` (local HTTP + mocked PG adapter failures) | Genuine TCP `fetch` over loopback (`tests/load/liveStagingRunner.test.ts`), sync retry recovery, resume order parity, `BLOCKED` zero-DB/zero-HTTP invariant, partial seed cleanup, cancellation (`CANCELLED`), cleanup leak (`CLEANUP_FAILED`), immutable residual (`REQUIRES_DB_RESET`), DB isolation/error handling, `P0409` collision, missing `pg_stat_statements`, and CLI exit contracts. | Live remote staging latency & real cloud connection-pool saturation. |
+| **PostgreSQL 16 Integration (`ci-postgres-integration.sh`)** | Verified in CI PR Validation | Actual `buildSyntheticSeedSql()` / `buildSyntheticCleanupSql()`, `pg_advisory_xact_lock`, `P0409` concurrency, 20-table zero-residual verification, rollback-isolated full bank constraint verification, and live `pg_telemetry_probes.sql`. | `pg_stat_statements` not preloaded on bare CI `postgres:16` (`UNMEASURED`). |
+| **Live Staging 100-VU & 500-VU Acceptance** | **`BLOCKED`** | Workflow & runner fail closed (`OD-ARCH-01`, `OD-TEST-01`, `OD-TEST-02`, `OD-PRD-01`). | Must execute manually only after approved staging target & `STAGING_LOAD_DB_URL` are configured. |
 
 ---
 
 ## 5. Operator Runbook (Once Open Decisions Are Approved)
 
-1. Provision an isolated, resettable non-production staging deployment and PgBouncer/PostgreSQL instance (`OD-ARCH-01`, `OD-TEST-02`).
-2. Add the approved staging origin explicitly to `load-tests/config/approved-targets.json` via reviewed PR.
-3. Configure `STAGING_LOAD_DB_URL` in GitHub Actions workflow secrets (never in PR workflows).
-4. Execute `smoke` (10 VUs) -> `baseline_100` (100 VUs) -> `mvp_acceptance_500` (500 VUs) manually via **Manual Load Test (Non-Production Only)** (`workflow_dispatch`) with unique `run_id`, confirming `cleanupVerified: true`, `duplicateActiveAttempts: 0`, `duplicateEvaluations: 0`, and staging database reset/snapshot restore after immutable runs.
+1. Provision an isolated, resettable non-production staging deployment and dedicated staging PostgreSQL instance (`OD-ARCH-01`, `OD-TEST-02`).
+2. Register the approved staging origin in [approved-targets.json](file:///home/phaniranjan/projects/exam-portal/load-tests/config/approved-targets.json) via reviewed PR.
+3. Configure repository secret `STAGING_LOAD_DB_URL` for GitHub Actions `workflow_dispatch`.
+4. Trigger **Manual Load Test (Non-Production Only)** (`smoke` -> `baseline_100` -> `mvp_acceptance_500`) with a fresh `run_id`, inspecting the uploaded redacted JSON/Markdown artifacts for `PASS` / `PARTIAL_UNMEASURED`, `0` database integrity anomalies, and clean teardown (`VERIFIED` or ephemeral snapshot reset for `REQUIRES_DB_RESET`).

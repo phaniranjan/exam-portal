@@ -1,3 +1,4 @@
+import type { SyntheticCleanupStatus } from './fixtures';
 import {
   MVP_PERFORMANCE_TARGETS,
   type LoadProfileId,
@@ -32,9 +33,15 @@ export interface PgTelemetrySummary {
   readonly activeConnections: number | null;
   readonly longRunningQueries: number | null;
   readonly lockWaits: number | null;
+  readonly poolNumBackends?: number | null;
+  readonly xactRollbacks?: number | null;
+  readonly deadlocks?: number | null;
   readonly duplicateActiveAttempts: number | null;
   readonly duplicateEvaluations: number | null;
   readonly duplicateActivePracticeSessions: number | null;
+  readonly activeAuthSessions?: number | null;
+  readonly pgStatStatementsStatus?: 'AVAILABLE' | 'UNMEASURED';
+  readonly databaseErrors?: readonly string[];
 }
 
 export interface InfraVsAppLatencyBreakdown {
@@ -53,11 +60,20 @@ export interface LoadSloEvaluation {
   readonly profileId: LoadProfileId;
   readonly targetEnv: LoadTargetEnvironment;
   readonly executed: boolean;
-  readonly overallStatus: 'PASS' | 'FAIL' | 'PARTIAL_UNMEASURED' | 'BLOCKED' | 'NOT_EXECUTED';
+  readonly overallStatus:
+    | 'PASS'
+    | 'FAIL'
+    | 'PARTIAL_UNMEASURED'
+    | 'BLOCKED'
+    | 'NOT_EXECUTED'
+    | 'CANCELLED'
+    | 'CLEANUP_FAILED';
   readonly blockedReason?: string;
   readonly openDecisionBlockers?: readonly string[];
   readonly cancelled?: boolean;
   readonly cleanupVerified?: boolean;
+  readonly cleanupStatus?: SyntheticCleanupStatus;
+  readonly environmentModeLabel?: string;
   readonly requestsPerSecond?: number;
   readonly timeoutCount?: number;
   readonly authFailureCount?: number;
@@ -151,6 +167,9 @@ export function evaluateSloCompliance(input: {
   readonly openDecisionBlockers?: readonly string[];
   readonly cancelled?: boolean;
   readonly cleanupVerified?: boolean;
+  readonly cleanupStatus?: SyntheticCleanupStatus;
+  readonly environmentModeLabel?: string;
+  readonly executionError?: string | null;
   readonly httpStatusCounts?: Partial<HttpStatusBreakdown>;
   readonly requestsPerSecond?: number;
   readonly timeoutCount?: number;
@@ -290,12 +309,21 @@ export function evaluateSloCompliance(input: {
       };
 
   let overallStatus: LoadSloEvaluation['overallStatus'];
-  if (input.cancelled || input.cleanupVerified === false) {
-    overallStatus = 'FAIL';
-  } else if (isBlocked) {
+  if (isBlocked) {
     overallStatus = 'BLOCKED';
+  } else if (
+    input.cleanupStatus === 'FAILED' ||
+    (input.cleanupStatus !== 'NOT_REQUIRED' &&
+      input.cleanupStatus !== 'REQUIRES_DB_RESET' &&
+      input.cleanupVerified === false)
+  ) {
+    overallStatus = 'CLEANUP_FAILED';
+  } else if (input.cancelled) {
+    overallStatus = 'CANCELLED';
   } else if (!input.executed) {
-    overallStatus = 'NOT_EXECUTED';
+    overallStatus = input.executionError ? 'FAIL' : 'NOT_EXECUTED';
+  } else if (input.executionError) {
+    overallStatus = 'FAIL';
   } else {
     const statuses = Object.values(checks).map((c) => c.status);
     if (statuses.includes('FAIL')) {
@@ -329,6 +357,8 @@ export function evaluateSloCompliance(input: {
     ...(input.openDecisionBlockers ? { openDecisionBlockers: [...input.openDecisionBlockers] } : {}),
     ...(input.cancelled !== undefined ? { cancelled: input.cancelled } : {}),
     ...(input.cleanupVerified !== undefined ? { cleanupVerified: input.cleanupVerified } : {}),
+    ...(input.cleanupStatus ? { cleanupStatus: input.cleanupStatus } : {}),
+    ...(input.environmentModeLabel ? { environmentModeLabel: input.environmentModeLabel } : {}),
     ...(input.requestsPerSecond !== undefined ? { requestsPerSecond: input.requestsPerSecond } : {}),
     ...(input.timeoutCount !== undefined ? { timeoutCount: input.timeoutCount } : {}),
     ...(input.authFailureCount !== undefined ? { authFailureCount: input.authFailureCount } : {}),
@@ -374,11 +404,15 @@ export function formatLoadReportMarkdown(input: {
     `- **Overall Status:** \`${report.overallStatus}\``,
     `- **Executed:** \`${report.executed}\``,
     `- **Target Environment:** \`${report.targetEnv}\``,
+    ...(report.environmentModeLabel
+      ? [`- **Execution Mode:** \`${report.environmentModeLabel}\``]
+      : []),
     ...(input.runId ? [`- **Run ID:** \`${input.runId}\``] : []),
     ...(input.operator ? [`- **Operator:** \`${input.operator}\``] : []),
     ...(input.triggerSource ? [`- **Trigger Source:** \`${input.triggerSource}\``] : []),
     ...(report.blockedReason ? [`- **Blocked Reason:** ${report.blockedReason}`] : []),
     ...(report.cancelled !== undefined ? [`- **Cancelled:** \`${report.cancelled}\``] : []),
+    ...(report.cleanupStatus ? [`- **Cleanup Status:** \`${report.cleanupStatus}\``] : []),
     ...(report.cleanupVerified !== undefined
       ? [`- **Cleanup Verified:** \`${report.cleanupVerified}\``]
       : []),
@@ -408,7 +442,7 @@ export function formatLoadReportMarkdown(input: {
     '## PostgreSQL Telemetry Summary',
     '',
     input.pgTelemetrySummary
-      ? `activeConnections=\`${input.pgTelemetrySummary.activeConnections ?? 'UNMEASURED'}\`, longRunningQueries=\`${input.pgTelemetrySummary.longRunningQueries ?? 'UNMEASURED'}\`, lockWaits=\`${input.pgTelemetrySummary.lockWaits ?? 'UNMEASURED'}\`, duplicateActiveAttempts=\`${input.pgTelemetrySummary.duplicateActiveAttempts ?? 'UNMEASURED'}\`, duplicateEvaluations=\`${input.pgTelemetrySummary.duplicateEvaluations ?? 'UNMEASURED'}\`, duplicateActivePracticeSessions=\`${input.pgTelemetrySummary.duplicateActivePracticeSessions ?? 'UNMEASURED'}\``
+      ? `activeConnections=\`${input.pgTelemetrySummary.activeConnections ?? 'UNMEASURED'}\`, longRunningQueries=\`${input.pgTelemetrySummary.longRunningQueries ?? 'UNMEASURED'}\`, lockWaits=\`${input.pgTelemetrySummary.lockWaits ?? 'UNMEASURED'}\`, poolBackends=\`${input.pgTelemetrySummary.poolNumBackends ?? 'UNMEASURED'}\`, deadlocks=\`${input.pgTelemetrySummary.deadlocks ?? 'UNMEASURED'}\`, duplicateActiveAttempts=\`${input.pgTelemetrySummary.duplicateActiveAttempts ?? 'UNMEASURED'}\`, duplicateEvaluations=\`${input.pgTelemetrySummary.duplicateEvaluations ?? 'UNMEASURED'}\`, duplicateActivePracticeSessions=\`${input.pgTelemetrySummary.duplicateActivePracticeSessions ?? 'UNMEASURED'}\`, activeAuthSessions=\`${input.pgTelemetrySummary.activeAuthSessions ?? 'UNMEASURED'}\`, pg_stat_statements=\`${input.pgTelemetrySummary.pgStatStatementsStatus ?? 'UNMEASURED'}\`, dbErrors=\`${input.pgTelemetrySummary.databaseErrors?.length ?? 0}\``
       : '- PostgreSQL telemetry probes were not connected (`UNMEASURED`).',
     '',
     '## Environment Limitations & Notes',

@@ -528,41 +528,109 @@ describe('Phase 5.2 Live Staging Readiness, Schema Seed, Scenarios & Reporting C
     expect(fullSeed.seedSql).toContain('public.test_paper_questions');
 
     const verifySql = fixtures.buildSyntheticCleanupVerificationSql(fullSeed.manifest);
-    expect(verifySql).toContain('remaining_credentials');
-    expect(verifySql).toContain('remaining_auth_sessions');
-    expect(verifySql).toContain('remaining_profiles');
-    expect(verifySql).toContain('immutable_attempt_evaluations');
-    expect(verifySql).toContain('immutable_practice_sessions');
+    for (const col of [
+      'remaining_profiles',
+      'remaining_user_roles',
+      'remaining_credentials',
+      'remaining_auth_sessions',
+      'remaining_consent_records',
+      'remaining_guardian_student_links',
+      'remaining_exams',
+      'remaining_subjects',
+      'remaining_exam_sections',
+      'remaining_test_papers',
+      'remaining_passages',
+      'remaining_questions',
+      'remaining_test_paper_questions',
+      'remaining_user_attempts',
+      'immutable_question_versions',
+      'immutable_question_answer_keys',
+      'immutable_attempt_evaluations',
+      'immutable_attempt_evaluation_items',
+      'immutable_practice_sessions',
+      'immutable_practice_session_items',
+    ]) {
+      expect(verifySql).toContain(col);
+    }
 
-    expect(
-      fixtures.evaluateCleanupVerification({
-        remaining_credentials: 0,
-        remaining_auth_sessions: 0,
-        remaining_profiles: 0,
-        remaining_exams: 0,
-        remaining_subjects: 0,
-        remaining_test_papers: 0,
-        immutable_attempt_evaluations: 0,
-        immutable_practice_sessions: 0,
-        immutable_question_versions: 0,
-      }).verifiedClean
-    ).toBe(true);
-
-    const leaked = fixtures.evaluateCleanupVerification({
-      remaining_credentials: 2,
+    const cleanEval = fixtures.evaluateCleanupVerification({
+      remaining_profiles: 0,
+      remaining_user_roles: 0,
+      remaining_credentials: 0,
       remaining_auth_sessions: 0,
-      remaining_profiles: 2,
+      remaining_consent_records: 0,
+      remaining_guardian_student_links: 0,
       remaining_exams: 0,
       remaining_subjects: 0,
+      remaining_exam_sections: 0,
       remaining_test_papers: 0,
-      immutable_attempt_evaluations: 1,
-      immutable_practice_sessions: 0,
+      remaining_passages: 0,
+      remaining_questions: 0,
+      remaining_test_paper_questions: 0,
+      remaining_user_attempts: 0,
       immutable_question_versions: 0,
+      immutable_question_answer_keys: 0,
+      immutable_attempt_evaluations: 0,
+      immutable_attempt_evaluation_items: 0,
+      immutable_practice_sessions: 0,
+      immutable_practice_session_items: 0,
+    });
+    expect(cleanEval.verifiedClean).toBe(true);
+    expect(cleanEval.status).toBe('VERIFIED');
+
+    const leaked = fixtures.evaluateCleanupVerification({
+      remaining_profiles: 2,
+      remaining_user_roles: 0,
+      remaining_credentials: 2,
+      remaining_auth_sessions: 0,
+      remaining_consent_records: 0,
+      remaining_guardian_student_links: 0,
+      remaining_exams: 0,
+      remaining_subjects: 0,
+      remaining_exam_sections: 0,
+      remaining_test_papers: 0,
+      remaining_passages: 0,
+      remaining_questions: 0,
+      remaining_test_paper_questions: 0,
+      remaining_user_attempts: 0,
+      immutable_question_versions: 0,
+      immutable_question_answer_keys: 0,
+      immutable_attempt_evaluations: 1,
+      immutable_attempt_evaluation_items: 0,
+      immutable_practice_sessions: 0,
+      immutable_practice_session_items: 0,
     });
     expect(leaked.verifiedClean).toBe(false);
+    expect(leaked.status).toBe('FAILED');
     expect(leaked.mutableResidualCount).toBe(4);
     expect(leaked.immutableResidualCount).toBe(1);
     expect(leaked.requiresEphemeralDbReset).toBe(true);
+
+    const immutableOnly = fixtures.evaluateCleanupVerification({
+      remaining_profiles: 0,
+      remaining_user_roles: 0,
+      remaining_credentials: 0,
+      remaining_auth_sessions: 0,
+      remaining_consent_records: 0,
+      remaining_guardian_student_links: 0,
+      remaining_exams: 0,
+      remaining_subjects: 0,
+      remaining_exam_sections: 0,
+      remaining_test_papers: 0,
+      remaining_passages: 0,
+      remaining_questions: 0,
+      remaining_test_paper_questions: 0,
+      remaining_user_attempts: 0,
+      immutable_question_versions: 5,
+      immutable_question_answer_keys: 5,
+      immutable_attempt_evaluations: 2,
+      immutable_attempt_evaluation_items: 10,
+      immutable_practice_sessions: 1,
+      immutable_practice_session_items: 2,
+    });
+    expect(immutableOnly.verifiedClean).toBe(false);
+    expect(immutableOnly.status).toBe('REQUIRES_DB_RESET');
+    expect(immutableOnly.requiresEphemeralDbReset).toBe(true);
   });
 
   it('builds complete Scenario B-E API requests and formats BLOCKED/HTTP/PG telemetry reports', async () => {
@@ -621,6 +689,36 @@ describe('Phase 5.2 Live Staging Readiness, Schema Seed, Scenarios & Reporting C
     });
     expect(blockedReport.overallStatus).toBe('BLOCKED');
 
+    const cancelledReport = telemetry.evaluateSloCompliance({
+      profileId: 'smoke',
+      targetEnv: 'local',
+      executed: false,
+      cancelled: true,
+      cleanupStatus: 'VERIFIED',
+      dashboardApiLatenciesMs: [],
+      firstQuestionLatenciesMs: [],
+      inTestNavigationLatenciesMs: [],
+      compressedQuestionPayloadBytes: null,
+      acknowledgedResponseLoss: 0,
+      duplicateEvaluations: 0,
+    });
+    expect(cancelledReport.overallStatus).toBe('CANCELLED');
+
+    const cleanupFailedReport = telemetry.evaluateSloCompliance({
+      profileId: 'smoke',
+      targetEnv: 'staging',
+      executed: true,
+      cleanupVerified: false,
+      cleanupStatus: 'FAILED',
+      dashboardApiLatenciesMs: [50],
+      firstQuestionLatenciesMs: [100],
+      inTestNavigationLatenciesMs: [40],
+      compressedQuestionPayloadBytes: 1024,
+      acknowledgedResponseLoss: 0,
+      duplicateEvaluations: 0,
+    });
+    expect(cleanupFailedReport.overallStatus).toBe('CLEANUP_FAILED');
+
     const md = telemetry.formatLoadReportMarkdown({
       report: blockedReport,
       gitSha: 'deadbeef',
@@ -633,18 +731,23 @@ describe('Phase 5.2 Live Staging Readiness, Schema Seed, Scenarios & Reporting C
         activeConnections: 4,
         longRunningQueries: 0,
         lockWaits: 0,
+        poolNumBackends: 8,
         duplicateActiveAttempts: 0,
         duplicateEvaluations: 0,
         duplicateActivePracticeSessions: 0,
+        activeAuthSessions: 3,
+        pgStatStatementsStatus: 'UNMEASURED',
+        databaseErrors: [],
       },
     });
     expect(md).toContain('BLOCKED');
     expect(md).toContain('p52_blk_01');
     expect(md).toContain('HTTP Status Breakdown');
     expect(md).toContain('PostgreSQL Telemetry Summary');
+    expect(md).toContain('pg_stat_statements=`UNMEASURED`');
   });
 
-  it('includes Phase 5.2 scenario steps in k6 script, cleanup/practice probes in SQL, and cleanup gates in manual workflow', () => {
+  it('includes Phase 5.2 scenario steps in k6 script, cleanup/practice probes in SQL, and mandatory lifecycle workflow gates', () => {
     const k6Source = readFileSync(path.join(repoRoot, 'load-tests/k6/cbt-load-test.js'), 'utf8');
     expect(k6Source).toContain('/api/student/mocks/');
     expect(k6Source).toContain("intent: 'resume'");
@@ -667,8 +770,10 @@ describe('Phase 5.2 Live Staging Readiness, Schema Seed, Scenarios & Reporting C
       'utf8'
     );
     expect(workflowYml).toContain('run_id');
-    expect(workflowYml).toContain('pg_telemetry_probes.sql');
+    expect(workflowYml).toContain('run-live-load.mjs');
+    expect(workflowYml).toContain('STAGING_LOAD_DB_URL');
+    expect(workflowYml).not.toContain('skipping live staging cleanup');
     expect(workflowYml).toContain('if: always()');
-    expect(workflowYml).toContain('cleanup');
+    expect(workflowYml).not.toContain('Preflight ready');
   });
 });

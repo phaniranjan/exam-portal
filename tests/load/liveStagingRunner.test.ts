@@ -1,8 +1,10 @@
+import { execFile } from 'node:child_process';
 import http from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { NextRequest } from 'next/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -16,8 +18,34 @@ import {
   assertLoadArtifactSafe,
   type SyntheticCleanupVerificationCounts,
 } from '@/load-tests/lib/fixtures';
-import { runLiveLoadValidation } from '@/load-tests/lib/liveRunner';
+import { PartialSeedFailureError, runLiveLoadValidation } from '@/load-tests/lib/liveRunner';
+import { createPsqlDatabaseAdapter } from '@/load-tests/lib/adapters';
 import { assertNoAnswerKeyLeak } from '@/src/application/dto/serverAssertions';
+
+const ZERO_CLEANUP_COUNTS: SyntheticCleanupVerificationCounts = {
+  remaining_profiles: 0,
+  remaining_user_roles: 0,
+  remaining_credentials: 0,
+  remaining_auth_sessions: 0,
+  remaining_consent_records: 0,
+  remaining_guardian_student_links: 0,
+  remaining_exams: 0,
+  remaining_subjects: 0,
+  remaining_exam_sections: 0,
+  remaining_test_papers: 0,
+  remaining_passages: 0,
+  remaining_questions: 0,
+  remaining_test_paper_questions: 0,
+  remaining_user_attempts: 0,
+  immutable_question_versions: 0,
+  immutable_question_answer_keys: 0,
+  immutable_attempt_evaluations: 0,
+  immutable_attempt_evaluation_items: 0,
+  immutable_practice_sessions: 0,
+  immutable_practice_session_items: 0,
+};
+
+const execFileAsync = promisify(execFile);
 
 let activeWorld: InProcessSimulationWorld | null = null;
 let injectFirstSyncConflict = false;
@@ -291,22 +319,13 @@ describe('Phase 5.2 Live Staging Runner, Lifecycle, Cancellation & Fail-Closed G
         },
         verifyCleanup: async (): Promise<SyntheticCleanupVerificationCounts> => {
           lifecycleLog.push('verify');
-          return {
-            remaining_credentials: 0,
-            remaining_auth_sessions: 0,
-            remaining_profiles: 0,
-            remaining_exams: 0,
-            remaining_subjects: 0,
-            remaining_test_papers: 0,
-            immutable_attempt_evaluations: 0,
-            immutable_practice_sessions: 0,
-            immutable_question_versions: 0,
-          };
+          return ZERO_CLEANUP_COUNTS;
         },
       },
     });
 
     expect(result.executed).toBe(true);
+    expect(result.cleanupStatus).toBe('VERIFIED');
     expect(result.cleanupVerified).toBe(true);
     expect(lifecycleLog).toEqual(['seed:p52http', 'pg', 'cleanup:p52http', 'verify']);
     expect(result.simulation).not.toBeNull();
@@ -319,6 +338,7 @@ describe('Phase 5.2 Live Staging Runner, Lifecycle, Cancellation & Fail-Closed G
     expect(result.simulation!.metrics.postSubmitResultsVerifiedCount).toBe(8);
     expect(result.simulation!.metrics.httpStatusCounts.status2xx).toBeGreaterThan(20);
     expect(result.sloEvaluation.requestsPerSecond).toBeGreaterThan(0);
+    expect(result.sloEvaluation.checks.inTestQuestionNavigation.status).toBe('UNMEASURED');
 
     expect(existsSync(result.jsonReportPath)).toBe(true);
     expect(existsSync(result.markdownReportPath)).toBe(true);
@@ -330,8 +350,9 @@ describe('Phase 5.2 Live Staging Runner, Lifecycle, Cancellation & Fail-Closed G
     expect(mdReport).not.toContain('load-smoke-service-role-secret-only');
   }, 30_000);
 
-  it('fails closed with BLOCKED status when targeting staging before OD-TEST-02 allowlist & architecture decisions are approved', async () => {
+  it('fails closed with BLOCKED status when targeting staging before OD-TEST-02 allowlist & architecture decisions are approved and does not report cleanup VERIFIED', async () => {
     const seededCalled = vi.fn();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
     const result = await runLiveLoadValidation({
       runId: 'p52blk',
       profileId: 'mvp_acceptance_500',
@@ -348,16 +369,63 @@ describe('Phase 5.2 Live Staging Runner, Lifecycle, Cancellation & Fail-Closed G
     });
 
     expect(seededCalled).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
     expect(result.executed).toBe(false);
+    expect(result.cleanupStatus).toBe('NOT_REQUIRED');
+    expect(result.cleanupVerified).toBe(false);
     expect(result.sloEvaluation.overallStatus).toBe('BLOCKED');
     expect(result.blockers).toEqual(
       expect.arrayContaining(['OD-TEST-02', 'OD-ARCH-01', 'OD-TEST-01'])
     );
     expect(existsSync(result.jsonReportPath)).toBe(true);
     expect(readFileSync(result.markdownReportPath, 'utf8')).toContain('BLOCKED');
+    expect(readFileSync(result.markdownReportPath, 'utf8')).toContain('NOT_REQUIRED');
   });
 
-  it('runs cleanup and emits partial report when aborted/cancelled mid-run, and fails closed if cleanup leaks residual records', async () => {
+  it('requires mandatory lifecycle hooks in approved staging mode and handles partial seed failures via confirmed partial manifest', async () => {
+    const missingHooksRes = await runLiveLoadValidation({
+      runId: 'p52nohook',
+      profileId: 'smoke',
+      targetEnv: 'staging',
+      targetUrl: 'https://approved-ephemeral-staging.example.invalid',
+      allowStagingRun: true,
+      stagingAllowlistOverride: ['https://approved-ephemeral-staging.example.invalid'],
+      openDecisionsApproved: true,
+      outDir: tempReportDir,
+    });
+    expect(missingHooksRes.executed).toBe(false);
+    expect(missingHooksRes.cleanupStatus).toBe('NOT_REQUIRED');
+    expect(missingHooksRes.sloEvaluation.overallStatus).toBe('NOT_EXECUTED');
+
+    const cleanedManifests: string[] = [];
+    const partialRes = await runLiveLoadValidation({
+      runId: 'p52partseed',
+      profileId: 'smoke',
+      targetEnv: 'local',
+      targetUrl: 'http://127.0.0.1:3100',
+      localAllowlistOverride: ['http://127.0.0.1:3100'],
+      outDir: tempReportDir,
+      lifecycleHooks: {
+        seed: async (ctx) => {
+          throw new PartialSeedFailureError('Stage 2 insert failed after students 1..2 committed', {
+            ...ctx.manifest,
+            studentIds: ctx.manifest.studentIds.slice(0, 2),
+            usernames: ctx.manifest.usernames.slice(0, 2),
+          });
+        },
+        cleanup: async (ctx) => {
+          cleanedManifests.push(...ctx.manifest.studentIds);
+        },
+        verifyCleanup: async () => ZERO_CLEANUP_COUNTS,
+      },
+    });
+    expect(cleanedManifests).toHaveLength(2);
+    expect(partialRes.executed).toBe(false);
+    expect(partialRes.cleanupStatus).toBe('VERIFIED');
+    expect(partialRes.sloEvaluation.overallStatus).toBe('NOT_EXECUTED');
+  });
+
+  it('handles cancellation, HTTP failures, cleanup failures, and immutable residuals requiring DB reset distinctly', async () => {
     const controller = new AbortController();
     const cleanupSpy = vi.fn(async () => {});
 
@@ -374,24 +442,14 @@ describe('Phase 5.2 Live Staging Runner, Lifecycle, Cancellation & Fail-Closed G
           controller.abort('operator_cancelled');
         },
         cleanup: cleanupSpy,
-        verifyCleanup: async () => ({
-          remaining_credentials: 0,
-          remaining_auth_sessions: 0,
-          remaining_profiles: 0,
-          remaining_exams: 0,
-          remaining_subjects: 0,
-          remaining_test_papers: 0,
-          immutable_attempt_evaluations: 0,
-          immutable_practice_sessions: 0,
-          immutable_question_versions: 0,
-        }),
+        verifyCleanup: async () => ZERO_CLEANUP_COUNTS,
       },
     });
 
     expect(cleanupSpy).toHaveBeenCalledTimes(1);
     expect(abortedRes.cancelled).toBe(true);
-    expect(abortedRes.cleanupVerified).toBe(true);
-    expect(abortedRes.sloEvaluation.overallStatus).toBe('FAIL');
+    expect(abortedRes.cleanupStatus).toBe('VERIFIED');
+    expect(abortedRes.sloEvaluation.overallStatus).toBe('CANCELLED');
 
     const leakedCleanupRes = await runLiveLoadValidation({
       runId: 'p52leak',
@@ -404,20 +462,158 @@ describe('Phase 5.2 Live Staging Runner, Lifecycle, Cancellation & Fail-Closed G
       lifecycleHooks: {
         cleanup: async () => {},
         verifyCleanup: async () => ({
+          ...ZERO_CLEANUP_COUNTS,
           remaining_credentials: 3,
           remaining_auth_sessions: 1,
           remaining_profiles: 3,
-          remaining_exams: 0,
-          remaining_subjects: 0,
-          remaining_test_papers: 0,
-          immutable_attempt_evaluations: 0,
-          immutable_practice_sessions: 0,
-          immutable_question_versions: 0,
         }),
       },
     });
 
     expect(leakedCleanupRes.cleanupVerified).toBe(false);
-    expect(leakedCleanupRes.sloEvaluation.overallStatus).toBe('FAIL');
+    expect(leakedCleanupRes.cleanupStatus).toBe('FAILED');
+    expect(leakedCleanupRes.sloEvaluation.overallStatus).toBe('CLEANUP_FAILED');
+
+    const immutableRes = await runLiveLoadValidation({
+      runId: 'p52immut',
+      profileId: 'smoke',
+      targetEnv: 'local',
+      targetUrl: 'http://127.0.0.1:3100',
+      localAllowlistOverride: ['http://127.0.0.1:3100'],
+      outDir: tempReportDir,
+      requestedVus: 10,
+      abortSignal: AbortSignal.abort('post_run_sim'),
+      lifecycleHooks: {
+        cleanup: async () => {},
+        verifyCleanup: async () => ({
+          ...ZERO_CLEANUP_COUNTS,
+          immutable_attempt_evaluations: 2,
+          immutable_practice_sessions: 1,
+        }),
+      },
+    });
+    expect(immutableRes.cleanupStatus).toBe('REQUIRES_DB_RESET');
+    expect(immutableRes.cleanupVerified).toBe(false);
+
+    const httpFailRes = await runLiveLoadValidation({
+      runId: 'p52httpfail',
+      profileId: 'smoke',
+      targetEnv: 'local',
+      targetUrl: 'http://127.0.0.1:3100',
+      localAllowlistOverride: ['http://127.0.0.1:3100'],
+      outDir: tempReportDir,
+      executor: async () => {
+        throw new Error('ECONNREFUSED 127.0.0.1:3100');
+      },
+      lifecycleHooks: {
+        seed: async () => {},
+        cleanup: async () => {},
+        verifyCleanup: async () => ZERO_CLEANUP_COUNTS,
+      },
+    });
+    expect(httpFailRes.executed).toBe(false);
+    expect(httpFailRes.cleanupStatus).toBe('VERIFIED');
+    expect(httpFailRes.sloEvaluation.overallStatus).toBe('FAIL');
+  });
+
+  it('verifies PostgreSQL adapter isolation, connection errors, P0409 collision detection, missing pg_stat_statements, and CLI exit contracts', async () => {
+    expect(() =>
+      createPsqlDatabaseAdapter({
+        connectionString: 'postgres://postgres:pw@db.exam-portal.vercel.app:5432/postgres',
+      })
+    ).toThrow(/production/i);
+
+    const p0409CleanupSpy = vi.fn(async () => {});
+    const p0409Res = await runLiveLoadValidation({
+      runId: 'p52p0409',
+      profileId: 'smoke',
+      targetEnv: 'local',
+      targetUrl: 'http://127.0.0.1:3100',
+      localAllowlistOverride: ['http://127.0.0.1:3100'],
+      outDir: tempReportDir,
+      lifecycleHooks: {
+        seed: async () => {
+          throw new Error('P0409 Refusing load seed: pre-existing exam conflict');
+        },
+        cleanup: p0409CleanupSpy,
+      },
+    });
+    expect(p0409Res.sloEvaluation.overallStatus).toBe('NOT_EXECUTED');
+    expect(p0409CleanupSpy).not.toHaveBeenCalled();
+
+    const brokenDb = createPsqlDatabaseAdapter({
+      connectionString: 'postgres://postgres:pw@127.0.0.1:5432/staging_ephemeral',
+      runSqlCommand: async () => {
+        throw new Error('could not connect to server: Connection refused');
+      },
+    });
+    await expect(brokenDb.verifyDatabaseIsolation()).rejects.toThrow(/Connection refused/);
+
+    const missingExtAdapter = createPsqlDatabaseAdapter({
+      connectionString: 'postgres://postgres:pw@127.0.0.1:5432/staging_ephemeral',
+      expectedDatabaseName: 'staging_ephemeral',
+      runSqlCommand: async (sql) => {
+        if (sql.includes('AS db_name')) {
+          return JSON.stringify([{ db_name: 'staging_ephemeral', pg_version: 'PostgreSQL 16.4' }]);
+        }
+        return JSON.stringify([
+          {
+            active_connections: 5,
+            long_running_queries: 0,
+            lock_waits: 0,
+            pool_num_backends: 5,
+            xact_rollbacks: 0,
+            deadlocks: 0,
+            duplicate_active_attempts: 0,
+            duplicate_evaluations: 0,
+            duplicate_active_practice_sessions: 0,
+            active_auth_sessions: 4,
+            has_pg_stat_statements: false,
+          },
+        ]);
+      },
+    });
+    const isolation = await missingExtAdapter.verifyDatabaseIsolation();
+    expect(isolation.databaseName).toBe('staging_ephemeral');
+    const telemetry = await missingExtAdapter.collectPgTelemetry();
+    expect(telemetry.pgStatStatementsStatus).toBe('UNMEASURED');
+    expect(telemetry.activeConnections).toBe(5);
+    expect(telemetry.duplicateEvaluations).toBe(0);
+
+    // Invoke real CLI script against blocked staging target -> must exit non-zero and emit BLOCKED report without "Preflight ready"
+    let cliExit = 0;
+    let cliStdout = '';
+    try {
+      const res = await execFileAsync('node', [
+        'scripts/run-live-load.mjs',
+        '--run-id',
+        'p52clicheck',
+        '--target-env',
+        'staging',
+        '--target-url',
+        'https://staging.exam-portal.invalid',
+        '--allow-staging',
+        'true',
+        '--vus',
+        '10',
+        '--duration',
+        '10',
+        '--out-dir',
+        tempReportDir,
+      ]);
+      cliStdout = res.stdout;
+    } catch (err: unknown) {
+      const e = err as { code?: number; stdout?: string; stderr?: string };
+      cliExit = e.code ?? 1;
+      cliStdout = `${e.stdout ?? ''}\n${e.stderr ?? ''}`;
+    }
+    expect(cliExit).not.toBe(0);
+    expect(cliStdout).not.toContain('Preflight ready');
+    expect(cliStdout).toContain('BLOCKED');
+    const cliReport = JSON.parse(
+      readFileSync(path.join(tempReportDir, 'load-validation-p52clicheck.json'), 'utf8')
+    );
+    expect(cliReport.sloEvaluation.overallStatus).toBe('BLOCKED');
+    expect(cliReport.cleanupStatus).toBe('NOT_REQUIRED');
   });
 });
