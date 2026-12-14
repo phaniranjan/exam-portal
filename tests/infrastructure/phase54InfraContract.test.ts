@@ -34,8 +34,10 @@ describe('Phase 5.4 staging provisioning, containers, migrations & CI/CD contrac
   it('provides a fail-closed controlled migration script and PG16 integration drill with valid shell syntax', () => {
     const migScriptPath = path.join(repoRoot, 'scripts/apply-staging-migrations.sh');
     const migTestPath = path.join(repoRoot, 'tests/db/test_phase5_4_migrations_and_config.sh');
+    const dbAllowlistPath = path.join(repoRoot, 'infra/staging/approved-db-targets.json');
     expect(existsSync(migScriptPath)).toBe(true);
     expect(existsSync(migTestPath)).toBe(true);
+    expect(existsSync(dbAllowlistPath)).toBe(true);
 
     execFileSync('bash', ['-n', migScriptPath], { stdio: 'pipe' });
     execFileSync('bash', ['-n', migTestPath], { stdio: 'pipe' });
@@ -43,10 +45,18 @@ describe('Phase 5.4 staging provisioning, containers, migrations & CI/CD contrac
     const migScript = readFileSync(migScriptPath, 'utf8');
     expect(migScript).toContain('schema_migrations');
     expect(migScript).toContain('ON_ERROR_STOP=1');
+    expect(migScript).toContain('pg_try_advisory_lock');
+    expect(migScript).toContain('approved-db-targets.json');
     expect(migScript).toMatch(/prod|production/);
+
+    const dbAllowlist = JSON.parse(readFileSync(dbAllowlistPath, 'utf8')) as {
+      approvedStagingDbTargets: unknown[];
+    };
+    expect(Array.isArray(dbAllowlist.approvedStagingDbTargets)).toBe(true);
+    expect(dbAllowlist.approvedStagingDbTargets).toEqual([]);
   });
 
-  it('configures manual staging CI/CD deployment with production blocks, commit SHA traceability, and verification', () => {
+  it('configures manual staging CI/CD deployment with complete GCP WIF auth, Secret Manager config, worker port, and verification', () => {
     const deployYmlPath = path.join(repoRoot, '.github/workflows/deploy-staging.yml');
     expect(existsSync(deployYmlPath)).toBe(true);
     const deployYml = readFileSync(deployYmlPath, 'utf8');
@@ -54,6 +64,15 @@ describe('Phase 5.4 staging provisioning, containers, migrations & CI/CD contrac
     expect(deployYml).toMatch(/workflow_dispatch:/);
     expect(deployYml).not.toMatch(/^\s+push:/m);
     expect(deployYml).toContain('environment: staging');
+    expect(deployYml).toContain('google-github-actions/auth@v2');
+    expect(deployYml).toContain('google-github-actions/setup-gcloud@v2');
+    expect(deployYml).toContain('gcloud auth configure-docker');
+    expect(deployYml).toContain('STAGING_GCP_WORKLOAD_IDENTITY_PROVIDER');
+    expect(deployYml).toContain('STAGING_GCP_SERVICE_ACCOUNT');
+    expect(deployYml).toContain('--port=3000');
+    expect(deployYml).toContain('--port=8081');
+    expect(deployYml).toContain('--set-secrets');
+    expect(deployYml).toContain('--set-env-vars');
     expect(deployYml).toContain('scripts/validate-staging-env.mjs');
     expect(deployYml).toContain('scripts/apply-staging-migrations.sh');
     expect(deployYml).toContain('scripts/verify-deployed-staging.mjs');

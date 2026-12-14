@@ -23,6 +23,10 @@ afterEach(() => {
 describe('Phase 5.4 observability export, alert evaluation & staging verification (TDD)', () => {
   it('forwards strictly redacted telemetry payloads to configured external sink without leaking secrets or PINs', async () => {
     const received: Array<{ auth?: string; body: string }> = [];
+    let notifyFirstRequest: (() => void) | undefined;
+    const firstRequestPromise = new Promise<void>((resolve) => {
+      notifyFirstRequest = resolve;
+    });
     const server = createServer((req, res) => {
       let body = '';
       req.on('data', (chunk) => {
@@ -30,6 +34,7 @@ describe('Phase 5.4 observability export, alert evaluation & staging verificatio
       });
       req.on('end', () => {
         received.push({ auth: req.headers.authorization, body });
+        notifyFirstRequest?.();
         res.statusCode = 202;
         res.end('ok');
       });
@@ -48,7 +53,7 @@ describe('Phase 5.4 observability export, alert evaluation & staging verificatio
         detail:
           'pin="482915" SUPABASE_SERVICE_ROLE_KEY=eyJhbGciOiJIUzI1NiJ9.payload.sig postgres://postgres:secret@db:5432/postgres',
       });
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await firstRequestPromise;
 
       expect(received).toHaveLength(1);
       expect(received[0]!.auth).toBe('Bearer obs-test-bearer');

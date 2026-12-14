@@ -3,14 +3,25 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 import threading
-from typing import Any
+from typing import Any, Mapping
 
 from worker.gemini_extractor import sanitize_error_diagnostic
 
 
+def resolve_health_port(environ: Mapping[str, str] | None = None) -> int:
+    """Resolves Cloud Run PORT first, then INGESTION_HEALTH_PORT, defaulting to 8081."""
+    env = os.environ if environ is None else environ
+    raw = (env.get("PORT") or env.get("INGESTION_HEALTH_PORT") or "8081").strip()
+    port = int(raw)
+    if port < 1 or port > 65535:
+        raise ValueError(f"Health port must be between 1 and 65535 (got {port}).")
+    return port
+
+
 class WorkerHealthTracker:
-    """Thread-safe non-secret runtime health tracker for the Python ingestion worker."""
+    """Thread-safe minimal non-sensitive health tracker for the Python ingestion worker."""
 
     def __init__(
         self,
@@ -27,8 +38,13 @@ class WorkerHealthTracker:
         self._jobs_processed = 0
         self._consecutive_failures = 0
         self._last_cycle_at: str | None = None
-        self._last_job_id: str | None = None
         self._last_error_diagnostic: str | None = None
+
+    @property
+    def last_error_diagnostic(self) -> str:
+        """Internal redacted diagnostic kept for structured logs, never exposed over HTTP probes."""
+        with self._lock:
+            return self._last_error_diagnostic or ""
 
     def record_cycle_idle(self) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -37,14 +53,13 @@ class WorkerHealthTracker:
             self._consecutive_failures = 0
             self._last_cycle_at = now_iso
 
-    def record_job_processed(self, job_id: str) -> None:
+    def record_job_processed(self, _job_id: str) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
             self._cycles_completed += 1
             self._jobs_processed += 1
             self._consecutive_failures = 0
             self._last_cycle_at = now_iso
-            self._last_job_id = str(job_id)
 
     def record_cycle_error(self, message: str) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -72,15 +87,13 @@ class WorkerHealthTracker:
                 "status": "ok",
                 "ready": ready,
                 "service": "exam-portal-ingestion-worker",
-                "workerId": self._worker_id,
                 "commitSha": self._commit_sha,
                 "startedAt": self._started_at,
                 "lastCycleAt": self._last_cycle_at,
                 "cyclesCompleted": self._cycles_completed,
                 "jobsProcessed": self._jobs_processed,
                 "consecutiveFailures": self._consecutive_failures,
-                "lastJobId": self._last_job_id,
-                "lastErrorDiagnostic": self._last_error_diagnostic,
+                "hasError": self._last_error_diagnostic is not None and self._consecutive_failures > 0,
             }
 
 
@@ -89,7 +102,7 @@ def start_health_server(
     host: str = "0.0.0.0",
     port: int = 8081,
 ) -> ThreadingHTTPServer:
-    """Starts a daemon HTTP server exposing secret-free /health and /ready probes."""
+    """Starts a daemon HTTP server exposing minimal /health and /ready probes."""
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802

@@ -26,6 +26,6 @@ USER worker
 EXPOSE 8081
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD python -c "import urllib.request, os, sys; r = urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"INGESTION_HEALTH_PORT\", \"8081\")}/health', timeout=3); sys.exit(0 if r.status == 200 else 1)"
+  CMD python -c "import urllib.request, os, sys; port = os.environ.get('PORT') or os.environ.get('INGESTION_HEALTH_PORT') or '8081'; r = urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=3); sys.exit(0 if r.status == 200 else 1)"
 
 CMD ["python", "-m", "worker"]

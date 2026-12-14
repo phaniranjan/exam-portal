@@ -7,7 +7,7 @@ from typing import Callable
 
 from worker.config import WorkerSettings
 from worker.gemini_extractor import GeminiPageExtractor, sanitize_error_diagnostic
-from worker.health import WorkerHealthTracker, start_health_server
+from worker.health import WorkerHealthTracker, resolve_health_port, start_health_server
 from worker.processor import IngestionWorkerProcessor
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -57,7 +57,7 @@ def main() -> None:
         worker_id=settings.worker_id,
         commit_sha=os.environ.get("GIT_COMMIT_SHA", "").strip() or None,
     )
-    health_port = int(os.environ.get("INGESTION_HEALTH_PORT", "8081"))
+    health_port = resolve_health_port()
     health_server = start_health_server(health_tracker, host="0.0.0.0", port=health_port)
 
     processor = IngestionWorkerProcessor(

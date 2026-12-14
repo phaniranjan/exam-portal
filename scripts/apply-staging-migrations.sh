@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Controlled, checksum-verified database migration runner for staging/non-production PostgreSQL.
-# Refuses production targets unless explicitly prevented by dedicated release gating.
+# Controlled, fail-closed, concurrency-safe PostgreSQL migration runner for staging.
+# - Validates target host & database against protected production patterns + approved-db-targets.json allowlist.
+# - Holds PostgreSQL session advisory lock 540054001 across schema check + migration apply + checksum recording.
+# - Executes each pending migration and its schema_migrations insert inside one atomic transaction.
 
 DB_URL="${STAGING_MIGRATION_DB_URL:-${DATABASE_URL:-}}"
 MIGRATIONS_DIR="supabase/migrations"
+ALLOWLIST_FILE="infra/staging/approved-db-targets.json"
 DRY_RUN=false
+ALLOW_LOOPBACK_DRILL=false
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -17,6 +21,14 @@ while [ "$#" -gt 0 ]; do
     --migrations-dir)
       MIGRATIONS_DIR="$2"
       shift 2
+      ;;
+    --allowlist-file)
+      ALLOWLIST_FILE="$2"
+      shift 2
+      ;;
+    --allow-loopback-drill)
+      ALLOW_LOOPBACK_DRILL=true
+      shift 1
       ;;
     --dry-run)
       DRY_RUN=true
@@ -53,52 +65,143 @@ if [ -z "$DB_URL" ]; then
   exit 1
 fi
 
-# Strip query/credentials before checking host/db name patterns so password text cannot false-match,
-# while still checking host + database path strictly.
-DB_HOST_AND_PATH="$(printf '%s' "$DB_URL" | sed -E 's#^postgres(ql)?://([^/@]+@)?##; s#\?.*$##')"
-case "${DB_HOST_AND_PATH,,}" in
-  *prod*|*production*)
-    echo "Refusing staging migration against protected production host/database: $DB_HOST_AND_PATH" >&2
-    exit 1
-    ;;
-esac
+if [ ! -f "$ALLOWLIST_FILE" ]; then
+  echo "Database target allowlist file not found: $ALLOWLIST_FILE" >&2
+  exit 1
+fi
 
-psql "$DB_URL" -v ON_ERROR_STOP=1 <<'SQL' >/dev/null
-CREATE TABLE IF NOT EXISTS public.schema_migrations (
-  version TEXT PRIMARY KEY,
-  checksum_sha256 TEXT NOT NULL,
-  applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+# Fail-closed target validation: reject production patterns and require explicit allowlist for remote DBs.
+node - "$DB_URL" "$ALLOWLIST_FILE" "$ALLOW_LOOPBACK_DRILL" <<'NODE'
+const fs = require('node:fs');
+
+const [dbUrl, allowlistPath, allowLoopbackRaw] = process.argv.slice(2);
+const allowLoopback = allowLoopbackRaw === 'true';
+
+let parsed;
+try {
+  parsed = new URL(dbUrl);
+} catch {
+  console.error('Invalid database URL syntax.');
+  process.exit(1);
+}
+
+if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+  console.error(`Unsupported DB protocol: ${parsed.protocol}`);
+  process.exit(1);
+}
+
+const hostname = parsed.hostname.toLowerCase();
+const database = decodeURIComponent(parsed.pathname.replace(/^\/+/, '')).trim();
+if (!hostname || !database) {
+  console.error('Database URL must specify both hostname and database name.');
+  process.exit(1);
+}
+
+const policy = JSON.parse(fs.readFileSync(allowlistPath, 'utf8'));
+const prodPatterns = (policy.protectedDatabasePatterns || []).map((p) => new RegExp(p, 'i'));
+if (prodPatterns.some((re) => re.test(hostname) || re.test(database))) {
+  console.error(`Refusing migration against protected production DB target: ${hostname}/${database}`);
+  process.exit(1);
+}
+
+const isLoopback = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
+const approved = (policy.approvedStagingDbTargets || []).some(
+  (t) =>
+    String(t.host || '').toLowerCase() === hostname &&
+    String(t.database || '') === database
 );
-REVOKE ALL ON public.schema_migrations FROM PUBLIC, anon, authenticated;
-GRANT ALL ON public.schema_migrations TO service_role;
-SQL
 
-applied_count=0
-skipped_count=0
+if (!approved) {
+  if (isLoopback && allowLoopback) {
+    process.exit(0);
+  }
+  console.error(
+    `Refusing migration against unapproved DB target '${hostname}/${database}'. Register non-production target in ${allowlistPath} or pass --allow-loopback-drill for local CI drills.`
+  );
+  process.exit(1);
+}
+NODE
 
-for f in "${MIGRATION_FILES[@]}"; do
-  version="$(basename "$f")"
-  checksum="$(sha256sum "$f" | awk '{print $1}')"
-  existing_checksum="$(psql "$DB_URL" -t -A -v ON_ERROR_STOP=1 -v ver="$version" <<'SQL'
-SELECT checksum_sha256 FROM public.schema_migrations WHERE version = :'ver';
-SQL
-)"
+WORK_DIR="$(mktemp -d)"
+cleanup() {
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
 
-  if [ -n "$existing_checksum" ]; then
-    if [ "$existing_checksum" != "$checksum" ]; then
-      echo "Migration checksum drift detected for $version! expected=$existing_checksum actual=$checksum" >&2
-      exit 1
-    fi
-    skipped_count=$((skipped_count + 1))
-    continue
-  fi
+BATCH_SQL="$WORK_DIR/apply_batch.sql"
 
-  echo "Applying migration $version..."
-  psql "$DB_URL" -v ON_ERROR_STOP=1 -f "$f" >/dev/null
-  psql "$DB_URL" -v ON_ERROR_STOP=1 -v ver="$version" -v csum="$checksum" <<'SQL' >/dev/null
-INSERT INTO public.schema_migrations (version, checksum_sha256) VALUES (:'ver', :'csum');
-SQL
-  applied_count=$((applied_count + 1))
-done
+node - "$MIGRATIONS_DIR" "$BATCH_SQL" <<'NODE'
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 
-echo "Migration run complete: applied=$applied_count skipped=$skipped_count total=${#MIGRATION_FILES[@]}"
+const [migrationsDir, batchPath] = process.argv.slice(2);
+const files = fs
+  .readdirSync(migrationsDir)
+  .filter((name) => /^\d{3}_.*\.sql$/.test(name))
+  .sort();
+
+const lines = [
+  '\\set ON_ERROR_STOP on',
+  'DO $$',
+  'BEGIN',
+  '  IF NOT pg_try_advisory_lock(540054001) THEN',
+  "    RAISE EXCEPTION 'Concurrent staging migration runner already holds advisory lock 540054001' USING ERRCODE = '55P03';",
+  '  END IF;',
+  'END $$;',
+  '',
+  'CREATE TABLE IF NOT EXISTS public.schema_migrations (',
+  '  version TEXT PRIMARY KEY,',
+  '  checksum_sha256 TEXT NOT NULL,',
+  '  applied_at TIMESTAMPTZ NOT NULL DEFAULT now()',
+  ');',
+  'REVOKE ALL ON public.schema_migrations FROM PUBLIC, anon, authenticated;',
+  'GRANT ALL ON public.schema_migrations TO service_role;',
+  '',
+];
+
+for (const file of files) {
+  const fullPath = path.join(migrationsDir, file);
+  const raw = fs.readFileSync(fullPath, 'utf8');
+  const checksum = crypto.createHash('sha256').update(raw).digest('hex');
+
+  const nonCommentSql = raw
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*--/.test(line))
+    .join('\n');
+  if (/\bCONCURRENTLY\b/i.test(nonCommentSql)) {
+    console.error(`Migration ${file} uses CONCURRENTLY and cannot run inside an atomic transaction block.`);
+    process.exit(1);
+  }
+
+  // Strip standalone outer transaction boundaries so DDL + schema_migrations recording share one atomic commit.
+  const body = raw
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*(BEGIN|COMMIT)\s*;\s*$/i.test(line))
+    .join('\n');
+
+  const escapedVersion = file.replace(/'/g, "''");
+  lines.push(
+    `SELECT EXISTS (SELECT 1 FROM public.schema_migrations WHERE version = '${escapedVersion}' AND checksum_sha256 <> '${checksum}') AS mig_is_drift \\gset`,
+    '\\if :mig_is_drift',
+    `DO $$ BEGIN RAISE EXCEPTION 'Migration checksum drift detected for ${escapedVersion}' USING ERRCODE = '22023'; END $$;`,
+    '\\endif',
+    `SELECT NOT EXISTS (SELECT 1 FROM public.schema_migrations WHERE version = '${escapedVersion}') AS mig_should_apply \\gset`,
+    '\\if :mig_should_apply',
+    'BEGIN;',
+    body,
+    `INSERT INTO public.schema_migrations (version, checksum_sha256) VALUES ('${escapedVersion}', '${checksum}');`,
+    'COMMIT;',
+    '\\endif',
+    ''
+  );
+}
+
+lines.push('SELECT pg_advisory_unlock(540054001);');
+fs.writeFileSync(batchPath, lines.join('\n'), 'utf8');
+NODE
+
+psql "$DB_URL" -v ON_ERROR_STOP=1 -f "$BATCH_SQL" >/dev/null
+TOTAL_COUNT="${#MIGRATION_FILES[@]}"
+RECORDED_COUNT="$(psql "$DB_URL" -t -A -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM public.schema_migrations;")"
+echo "Migration run complete: recorded=$RECORDED_COUNT files=$TOTAL_COUNT"

@@ -1,0 +1,7 @@
+{
+  "approvedStagingDbTargets": [],
+  "protectedDatabasePatterns": [
+    "(^|\\.|-)prod(\\.|-|$)",
+    "(^|\\.|-)production(\\.|-|$)"
+  ]
+}
