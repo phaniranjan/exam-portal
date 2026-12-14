@@ -1,6 +1,6 @@
 # Phase 4.2 — Content Coverage & Readiness
 
-**Status:** Implemented (Application, Domain, API, Migration 023, and Admin UI)  
+**Status:** Implemented (Application, Domain, API, Migrations 023 & 024, and Admin UI)  
 **Target Exams:** `AISSEE`, `JNVST` (`Class 6`, `Class 9`)  
 **Predecessors:** Phase 3.0 PDF Ingestion (`013`), Phase 4.1.1 Worker Hardening, Phase 4.1.2 Quality Metrics & Audit Reporting (`022`)
 
@@ -51,13 +51,16 @@ Evaluated per paper's linked bank questions (`question_versions.lifecycle_status
 
 ---
 
-## 4. Database Changes (`Migration 023`)
+## 4. Database Changes (`Migrations 023 & 024`)
 
 - **`supabase/migrations/023_content_coverage_and_readiness.sql` & guarded rollback `023_content_coverage_and_readiness_rollback.sql`:**
-  - `public.source_documents`: added `expected_question_count`, `expected_question_count_verified_by`, `expected_question_count_verified_at` (`CHECK` consistency, nullable `NULL` = `UNMEASURED`).
+  - `public.source_documents`: added `expected_question_count`, `expected_question_count_verified_by`, `expected_question_count_verified_at` (`CHECK` consistency, nullable `NULL` = `UNMEASURED`), plus stale expected-count invalidation triggers.
   - `public.extracted_questions`: added `classification_verified_by`, `classification_verified_at` with four-eyes `CHECK (prepared_by IS DISTINCT FROM classification_verified_by)` and `trg_extracted_questions_clear_stale_classification` trigger.
   - Audited write RPCs (`service_role` only): `admin_set_source_document_expected_questions_tx`, `admin_verify_extracted_classification_tx`.
   - Read-only `STABLE SECURITY INVOKER` reporting RPCs (`service_role` only, zero answer-key columns): `admin_get_content_coverage_raw`, `admin_get_paper_readiness_detail_raw`.
+- **`supabase/migrations/024_phase4_2_verification_boundary_hardening.sql` (forward-fix) & guarded rollback `024_phase4_2_verification_boundary_hardening_rollback.sql`:**
+  - Added DB-side active staff (`public.profiles`) and assigned role (`public.user_roles`) verification via `public.assert_active_staff_role()` in both Phase 4.2 write RPCs, preserving `service_role`-only execution.
+  - Added explicit source-PDF comparison attestation on `public.source_documents` (`expected_question_count_pdf_compared`, `expected_question_count_attested_by`, `expected_question_count_attested_at` + consistency constraint), auditable `sourcePdfCompared` / `attestedBy` / `attestedAt` metadata in `admin_audit_logs`, stale invalidation on PDF/lineage/job changes, and unmeasured/unattested gating in reporting RPCs and `evaluateCoverageItemReadiness()`.
 
 ---
 
@@ -68,7 +71,7 @@ All endpoints require verified staff authentication (`authenticateAdminRequest`)
 - `GET /api/admin/coverage`: Filtered, sorted (`year_desc | year_asc | title_asc | readiness_asc`), paginated coverage matrix + overview metrics + year gap summary (`yearsWithNoPapers`, `NO_PAPER`, `NOT_INGESTED`, etc.).
 - `GET /api/admin/coverage/export`: Formula-injection-safe CSV export (`escapeCsvCell`, `X-Content-Type-Options: nosniff`).
 - `GET /api/admin/coverage/papers/[paperId]?targetType=test_paper|source_document`: Readiness gate breakdown, blockers, linked source docs, bank question eligibility flags, and review/audit timeline.
-- `PATCH /api/admin/ingestion/documents/[documentId]/expected-questions`: Audited update of human-verified `expected_question_count` (`manage_ingestion`).
+- `PATCH /api/admin/ingestion/documents/[documentId]/expected-questions`: Audited update of human-verified `expected_question_count` requiring explicit `sourcePdfCompared: true` attestation for numeric counts (`manage_ingestion`, rejects client actor/provenance spoofing fields).
 - `POST /api/admin/ingestion/drafts/[draftId]/verify-classification`: Four-eyes independent subject/section/topic classification verification (`review_extracted_questions`).
 
 ---

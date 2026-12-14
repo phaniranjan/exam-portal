@@ -80,6 +80,8 @@ export interface CoverageMatrixInputRow {
   readonly ingestionStatus: CoverageIngestionState;
   readonly copyrightVerified: boolean | null;
   readonly expectedQuestionCount: number | null;
+  readonly expectedQuestionCountPdfCompared?: boolean;
+  readonly expectedQuestionCountUnattested?: boolean;
   readonly extractedQuestionCount: number;
   readonly draftPendingCount: number;
   readonly draftInReviewCount: number;
@@ -340,26 +342,33 @@ export function evaluateCoverageItemReadiness(
   const awaitingReviewQuestions =
     row.draftPendingCount + row.draftInReviewCount + row.answerKeyAwaitingCount;
 
-  const expectedQuestions: CoverageMetric<number> =
-    row.expectedQuestionCount !== null
-      ? { state: 'MEASURED', value: row.expectedQuestionCount }
-      : {
-          state: 'UNMEASURED',
-          value: null,
-          reason: 'EXPECTED_QUESTION_COUNT_UNVERIFIED',
-        };
+  const hasAttestedExpectedCount =
+    row.expectedQuestionCount !== null &&
+    row.expectedQuestionCountPdfCompared === true &&
+    row.expectedQuestionCountUnattested !== true;
+  const expectedUnmeasuredReason =
+    row.expectedQuestionCountUnattested || row.expectedQuestionCount !== null
+      ? 'EXPECTED_QUESTION_COUNT_UNATTESTED'
+      : 'EXPECTED_QUESTION_COUNT_UNVERIFIED';
 
-  const missingQuestions: CoverageMetric<number> =
-    row.expectedQuestionCount !== null
-      ? {
-          state: 'MEASURED',
-          value: Math.max(0, row.expectedQuestionCount - row.extractedQuestionCount),
-        }
-      : {
-          state: 'UNMEASURED',
-          value: null,
-          reason: 'EXPECTED_QUESTION_COUNT_UNVERIFIED',
-        };
+  const expectedQuestions: CoverageMetric<number> = hasAttestedExpectedCount
+    ? { state: 'MEASURED', value: row.expectedQuestionCount! }
+    : {
+        state: 'UNMEASURED',
+        value: null,
+        reason: expectedUnmeasuredReason,
+      };
+
+  const missingQuestions: CoverageMetric<number> = hasAttestedExpectedCount
+    ? {
+        state: 'MEASURED',
+        value: Math.max(0, row.expectedQuestionCount! - row.extractedQuestionCount),
+      }
+    : {
+        state: 'UNMEASURED',
+        value: null,
+        reason: expectedUnmeasuredReason,
+      };
 
   const confirmedDuplicates: CoverageMetric<number> = {
     state: 'UNMEASURED',
@@ -421,8 +430,8 @@ export function evaluateCoverageItemReadiness(
 
   // Gate 2: Extraction Completeness
   let extractionCompleteness: ReadinessGateDetail;
-  if (row.expectedQuestionCount !== null) {
-    const missing = Math.max(0, row.expectedQuestionCount - row.extractedQuestionCount);
+  if (hasAttestedExpectedCount) {
+    const missing = Math.max(0, row.expectedQuestionCount! - row.extractedQuestionCount);
     if (missing > 0) {
       extractionCompleteness = {
         status: 'BLOCKED',
@@ -439,14 +448,17 @@ export function evaluateCoverageItemReadiness(
       extractionCompleteness = {
         status: 'PASSED',
         reason: null,
-        message: `Extracted count (${row.extractedQuestionCount}) meets verified expectation (${row.expectedQuestionCount}).`,
+        message: `Extracted count (${row.extractedQuestionCount}) meets attested expectation (${row.expectedQuestionCount}).`,
       };
     }
   } else {
     extractionCompleteness = {
       status: 'UNMEASURED',
-      reason: 'EXPECTED_QUESTION_COUNT_UNVERIFIED',
-      message: 'Verified expected question count has not been recorded for completeness comparison.',
+      reason: expectedUnmeasuredReason,
+      message:
+        expectedUnmeasuredReason === 'EXPECTED_QUESTION_COUNT_UNATTESTED'
+          ? 'Expected question count lacks explicit source-PDF comparison attestation.'
+          : 'Verified expected question count has not been recorded for completeness comparison.',
     };
   }
 

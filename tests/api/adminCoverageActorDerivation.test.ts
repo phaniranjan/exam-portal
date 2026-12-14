@@ -164,6 +164,9 @@ describe('Phase 4.2 API Actor Derivation & Impersonation Prevention (End-to-End 
         {
           id: 'doc-123',
           expected_question_count: 125,
+          expected_question_count_pdf_compared: true,
+          expected_question_count_attested_by: CM_PROFILE_ID,
+          expected_question_count_attested_at: '2026-12-14T10:15:00.000Z',
           expected_question_count_verified_at: '2026-12-14T10:15:00.000Z',
         },
       ],
@@ -183,7 +186,7 @@ describe('Phase 4.2 API Actor Derivation & Impersonation Prevention (End-to-End 
             'x-actor-role': 'admin',
             'x-user-id': ADMIN_PROFILE_ID,
           },
-          body: JSON.stringify({ expectedQuestionCount: 125 }),
+          body: JSON.stringify({ expectedQuestionCount: 125, sourcePdfCompared: true }),
         }
       ),
       { params: Promise.resolve({ documentId: 'doc-123' }) }
@@ -195,6 +198,7 @@ describe('Phase 4.2 API Actor Derivation & Impersonation Prevention (End-to-End 
       p_actor_role: 'content_manager',
       p_source_document_id: 'doc-123',
       p_expected_question_count: 125,
+      p_source_pdf_compared: true,
     });
     expect(privilegedCtxSpy).toHaveBeenLastCalledWith(
       expect.objectContaining({
@@ -267,10 +271,13 @@ describe('Phase 4.2 API Actor Derivation & Impersonation Prevention (End-to-End 
     };
 
     for (const spoofedBody of [
-      { expectedQuestionCount: 125, actorUserId: ADMIN_PROFILE_ID },
-      { expectedQuestionCount: 125, actor_role: 'admin' },
-      { expectedQuestionCount: 125, verifiedBy: ADMIN_PROFILE_ID },
-      { expectedQuestionCount: 125, expectedQuestionCountVerifiedBy: ADMIN_PROFILE_ID },
+      { expectedQuestionCount: 125, sourcePdfCompared: true, actorUserId: ADMIN_PROFILE_ID },
+      { expectedQuestionCount: 125, sourcePdfCompared: true, actor_role: 'admin' },
+      { expectedQuestionCount: 125, sourcePdfCompared: true, verifiedBy: ADMIN_PROFILE_ID },
+      { expectedQuestionCount: 125, sourcePdfCompared: true, expectedQuestionCountVerifiedBy: ADMIN_PROFILE_ID },
+      { expectedQuestionCount: 125, sourcePdfCompared: true, attestedBy: ADMIN_PROFILE_ID },
+      { expectedQuestionCount: 125, sourcePdfCompared: true, expectedQuestionCountAttestedBy: ADMIN_PROFILE_ID },
+      { expectedQuestionCount: 125, sourcePdfCompared: false },
     ]) {
       const res = await PATCH(
         new NextRequest(

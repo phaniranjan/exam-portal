@@ -70,6 +70,7 @@ function makeRawRow(overrides: Partial<CoverageMatrixInputRow> = {}): CoverageMa
     ingestionStatus: 'EXTRACTED',
     copyrightVerified: true,
     expectedQuestionCount: 125,
+    expectedQuestionCountPdfCompared: true,
     extractedQuestionCount: 125,
     draftPendingCount: 0,
     draftInReviewCount: 0,
@@ -124,6 +125,9 @@ describe('AdminCoverageService (TDD)', () => {
       setSourceDocumentExpectedQuestionsTx: vi.fn(async (input) => ({
         sourceDocumentId: input.sourceDocumentId,
         expectedQuestionCount: input.expectedQuestionCount,
+        sourcePdfCompared: input.sourcePdfCompared,
+        attestedBy: input.expectedQuestionCount !== null && input.sourcePdfCompared ? input.actorUserId : null,
+        attestedAt: input.expectedQuestionCount !== null && input.sourcePdfCompared ? '2026-12-14T10:00:00.000Z' : null,
         verifiedAt: input.expectedQuestionCount !== null ? '2026-12-14T10:00:00.000Z' : null,
       })),
       verifyExtractedClassificationTx: vi.fn(async (input) => ({
@@ -195,11 +199,24 @@ describe('AdminCoverageService (TDD)', () => {
     ).rejects.toBeInstanceOf(AdminForbiddenError);
 
     await expect(
-      service.setDocumentExpectedQuestionCount(ADMIN_PRINCIPAL, 'doc-1', 0)
+      service.setDocumentExpectedQuestionCount(ADMIN_PRINCIPAL, 'doc-1', 0, true)
     ).rejects.toBeInstanceOf(InvalidAdminInputError);
 
-    const updated = await service.setDocumentExpectedQuestionCount(ADMIN_PRINCIPAL, 'doc-1', 125);
+    // Numeric expected count MUST reject missing source-PDF comparison attestation
+    await expect(
+      service.setDocumentExpectedQuestionCount(ADMIN_PRINCIPAL, 'doc-1', 125, false)
+    ).rejects.toBeInstanceOf(InvalidAdminInputError);
+
+    const updated = await service.setDocumentExpectedQuestionCount(ADMIN_PRINCIPAL, 'doc-1', 125, true);
     expect(updated.expectedQuestionCount).toBe(125);
+    expect(updated.sourcePdfCompared).toBe(true);
+    expect(updated.attestedBy).toBe(ADMIN_PRINCIPAL.id);
+
+    // Clearing verification to null resets attestation without requiring sourcePdfCompared=true
+    const cleared = await service.setDocumentExpectedQuestionCount(ADMIN_PRINCIPAL, 'doc-1', null, false);
+    expect(cleared.expectedQuestionCount).toBeNull();
+    expect(cleared.sourcePdfCompared).toBe(false);
+    expect(cleared.attestedBy).toBeNull();
 
     const verified = await service.verifyDraftClassification(REVIEWER_PRINCIPAL, {
       draftId: 'draft-1',

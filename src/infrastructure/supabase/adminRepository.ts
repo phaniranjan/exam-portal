@@ -66,6 +66,7 @@ import type {
 } from '@/src/domain/admin/mocks';
 import {
   AdminConflictError,
+  AdminForbiddenError,
   AdminNotFoundError,
   buildHistoricalPaperPagination,
   FourEyesViolationError,
@@ -288,6 +289,7 @@ function mapAdminDbError(err: { code?: string; message?: string }): Error {
   if (code === '23514' && /four[_-\s]?eyes/i.test(msg)) {
     return new FourEyesViolationError(msg);
   }
+  if (code === '42501') return new AdminForbiddenError(msg);
   if (code === '22023') return new InvalidLifecycleTransitionError(msg);
   if (code === '22P02' || code === '23503' || code === '23514') {
     return new InvalidAdminInputError(msg);
@@ -2608,9 +2610,13 @@ export class SupabaseAdminCoverageRepository implements AdminCoverageRepository 
     readonly actorRole: 'admin' | 'content_manager';
     readonly sourceDocumentId: string;
     readonly expectedQuestionCount: number | null;
+    readonly sourcePdfCompared: boolean;
   }): Promise<{
     readonly sourceDocumentId: string;
     readonly expectedQuestionCount: number | null;
+    readonly sourcePdfCompared: boolean;
+    readonly attestedBy: string | null;
+    readonly attestedAt: string | null;
     readonly verifiedAt: string | null;
   }> {
     const client = this.getClient('Update verified expected_question_count on source_document');
@@ -2619,6 +2625,7 @@ export class SupabaseAdminCoverageRepository implements AdminCoverageRepository 
       p_actor_role: input.actorRole,
       p_source_document_id: input.sourceDocumentId,
       p_expected_question_count: input.expectedQuestionCount,
+      p_source_pdf_compared: input.sourcePdfCompared,
     });
     const row = firstRpcRow(data);
     if (error || !row) {
@@ -2628,6 +2635,13 @@ export class SupabaseAdminCoverageRepository implements AdminCoverageRepository 
       sourceDocumentId: String(row.id),
       expectedQuestionCount:
         typeof row.expected_question_count === 'number' ? row.expected_question_count : null,
+      sourcePdfCompared: Boolean(row.expected_question_count_pdf_compared),
+      attestedBy: row.expected_question_count_attested_by
+        ? String(row.expected_question_count_attested_by)
+        : null,
+      attestedAt: row.expected_question_count_attested_at
+        ? String(row.expected_question_count_attested_at)
+        : null,
       verifiedAt: row.expected_question_count_verified_at
         ? String(row.expected_question_count_verified_at)
         : null,

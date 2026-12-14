@@ -244,6 +244,9 @@ describe('Phase 4.2 AdminCoverageClient UI (Red -> Green TDD)', () => {
           pageCount: 24,
           expectedQuestionCount: 125,
           expectedQuestionCountVerifiedAt: '2026-12-10T00:00:00.000Z',
+          expectedQuestionCountPdfCompared: true,
+          expectedQuestionCountAttestedBy: 'admin-1',
+          expectedQuestionCountAttestedAt: '2026-12-10T00:00:00.000Z',
           sha256Checksum: 'a'.repeat(64),
           reprocessRevision: 1,
           copyrightVerified: true,
@@ -281,6 +284,8 @@ describe('Phase 4.2 AdminCoverageClient UI (Red -> Green TDD)', () => {
 
     expect(html).toContain('Content Coverage &amp; Readiness');
     expect(html).toContain('UNMEASURED');
+    expect(html).toContain('PDF Attested');
+    expect(html).toContain('Compared with source PDF');
     expect(html).toContain('AISSEE 2024 Class 6 Official Paper');
     expect(html).toContain('2023');
     expect(html).toContain('NO_PAPER');

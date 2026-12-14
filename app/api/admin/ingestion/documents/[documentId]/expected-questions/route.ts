@@ -25,7 +25,12 @@ export async function PATCH(
     const parsed = parseExpectedQuestionCountBody(rawBody);
     const updated = await createAdminCoverageService(
       principal.id
-    ).setDocumentExpectedQuestionCount(principal, documentId, parsed.expectedQuestionCount);
+    ).setDocumentExpectedQuestionCount(
+      principal,
+      documentId,
+      parsed.expectedQuestionCount,
+      parsed.sourcePdfCompared
+    );
     assertSafeCoverageReportPayload(updated);
     return NextResponse.json(updated, {
       status: 200,
