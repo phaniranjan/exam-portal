@@ -169,8 +169,8 @@ for (const file of files) {
     .split(/\r?\n/)
     .filter((line) => !/^\s*--/.test(line))
     .join('\n');
-  if (/\bCONCURRENTLY\b/i.test(nonCommentSql)) {
-    console.error(`Migration ${file} uses CONCURRENTLY and cannot run inside an atomic transaction block.`);
+  if (/\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|REINDEX(?:\s+\w+)*)\s+CONCURRENTLY\b/i.test(nonCommentSql)) {
+    console.error(`Migration ${file} uses CONCURRENTLY DDL and cannot run inside an atomic transaction block.`);
     process.exit(1);
   }
 
