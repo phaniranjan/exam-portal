@@ -317,16 +317,47 @@ export function buildSyntheticSeedSql(input: {
     sectionId: paperFixture.sectionId,
   };
 
+  const allProfileIdsSql = sqlUuidList([...manifest.studentIds, ...manifest.guardianIds]);
+  const studentIdSql = sqlUuidList(manifest.studentIds);
+  const usernameListSql = manifest.usernames.map((u) => sqlLiteral(u)).join(', ');
+
   const seedSql = [
     'BEGIN;',
     `-- Synthetic Phase 5.1 Load-Test Run Seed (runId=${runId}, namespace=${expectedPrefix})`,
-    `INSERT INTO public.exams (id, slug, name, target_classes) VALUES (${sqlLiteral(paperFixture.examId)}, ${sqlLiteral(paperFixture.examSlug)}, ${sqlLiteral(`${paperFixture.baseExamSlug.toUpperCase()} Load (${runId})`)}, ARRAY[6,9]) ON CONFLICT (id) DO NOTHING;`,
-    `INSERT INTO public.test_papers (id, exam_id, title, year, target_class, duration_minutes, total_marks, sections, is_published, is_student_visible, paper_origin) VALUES (${sqlLiteral(paperFixture.paperId)}, ${sqlLiteral(paperFixture.examId)}, ${sqlLiteral(paperFixture.publicPaperBundle.paper.title)}, 2025, ${paperFixture.targetClass}, ${paperFixture.durationMinutes}, ${paperFixture.publicPaperBundle.paper.total_marks}, ARRAY['Mathematics','Intelligence'], true, true, 'GENERATED_MOCK') ON CONFLICT (id) DO NOTHING;`,
-    `INSERT INTO public.profiles (id, account_type, auth_provider, external_subject_id, display_name, target_class, account_status) VALUES\n  ${profileRows.join(',\n  ')}\nON CONFLICT (id) DO NOTHING;`,
-    `INSERT INTO public.user_roles (user_id, role) VALUES\n  ${roleRows.join(',\n  ')}\nON CONFLICT (user_id, role) DO NOTHING;`,
-    `INSERT INTO public.guardian_student_links (guardian_user_id, student_user_id, relationship_label, status) VALUES\n  ${linkRows.join(',\n  ')}\nON CONFLICT (guardian_user_id, student_user_id) DO NOTHING;`,
+    'DO $$',
+    'BEGIN',
+    '  IF EXISTS (',
+    '    SELECT 1 FROM public.exams e',
+    `    WHERE e.id = ${sqlLiteral(paperFixture.examId)}::uuid`,
+    `       OR e.slug = ${sqlLiteral(paperFixture.examSlug)}`,
+    '  ) THEN',
+    `    RAISE EXCEPTION 'Refusing load seed: pre-existing exam conflict for run % (namespace %). Clean up or use a fresh runId.', ${sqlLiteral(runId)}, ${sqlLiteral(expectedPrefix)} USING ERRCODE = 'P0409';`,
+    '  END IF;',
+    '  IF EXISTS (',
+    `    SELECT 1 FROM public.test_papers tp WHERE tp.id = ${sqlLiteral(paperFixture.paperId)}::uuid`,
+    '  ) THEN',
+    `    RAISE EXCEPTION 'Refusing load seed: pre-existing paper conflict for run % (namespace %). Clean up or use a fresh runId.', ${sqlLiteral(runId)}, ${sqlLiteral(expectedPrefix)} USING ERRCODE = 'P0409';`,
+    '  END IF;',
+    '  IF EXISTS (',
+    `    SELECT 1 FROM public.profiles p WHERE p.id IN (${allProfileIdsSql})`,
+    '  ) THEN',
+    `    RAISE EXCEPTION 'Refusing load seed: pre-existing profile IDs detected for run % (namespace %). Clean up or use a fresh runId.', ${sqlLiteral(runId)}, ${sqlLiteral(expectedPrefix)} USING ERRCODE = 'P0409';`,
+    '  END IF;',
+    '  IF EXISTS (',
+    '    SELECT 1 FROM public.student_credentials sc',
+    `    WHERE sc.student_user_id IN (${studentIdSql})`,
+    `       OR LOWER(sc.username) IN (${usernameListSql})`,
+    '  ) THEN',
+    `    RAISE EXCEPTION 'Refusing load seed: pre-existing student credentials detected for run % (namespace %). Clean up or use a fresh runId.', ${sqlLiteral(runId)}, ${sqlLiteral(expectedPrefix)} USING ERRCODE = 'P0409';`,
+    '  END IF;',
+    'END $$;',
+    `INSERT INTO public.exams (id, slug, name, target_classes) VALUES (${sqlLiteral(paperFixture.examId)}, ${sqlLiteral(paperFixture.examSlug)}, ${sqlLiteral(`${paperFixture.baseExamSlug.toUpperCase()} Load (${runId})`)}, ARRAY[6,9]);`,
+    `INSERT INTO public.test_papers (id, exam_id, title, year, target_class, duration_minutes, total_marks, sections, is_published, is_student_visible, paper_origin) VALUES (${sqlLiteral(paperFixture.paperId)}, ${sqlLiteral(paperFixture.examId)}, ${sqlLiteral(paperFixture.publicPaperBundle.paper.title)}, 2025, ${paperFixture.targetClass}, ${paperFixture.durationMinutes}, ${paperFixture.publicPaperBundle.paper.total_marks}, ARRAY['Mathematics','Intelligence'], true, true, 'GENERATED_MOCK');`,
+    `INSERT INTO public.profiles (id, account_type, auth_provider, external_subject_id, display_name, target_class, account_status) VALUES\n  ${profileRows.join(',\n  ')};`,
+    `INSERT INTO public.user_roles (user_id, role) VALUES\n  ${roleRows.join(',\n  ')};`,
+    `INSERT INTO public.guardian_student_links (guardian_user_id, student_user_id, relationship_label, status) VALUES\n  ${linkRows.join(',\n  ')};`,
     `INSERT INTO public.consent_records (student_user_id, guardian_user_id, consent_version, verification_method, legal_assurance_level, consent_status, granted_at) VALUES\n  ${consentRows.join(',\n  ')};`,
-    `INSERT INTO public.student_credentials (student_user_id, username, pin_hash, pin_updated_at, pin_reset_required, failed_pin_attempts) VALUES\n  ${credRows.join(',\n  ')}\nON CONFLICT (student_user_id) DO NOTHING;`,
+    `INSERT INTO public.student_credentials (student_user_id, username, pin_hash, pin_updated_at, pin_reset_required, failed_pin_attempts) VALUES\n  ${credRows.join(',\n  ')};`,
     'COMMIT;',
   ].join('\n\n');
 

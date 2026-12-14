@@ -184,7 +184,13 @@ describe('Phase 5.1 Run-Scoped Synthetic Fixtures & Fail-Closed Cleanup (TDD)', 
     expect(seeded.manifest.examSlug).toBe(paperA.examSlug);
     expect(seeded.manifest.studentIds).toHaveLength(5);
     expect(seeded.seedSql).toContain('load_s_run_alpha_01_0001');
-    expect(seeded.seedSql).not.toContain('ON CONFLICT (slug) DO NOTHING');
+    expect(seeded.seedSql).not.toMatch(/ON CONFLICT/i);
+    expect(seeded.seedSql).toContain('DO $$');
+    expect(seeded.seedSql).toContain("USING ERRCODE = 'P0409'");
+    expect(seeded.seedSql).toContain('public.exams');
+    expect(seeded.seedSql).toContain('public.test_papers');
+    expect(seeded.seedSql).toContain('public.profiles');
+    expect(seeded.seedSql).toContain('public.student_credentials');
 
     // Teardown uses explicit manifest IDs + ownership check — NEVER broad LIKE 'load_s_%'
     const cleanupSql = buildSyntheticCleanupSql(seeded.manifest);
