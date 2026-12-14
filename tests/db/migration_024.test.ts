@@ -25,5 +25,19 @@ describe('Migration 024 Phase 4.2 Verification-Boundary Hardening contract', () 
     expect(sql).toMatch(/REVOKE ALL ON FUNCTION public\.assert_active_staff_role[\s\S]*FROM PUBLIC, anon, authenticated/i);
     expect(sql).toMatch(/GRANT EXECUTE ON FUNCTION public\.assert_active_staff_role[\s\S]*TO service_role/i);
     expect(rollback).toMatch(/Refusing rollback 024/i);
+    expect(rollback).toMatch(/DROP FUNCTION IF EXISTS public\.assert_active_staff_role/i);
+    expect(rollback).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_verify_extracted_classification_tx\(/i);
+    expect(rollback).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_get_content_coverage_raw\(/i);
+    expect(rollback).toMatch(/CREATE OR REPLACE FUNCTION public\.admin_get_paper_readiness_detail_raw\(/i);
+    expect(rollback).toMatch(/GRANT EXECUTE ON FUNCTION public\.admin_verify_extracted_classification_tx[\s\S]*TO service_role/i);
+    expect(rollback).toMatch(/REVOKE ALL ON FUNCTION public\.admin_verify_extracted_classification_tx[\s\S]*FROM PUBLIC, anon, authenticated/i);
+    // Restored Migration 023 RPC definitions must not reference Migration 024 helpers or columns
+    const restoredRpcSection =
+      (rollback.split('-- Restore Migration 023')[1] ?? '').split(
+        'REVOKE ALL ON FUNCTION public.assert_active_staff_role'
+      )[0] ?? '';
+    expect(restoredRpcSection).not.toMatch(/assert_active_staff_role/i);
+    expect(restoredRpcSection).not.toMatch(/expected_question_count_pdf_compared/i);
+    expect(restoredRpcSection).not.toMatch(/expected_question_count_attested/i);
   });
 });

@@ -276,6 +276,7 @@ psql -h "$PG_HOST" -U postgres -d exam_portal_rollback_test -v ON_ERROR_STOP=1 \
   -f tests/db/migration_023_postgres_integration.sql \
   -f supabase/migrations/024_phase4_2_verification_boundary_hardening.sql \
   -f supabase/rollbacks/024_phase4_2_verification_boundary_hardening_rollback.sql \
+  -f tests/db/test_migration_024_rollback_restores_023.sql \
   -f supabase/migrations/024_phase4_2_verification_boundary_hardening.sql \
   -f tests/db/migration_024_postgres_integration.sql
 
