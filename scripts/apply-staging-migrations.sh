@@ -79,7 +79,10 @@ skipped_count=0
 for f in "${MIGRATION_FILES[@]}"; do
   version="$(basename "$f")"
   checksum="$(sha256sum "$f" | awk '{print $1}')"
-  existing_checksum="$(psql "$DB_URL" -t -A -v ON_ERROR_STOP=1 -v ver="$version" -c "SELECT checksum_sha256 FROM public.schema_migrations WHERE version = :'ver';")"
+  existing_checksum="$(psql "$DB_URL" -t -A -v ON_ERROR_STOP=1 -v ver="$version" <<'SQL'
+SELECT checksum_sha256 FROM public.schema_migrations WHERE version = :'ver';
+SQL
+)"
 
   if [ -n "$existing_checksum" ]; then
     if [ "$existing_checksum" != "$checksum" ]; then
@@ -92,8 +95,9 @@ for f in "${MIGRATION_FILES[@]}"; do
 
   echo "Applying migration $version..."
   psql "$DB_URL" -v ON_ERROR_STOP=1 -f "$f" >/dev/null
-  psql "$DB_URL" -v ON_ERROR_STOP=1 -v ver="$version" -v csum="$checksum" -c \
-    "INSERT INTO public.schema_migrations (version, checksum_sha256) VALUES (:'ver', :'csum');" >/dev/null
+  psql "$DB_URL" -v ON_ERROR_STOP=1 -v ver="$version" -v csum="$checksum" <<'SQL' >/dev/null
+INSERT INTO public.schema_migrations (version, checksum_sha256) VALUES (:'ver', :'csum');
+SQL
   applied_count=$((applied_count + 1))
 done
 
