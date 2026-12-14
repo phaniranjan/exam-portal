@@ -11,7 +11,7 @@
 2. Validate staging environment config: `node scripts/validate-staging-env.mjs --require-worker`.
 3. Apply pending checksum-verified SQL migrations before shifting traffic:
    `bash scripts/apply-staging-migrations.sh --db-url "$STAGING_MIGRATION_DB_URL"`
-   *(Note: Script refuses production hostnames/databases, enforces `ON_ERROR_STOP=1`, and aborts on `schema_migrations` checksum drift.)*
+   *(Supported Migration SQL Subset: migrations MUST execute cleanly inside one atomic `BEGIN; ... COMMIT;` block with at most one optional leading `BEGIN;` and one optional trailing `COMMIT;`. Non-transactional statements — including `CONCURRENTLY` indexes, `VACUUM`, `CLUSTER`, `ALTER SYSTEM`, `CREATE/DROP DATABASE`, `ALTER TYPE ... ADD VALUE`, and mid-file `BEGIN`/`COMMIT`/`ROLLBACK` — are rejected fail-closed by `src/infrastructure/db/migrationSqlValidator.ts`.)*
 4. Trigger `.github/workflows/deploy-staging.yml` with `git_ref=<commit_sha>` and `deploy_provider=gcp_cloud_run`.
 5. Run post-deploy endpoint & security verification against exact commit SHA:
    `node scripts/verify-deployed-staging.mjs --url "$STAGING_APP_ORIGIN" --commit-sha "<commit_sha>"`
@@ -30,8 +30,8 @@
 ## 3. Secret Rotation, Access Control & Environment Teardown
 
 - **Secret Rotation (`STUDENT_SESSION_SECRET`, `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, `OBSERVABILITY_BEARER_TOKEN`):**
-  1. Rotate key in Secret Manager / Supabase dashboard and update GitHub `staging` environment secrets.
-  2. Redeploy staging web + worker containers so new instances load the rotated secret.
+  1. Create a new explicit Secret Manager version for the rotated key, update the corresponding numeric `STAGING_SECRET_VER_*` pin (and GitHub `staging` secret if used by CI tasks) — never use mutable `:latest` references.
+  2. Redeploy staging web + worker containers so Cloud Run rolls out revisions pinned to the explicit secret version.
   3. Note: Rotating `STUDENT_SESSION_SECRET` immediately invalidates active `ep-student-session` cookies cleanly (`401`), requiring fresh student login without altering attempt deadlines.
   4. Verify zero secret references remain in logs (`lib/safeLogging.ts`) or client assets (`npm run verify:bundle`).
 - **Staging Access Management:** Restrict GitHub `staging` environment deployments to repository maintainers (`workflow_dispatch`), keep Supabase SQL/service keys restricted to server Secret Manager, keep `exam-portal-ingestion-staging` private (`--no-allow-unauthenticated`), and ban any real student PII or live minor accounts in staging.

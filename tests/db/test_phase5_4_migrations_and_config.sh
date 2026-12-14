@@ -103,4 +103,14 @@ if bash scripts/apply-staging-migrations.sh --db-url "$DRILL_URL" --migrations-d
   exit 1
 fi
 
-echo "Phase 5.4 PG16 migration runner, allowlist, advisory lock, atomicity, and checksum-drift checks verified."
+# 9. Lexical validator inside runner must reject comment-hidden CONCURRENTLY DDL and mid-file COMMIT/BEGIN
+cp -R supabase/migrations "$WORK_DIR/migrations_conc"
+cat > "$WORK_DIR/migrations_conc/099_hidden_concurrently.sql" <<'SQL'
+CREATE INDEX /* comment bypass attempt */ CONCURRENTLY idx_hidden ON public.exams (slug);
+SQL
+if bash scripts/apply-staging-migrations.sh --db-url "$DRILL_URL" --migrations-dir "$WORK_DIR/migrations_conc" --allow-loopback-drill >/dev/null 2>&1; then
+  echo "Expected apply-staging-migrations.sh to reject comment-hidden CONCURRENTLY DDL" >&2
+  exit 1
+fi
+
+echo "Phase 5.4 PG16 migration runner, allowlist, advisory lock, atomicity, SQL lexer, and checksum-drift checks verified."

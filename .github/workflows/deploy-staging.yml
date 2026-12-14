@@ -118,16 +118,31 @@ jobs:
           sudo apt-get update && sudo apt-get install -y postgresql-client
           bash scripts/apply-staging-migrations.sh --db-url "$STAGING_MIGRATION_DB_URL"
 
-      - name: Validate GCP Workload Identity & project prerequisites
+      - name: Validate GCP Workload Identity, project & pinned Secret Manager versions
         if: inputs.deploy_provider == 'gcp_cloud_run'
         env:
           GCP_PROJECT_ID: ${{ vars.STAGING_GCP_PROJECT_ID }}
           GCP_WIF_PROVIDER: ${{ secrets.STAGING_GCP_WORKLOAD_IDENTITY_PROVIDER }}
           GCP_SA_EMAIL: ${{ secrets.STAGING_GCP_SERVICE_ACCOUNT }}
+          ROLLBACK_REV: ${{ inputs.rollback_revision }}
+          VER_SUPABASE_SERVICE_ROLE: ${{ vars.STAGING_SECRET_VER_SUPABASE_SERVICE_ROLE }}
+          VER_STUDENT_SESSION: ${{ vars.STAGING_SECRET_VER_STUDENT_SESSION }}
+          VER_OBSERVABILITY_BEARER: ${{ vars.STAGING_SECRET_VER_OBSERVABILITY_BEARER }}
+          VER_INGESTION_DB_URL: ${{ vars.STAGING_SECRET_VER_INGESTION_DB_URL }}
+          VER_GEMINI_API_KEY: ${{ vars.STAGING_SECRET_VER_GEMINI_API_KEY }}
         run: |
           if [ -z "${GCP_PROJECT_ID:-}" ] || [ -z "${GCP_WIF_PROVIDER:-}" ] || [ -z "${GCP_SA_EMAIL:-}" ]; then
             echo "BLOCKED: GCP staging prerequisites missing (STAGING_GCP_PROJECT_ID, STAGING_GCP_WORKLOAD_IDENTITY_PROVIDER, STAGING_GCP_SERVICE_ACCOUNT)."
             exit 1
+          fi
+          if [ -z "$ROLLBACK_REV" ]; then
+            for var_name in VER_SUPABASE_SERVICE_ROLE VER_STUDENT_SESSION VER_OBSERVABILITY_BEARER VER_INGESTION_DB_URL VER_GEMINI_API_KEY; do
+              val="${!var_name:-}"
+              if ! printf '%s' "$val" | grep -qE '^[1-9][0-9]*$'; then
+                echo "BLOCKED: ${var_name} must be an explicit numeric Secret Manager version (^[1-9][0-9]*$); mutable aliases are forbidden."
+                exit 1
+              fi
+            done
           fi
 
       - name: Authenticate to Google Cloud via Workload Identity Federation
@@ -161,7 +176,7 @@ jobs:
             --region="$GCP_REGION" \
             --project="$GCP_PROJECT_ID"
 
-      - name: Push images & deploy Cloud Run web and ingestion worker with explicit ports, env vars, and Secret Manager bindings
+      - name: Push images & deploy Cloud Run web and ingestion worker with explicit ports, env vars, and pinned Secret Manager versions
         if: inputs.deploy_provider == 'gcp_cloud_run' && inputs.rollback_revision == ''
         env:
           GCP_PROJECT_ID: ${{ vars.STAGING_GCP_PROJECT_ID }}
@@ -174,6 +189,11 @@ jobs:
           STAGING_TRUSTED_PROXY_HOPS: ${{ vars.STAGING_TRUSTED_PROXY_HOPS || '1' }}
           STAGING_OBSERVABILITY_WEBHOOK_URL: ${{ vars.STAGING_OBSERVABILITY_WEBHOOK_URL }}
           STAGING_GEMINI_MODEL: ${{ vars.STAGING_GEMINI_MODEL || 'gemini-3.8-flash' }}
+          VER_SUPABASE_SERVICE_ROLE: ${{ vars.STAGING_SECRET_VER_SUPABASE_SERVICE_ROLE }}
+          VER_STUDENT_SESSION: ${{ vars.STAGING_SECRET_VER_STUDENT_SESSION }}
+          VER_OBSERVABILITY_BEARER: ${{ vars.STAGING_SECRET_VER_OBSERVABILITY_BEARER }}
+          VER_INGESTION_DB_URL: ${{ vars.STAGING_SECRET_VER_INGESTION_DB_URL }}
+          VER_GEMINI_API_KEY: ${{ vars.STAGING_SECRET_VER_GEMINI_API_KEY }}
         run: |
           IMAGE_WEB="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${ARTIFACT_REPO}/web:${{ steps.meta.outputs.commit_sha }}"
           IMAGE_WORKER="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${ARTIFACT_REPO}/ingestion:${{ steps.meta.outputs.commit_sha }}"
@@ -194,7 +214,7 @@ jobs:
             --cpu=1 \
             --memory=1Gi \
             --set-env-vars="APP_ENV=staging,NODE_ENV=production,APP_ORIGIN=${STAGING_APP_ORIGIN},NEXT_PUBLIC_APP_URL=${STAGING_APP_ORIGIN},NEXT_PUBLIC_SUPABASE_URL=${STAGING_SUPABASE_URL},NEXT_PUBLIC_SUPABASE_ANON_KEY=${STAGING_SUPABASE_ANON_KEY},ALLOW_UNAUTHENTICATED_DEMO=false,EXAM_PORTAL_TRUSTED_PROXY_MODE=${STAGING_TRUSTED_PROXY_MODE},EXAM_PORTAL_TRUSTED_PROXY_HOPS=${STAGING_TRUSTED_PROXY_HOPS},OBSERVABILITY_WEBHOOK_URL=${STAGING_OBSERVABILITY_WEBHOOK_URL},GIT_COMMIT_SHA=${{ steps.meta.outputs.commit_sha }},NEXT_PUBLIC_APP_COMMIT_SHA=${{ steps.meta.outputs.commit_sha }}" \
-            --set-secrets="SUPABASE_SERVICE_ROLE_KEY=staging-supabase-service-role-key:latest,STUDENT_SESSION_SECRET=staging-student-session-secret:latest,OBSERVABILITY_BEARER_TOKEN=staging-observability-bearer-token:latest" \
+            --set-secrets="SUPABASE_SERVICE_ROLE_KEY=staging-supabase-service-role-key:${VER_SUPABASE_SERVICE_ROLE},STUDENT_SESSION_SECRET=staging-student-session-secret:${VER_STUDENT_SESSION},OBSERVABILITY_BEARER_TOKEN=staging-observability-bearer-token:${VER_OBSERVABILITY_BEARER}" \
             --quiet
 
           gcloud run deploy exam-portal-ingestion-staging \
@@ -209,7 +229,7 @@ jobs:
             --cpu=1 \
             --memory=1Gi \
             --set-env-vars="SUPABASE_URL=${STAGING_SUPABASE_URL},GEMINI_MODEL=${STAGING_GEMINI_MODEL},INGESTION_HEALTH_PORT=8081,INGESTION_MAX_PDF_PAGES=300,GIT_COMMIT_SHA=${{ steps.meta.outputs.commit_sha }}" \
-            --set-secrets="DATABASE_URL=staging-ingestion-database-url:latest,SUPABASE_SERVICE_ROLE_KEY=staging-supabase-service-role-key:latest,GEMINI_API_KEY=staging-gemini-api-key:latest" \
+            --set-secrets="DATABASE_URL=staging-ingestion-database-url:${VER_INGESTION_DB_URL},SUPABASE_SERVICE_ROLE_KEY=staging-supabase-service-role-key:${VER_SUPABASE_SERVICE_ROLE},GEMINI_API_KEY=staging-gemini-api-key:${VER_GEMINI_API_KEY}" \
             --quiet
 
       - name: Verify live deployed staging endpoints & commit SHA

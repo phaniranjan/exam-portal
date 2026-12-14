@@ -33,9 +33,11 @@ describe('Phase 5.4 staging provisioning, containers, migrations & CI/CD contrac
 
   it('provides a fail-closed controlled migration script and PG16 integration drill with valid shell syntax', () => {
     const migScriptPath = path.join(repoRoot, 'scripts/apply-staging-migrations.sh');
+    const migBatchPath = path.join(repoRoot, 'scripts/build-staging-migration-batch.mjs');
     const migTestPath = path.join(repoRoot, 'tests/db/test_phase5_4_migrations_and_config.sh');
     const dbAllowlistPath = path.join(repoRoot, 'infra/staging/approved-db-targets.json');
     expect(existsSync(migScriptPath)).toBe(true);
+    expect(existsSync(migBatchPath)).toBe(true);
     expect(existsSync(migTestPath)).toBe(true);
     expect(existsSync(dbAllowlistPath)).toBe(true);
 
@@ -43,10 +45,13 @@ describe('Phase 5.4 staging provisioning, containers, migrations & CI/CD contrac
     execFileSync('bash', ['-n', migTestPath], { stdio: 'pipe' });
 
     const migScript = readFileSync(migScriptPath, 'utf8');
+    const migBatch = readFileSync(migBatchPath, 'utf8');
     expect(migScript).toContain('schema_migrations');
     expect(migScript).toContain('ON_ERROR_STOP=1');
-    expect(migScript).toContain('pg_try_advisory_lock');
     expect(migScript).toContain('approved-db-targets.json');
+    expect(migScript).toContain('build-staging-migration-batch.mjs');
+    expect(migBatch).toContain('pg_try_advisory_lock');
+    expect(migBatch).toContain('migrationSqlValidator');
     expect(migScript).toMatch(/prod|production/);
 
     const dbAllowlist = JSON.parse(readFileSync(dbAllowlistPath, 'utf8')) as {
@@ -56,7 +61,7 @@ describe('Phase 5.4 staging provisioning, containers, migrations & CI/CD contrac
     expect(dbAllowlist.approvedStagingDbTargets).toEqual([]);
   });
 
-  it('configures manual staging CI/CD deployment with complete GCP WIF auth, Secret Manager config, worker port, and verification', () => {
+  it('configures manual staging CI/CD deployment with complete GCP WIF auth, pinned Secret Manager versions, worker port, and verification', () => {
     const deployYmlPath = path.join(repoRoot, '.github/workflows/deploy-staging.yml');
     expect(existsSync(deployYmlPath)).toBe(true);
     const deployYml = readFileSync(deployYmlPath, 'utf8');
@@ -73,6 +78,9 @@ describe('Phase 5.4 staging provisioning, containers, migrations & CI/CD contrac
     expect(deployYml).toContain('--port=8081');
     expect(deployYml).toContain('--set-secrets');
     expect(deployYml).toContain('--set-env-vars');
+    expect(deployYml).not.toContain(':latest');
+    expect(deployYml).toContain('STAGING_SECRET_VER_');
+    expect(deployYml).toMatch(/\^\[1-9\]\[0-9\]\*\$/);
     expect(deployYml).toContain('scripts/validate-staging-env.mjs');
     expect(deployYml).toContain('scripts/apply-staging-migrations.sh');
     expect(deployYml).toContain('scripts/verify-deployed-staging.mjs');

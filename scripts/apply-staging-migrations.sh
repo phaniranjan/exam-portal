@@ -4,7 +4,8 @@ set -euo pipefail
 # Controlled, fail-closed, concurrency-safe PostgreSQL migration runner for staging.
 # - Validates target host & database against protected production patterns + approved-db-targets.json allowlist.
 # - Holds PostgreSQL session advisory lock 540054001 across schema check + migration apply + checksum recording.
-# - Executes each pending migration and its schema_migrations insert inside one atomic transaction.
+# - Uses src/infrastructure/db/migrationSqlValidator.ts (via scripts/build-staging-migration-batch.mjs) to enforce
+#   the transactional SQL subset and execute each migration + schema_migrations insert atomically.
 
 DB_URL="${STAGING_MIGRATION_DB_URL:-${DATABASE_URL:-}}"
 MIGRATIONS_DIR="supabase/migrations"
@@ -129,77 +130,7 @@ cleanup() {
 trap cleanup EXIT
 
 BATCH_SQL="$WORK_DIR/apply_batch.sql"
-
-node - "$MIGRATIONS_DIR" "$BATCH_SQL" <<'NODE'
-const crypto = require('node:crypto');
-const fs = require('node:fs');
-const path = require('node:path');
-
-const [migrationsDir, batchPath] = process.argv.slice(2);
-const files = fs
-  .readdirSync(migrationsDir)
-  .filter((name) => /^\d{3}_.*\.sql$/.test(name))
-  .sort();
-
-const lines = [
-  '\\set ON_ERROR_STOP on',
-  'DO $$',
-  'BEGIN',
-  '  IF NOT pg_try_advisory_lock(540054001) THEN',
-  "    RAISE EXCEPTION 'Concurrent staging migration runner already holds advisory lock 540054001' USING ERRCODE = '55P03';",
-  '  END IF;',
-  'END $$;',
-  '',
-  'CREATE TABLE IF NOT EXISTS public.schema_migrations (',
-  '  version TEXT PRIMARY KEY,',
-  '  checksum_sha256 TEXT NOT NULL,',
-  '  applied_at TIMESTAMPTZ NOT NULL DEFAULT now()',
-  ');',
-  'REVOKE ALL ON public.schema_migrations FROM PUBLIC, anon, authenticated;',
-  'GRANT ALL ON public.schema_migrations TO service_role;',
-  '',
-];
-
-for (const file of files) {
-  const fullPath = path.join(migrationsDir, file);
-  const raw = fs.readFileSync(fullPath, 'utf8');
-  const checksum = crypto.createHash('sha256').update(raw).digest('hex');
-
-  const nonCommentSql = raw
-    .split(/\r?\n/)
-    .filter((line) => !/^\s*--/.test(line))
-    .join('\n');
-  if (/\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|REINDEX(?:\s+\w+)*)\s+CONCURRENTLY\b/i.test(nonCommentSql)) {
-    console.error(`Migration ${file} uses CONCURRENTLY DDL and cannot run inside an atomic transaction block.`);
-    process.exit(1);
-  }
-
-  // Strip standalone outer transaction boundaries so DDL + schema_migrations recording share one atomic commit.
-  const body = raw
-    .split(/\r?\n/)
-    .filter((line) => !/^\s*(BEGIN|COMMIT)\s*;\s*$/i.test(line))
-    .join('\n');
-
-  const escapedVersion = file.replace(/'/g, "''");
-  lines.push(
-    `SELECT EXISTS (SELECT 1 FROM public.schema_migrations WHERE version = '${escapedVersion}' AND checksum_sha256 <> '${checksum}') AS mig_is_drift \\gset`,
-    '\\if :mig_is_drift',
-    `DO $$ BEGIN RAISE EXCEPTION 'Migration checksum drift detected for ${escapedVersion}' USING ERRCODE = '22023'; END $$;`,
-    '\\endif',
-    `SELECT NOT EXISTS (SELECT 1 FROM public.schema_migrations WHERE version = '${escapedVersion}') AS mig_should_apply \\gset`,
-    '\\if :mig_should_apply',
-    'BEGIN;',
-    body,
-    `INSERT INTO public.schema_migrations (version, checksum_sha256) VALUES ('${escapedVersion}', '${checksum}');`,
-    'COMMIT;',
-    '\\endif',
-    ''
-  );
-}
-
-lines.push('SELECT pg_advisory_unlock(540054001);');
-fs.writeFileSync(batchPath, lines.join('\n'), 'utf8');
-NODE
+node scripts/build-staging-migration-batch.mjs "$MIGRATIONS_DIR" "$BATCH_SQL"
 
 psql "$DB_URL" -v ON_ERROR_STOP=1 -f "$BATCH_SQL" >/dev/null
 TOTAL_COUNT="${#MIGRATION_FILES[@]}"
