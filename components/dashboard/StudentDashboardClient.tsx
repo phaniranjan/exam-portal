@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -20,9 +20,12 @@ import {
   Sparkles,
 } from 'lucide-react';
 import StudentSubjectAnalyticsSection from '@/components/analytics/StudentSubjectAnalyticsSection';
+import DashboardPerformancePanel from '@/components/dashboard/DashboardPerformancePanel';
 import { formatDurationTimer, formatTargetClassLabel } from '@/lib/utils';
 import type { StudentDashboardDto } from '@/src/application/dto/studentDashboard';
+import type { StudentLearningPlanPrioritiesDto } from '@/src/application/dto/studentLearningPlan';
 import type { StudentSubjectAnalyticsDto } from '@/src/application/dto/studentSubjectAnalytics';
+import type { UnifiedStudentAnalyticsResponseDto } from '@/src/application/dto/unifiedStudentAnalytics';
 
 export interface DashboardErrorState {
   readonly kind: 'session_expired' | 'forbidden' | 'unavailable' | 'network';
@@ -34,6 +37,10 @@ interface StudentDashboardClientProps {
   readonly initialError?: DashboardErrorState | null;
   readonly initialSubjectAnalytics?: StudentSubjectAnalyticsDto | null;
   readonly initialSubjectAnalyticsError?: string | null;
+  readonly initialUnifiedAnalytics?: UnifiedStudentAnalyticsResponseDto | null;
+  readonly initialUnifiedAnalyticsError?: string | null;
+  readonly initialLearningPlan?: StudentLearningPlanPrioritiesDto | null;
+  readonly initialLearningPlanError?: string | null;
 }
 
 export default function StudentDashboardClient({
@@ -41,6 +48,10 @@ export default function StudentDashboardClient({
   initialError = null,
   initialSubjectAnalytics,
   initialSubjectAnalyticsError = null,
+  initialUnifiedAnalytics,
+  initialUnifiedAnalyticsError = null,
+  initialLearningPlan,
+  initialLearningPlanError = null,
 }: StudentDashboardClientProps) {
   const router = useRouter();
   const [dashboard, setDashboard] = useState<StudentDashboardDto | null>(initialDashboard);
@@ -48,6 +59,8 @@ export default function StudentDashboardClient({
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isSigningOut, setIsSigningOut] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [panelRefreshCount, setPanelRefreshCount] = useState(0);
+  const hasLoadedDashboardRef = useRef(Boolean(initialDashboard));
 
   const serverRemainingSeconds = dashboard?.activeAttempt?.remainingSeconds ?? 0;
   const remainingSeconds = dashboard?.activeAttempt
@@ -92,9 +105,14 @@ export default function StudentDashboardClient({
       }
 
       const nextData = (await res.json()) as StudentDashboardDto;
+      const wasMounted = hasLoadedDashboardRef.current;
+      hasLoadedDashboardRef.current = true;
       setDashboard(nextData);
       setElapsedSeconds(0);
       setErrorState(null);
+      if (wasMounted) {
+        setPanelRefreshCount((count) => count + 1);
+      }
     } catch {
       setErrorState({
         kind: 'network',
@@ -427,7 +445,16 @@ export default function StudentDashboardClient({
           )}
         </section>
 
-        {/* Section B: Subject-wise Analytics */}
+        {/* Section B1: Performance & Learning Overview */}
+        <DashboardPerformancePanel
+          initialUnifiedAnalytics={initialUnifiedAnalytics}
+          initialUnifiedAnalyticsError={initialUnifiedAnalyticsError}
+          initialLearningPlan={initialLearningPlan}
+          initialLearningPlanError={initialLearningPlanError}
+          refreshTrigger={panelRefreshCount}
+        />
+
+        {/* Section B2: Subject-wise Analytics */}
         <StudentSubjectAnalyticsSection
           initialAnalytics={initialSubjectAnalytics}
           initialError={initialSubjectAnalyticsError}
