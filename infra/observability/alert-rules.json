@@ -1,0 +1,48 @@
+{
+  "rules": [
+    {
+      "id": "readiness_unavailable",
+      "metric": "readyOk",
+      "operator": "eq_false",
+      "severity": "critical",
+      "summary": "/api/ready returned not_ready (503) — database or auth configuration unreachable",
+      "runbookRef": "docs/OBSERVABILITY_AND_INCIDENT_RUNBOOK.md#c-database-latency--apiready-flipping-503-during-active-exam"
+    },
+    {
+      "id": "server_5xx_spike",
+      "metric": "serverErrorCount",
+      "operator": "gte",
+      "threshold": 5,
+      "severity": "critical",
+      "summary": "5+ unexpected HTTP 5xx server errors recorded in active evaluation window",
+      "runbookRef": "docs/OBSERVABILITY_AND_INCIDENT_RUNBOOK.md"
+    },
+    {
+      "id": "auth_failure_burst",
+      "metric": "authFailureCount",
+      "operator": "gte",
+      "threshold": 20,
+      "severity": "warning",
+      "summary": "20+ authentication failures recorded — investigate PIN guessing or token revocation",
+      "runbookRef": "docs/OBSERVABILITY_AND_INCIDENT_RUNBOOK.md#b-brute-force-pin-attack-or-compromised-student-session"
+    },
+    {
+      "id": "rate_limit_burst",
+      "metric": "rateLimitHitCount",
+      "operator": "gte",
+      "threshold": 25,
+      "severity": "warning",
+      "summary": "25+ HTTP 429 rate-limit blocks — check proxy trust configuration or abuse",
+      "runbookRef": "docs/OBSERVABILITY_AND_INCIDENT_RUNBOOK.md#b-brute-force-pin-attack-or-compromised-student-session"
+    },
+    {
+      "id": "ingestion_worker_degraded",
+      "metric": "workerConsecutiveFailures",
+      "operator": "gte",
+      "threshold": 3,
+      "severity": "critical",
+      "summary": "Python ingestion worker exceeded 3 consecutive cycle failures (/ready -> 503)",
+      "runbookRef": "docs/OBSERVABILITY_AND_INCIDENT_RUNBOOK.md"
+    }
+  ]
+}
