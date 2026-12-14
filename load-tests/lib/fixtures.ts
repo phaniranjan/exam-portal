@@ -1,0 +1,481 @@
+import { createHash } from 'node:crypto';
+import type { PublicExamPaperBundle } from '@/src/application/dto/exam';
+
+export interface SyntheticStudentRecord {
+  readonly index: number;
+  readonly runId: string;
+  readonly namespacePrefix: string;
+  readonly studentId: string;
+  readonly guardianId: string;
+  readonly username: string;
+  readonly displayName: string;
+  readonly targetClass: 6 | 9;
+  readonly birthYear: number;
+}
+
+export interface SyntheticPaperFixture {
+  readonly runId: string;
+  readonly namespacePrefix: string;
+  readonly examId: string;
+  readonly examSlug: string;
+  readonly baseExamSlug: 'aissee' | 'jnvst';
+  readonly subjectId: string;
+  readonly sectionId: string;
+  readonly paperId: string;
+  readonly passageId: string;
+  readonly targetClass: 6 | 9;
+  readonly durationMinutes: number;
+  readonly questions: readonly {
+    readonly id: string;
+    readonly questionNumber: number;
+    readonly section: string;
+    readonly questionText: string;
+    readonly options: Readonly<Record<'A' | 'B' | 'C' | 'D', string>>;
+    readonly marks: number;
+    readonly negativeMarks: number;
+  }[];
+  readonly publicPaperBundle: PublicExamPaperBundle;
+}
+
+export interface SyntheticRunManifest {
+  readonly runId: string;
+  readonly namespacePrefix: string;
+  readonly usernamePrefix: string;
+  readonly examId: string;
+  readonly examSlug: string;
+  readonly studentIds: readonly string[];
+  readonly guardianIds: readonly string[];
+  readonly usernames: readonly string[];
+  readonly paperId: string;
+  readonly passageIds: readonly string[];
+  readonly questionIds: readonly string[];
+  readonly subjectId: string;
+  readonly sectionId: string;
+}
+
+const SYNTHETIC_DEFAULT_PIN = '482915';
+
+function normalizeRunId(rawRunPrefix: string): string {
+  const clean = rawRunPrefix.replace(/[^a-z0-9_]/gi, '').toLowerCase();
+  if (!clean) {
+    throw new Error('runPrefix must contain at least one alphanumeric/underscore character.');
+  }
+  return clean.slice(0, 18);
+}
+
+/**
+ * Computes a deterministic 6-hex-char run namespace (`d5xxxxxx`) from `runId`
+ * so concurrent runs and reruns occupy distinct UUID ranges (`d5<6hex>-0000-4000-...`).
+ */
+export function computeRunNamespacePrefix(runId: string): string {
+  const digest = createHash('sha256').update(`ep-load-run:${runId}`).digest('hex').slice(0, 6);
+  return `d5${digest}`;
+}
+
+function deterministicRunUuid(namespacePrefix: string, roleHex: string, index: number): string {
+  const padded = String(index).padStart(12, '0').slice(-12);
+  return `${namespacePrefix}-0000-4000-${roleHex}-${padded}`;
+}
+
+export function getSyntheticDefaultPin(): string {
+  return SYNTHETIC_DEFAULT_PIN;
+}
+
+/**
+ * Generates deterministic, zero-PII synthetic students isolated inside a
+ * per-run `load_s_<runId>_*` username prefix and per-run `d5<hash>` UUID namespace.
+ */
+export function buildSyntheticStudentCohort(input: {
+  readonly count: number;
+  readonly runPrefix: string;
+  readonly targetClass: 6 | 9;
+}): readonly SyntheticStudentRecord[] {
+  const count = Math.max(1, Math.min(5000, Math.floor(input.count)));
+  const runId = normalizeRunId(input.runPrefix);
+  const namespacePrefix = computeRunNamespacePrefix(runId);
+  const students: SyntheticStudentRecord[] = [];
+
+  for (let i = 1; i <= count; i++) {
+    const suffix = String(i).padStart(4, '0');
+    students.push({
+      index: i,
+      runId,
+      namespacePrefix,
+      studentId: deterministicRunUuid(namespacePrefix, '8000', i),
+      guardianId: deterministicRunUuid(namespacePrefix, '8100', Math.ceil(i / 2)),
+      username: `load_s_${runId}_${suffix}`,
+      displayName: `Load Student ${suffix}`,
+      targetClass: input.targetClass,
+      birthYear: input.targetClass === 6 ? 2015 : 2012,
+    });
+  }
+
+  return students;
+}
+
+/**
+ * Builds a run-scoped, answer-key-free public AISSEE/JNVST test paper fixture
+ * with KaTeX expressions and a shared comprehension passage.
+ */
+export function buildSyntheticPaperFixture(input: {
+  readonly examSlug?: 'aissee' | 'jnvst';
+  readonly targetClass: 6 | 9;
+  readonly questionCount?: number;
+  readonly durationMinutes?: number;
+  readonly runPrefix?: string;
+}): SyntheticPaperFixture {
+  const baseExamSlug = input.examSlug ?? 'aissee';
+  const questionCount = Math.max(5, Math.min(150, input.questionCount ?? 50));
+  const durationMinutes = input.durationMinutes ?? (input.targetClass === 6 ? 150 : 180);
+  const runId = normalizeRunId(input.runPrefix ?? 'default');
+  const namespacePrefix = computeRunNamespacePrefix(runId);
+  const runSlugPart = runId.replace(/[^a-z0-9]/g, '') || 'run';
+  const examSlug = `load-${runSlugPart}-${baseExamSlug}`;
+
+  const examId = deterministicRunUuid(namespacePrefix, 'a001', baseExamSlug === 'aissee' ? 1 : 2);
+  const subjectId = deterministicRunUuid(namespacePrefix, 'b000', input.targetClass);
+  const sectionId = deterministicRunUuid(namespacePrefix, 'b100', input.targetClass);
+  const paperId = deterministicRunUuid(namespacePrefix, 'a000', input.targetClass === 6 ? 101 : 102);
+  const passageId = deterministicRunUuid(namespacePrefix, 'c000', 1);
+
+  const questions: Array<{
+    readonly id: string;
+    readonly questionNumber: number;
+    readonly section: string;
+    readonly questionText: string;
+    readonly options: Readonly<Record<'A' | 'B' | 'C' | 'D', string>>;
+    readonly marks: number;
+    readonly negativeMarks: number;
+  }> = [];
+
+  for (let q = 1; q <= questionCount; q++) {
+    const id = deterministicRunUuid(namespacePrefix, '9000', q);
+    const section = q <= Math.ceil(questionCount / 2) ? 'Mathematics' : 'Intelligence';
+    const marks = input.targetClass === 6 ? 3 : 4;
+    questions.push({
+      id,
+      questionNumber: q,
+      section,
+      questionText: `Load Q${q}: Evaluate $\\frac{${q} + ${q * 2}}{3}$ for synthetic Class ${input.targetClass}.`,
+      options: {
+        A: String(q),
+        B: String(q + 1),
+        C: String(q + 2),
+        D: String(q + 3),
+      },
+      marks,
+      negativeMarks: 0,
+    });
+  }
+
+  const totalMarks = questions.reduce((sum, item) => sum + item.marks, 0);
+  const fixedCreatedAt = '2026-12-01T00:00:00.000Z';
+
+  const publicPaperBundle: PublicExamPaperBundle = {
+    exam: {
+      id: examId,
+      slug: examSlug,
+      name: `${baseExamSlug.toUpperCase()} Load (${runId})`,
+      target_classes: [6, 9],
+      created_at: fixedCreatedAt,
+    },
+    paper: {
+      id: paperId,
+      exam_id: examId,
+      title: `Synthetic Load (${runId}) ${baseExamSlug.toUpperCase()} Class ${input.targetClass}`,
+      year: 2025,
+      target_class: input.targetClass,
+      duration_minutes: durationMinutes,
+      total_marks: totalMarks,
+      sections: ['Mathematics', 'Intelligence'],
+      is_published: true,
+      created_at: fixedCreatedAt,
+    },
+    passages: [
+      {
+        id: passageId,
+        paper_id: paperId,
+        title: 'Synthetic Load Reading Passage',
+        content: 'Deterministic passage used strictly for CBT payload sizing and render timing tests.',
+        created_at: fixedCreatedAt,
+      },
+    ],
+    questions: questions.map((item, idx) => ({
+      id: item.id,
+      paper_id: paperId,
+      passage_id: idx === questionCount - 1 ? passageId : null,
+      section: item.section,
+      question_number: item.questionNumber,
+      question_text: item.questionText,
+      diagram_url: null,
+      options: { ...item.options },
+      marks: item.marks,
+      negative_marks: item.negativeMarks,
+      created_at: fixedCreatedAt,
+    })),
+  };
+
+  return {
+    runId,
+    namespacePrefix,
+    examId,
+    examSlug,
+    baseExamSlug,
+    subjectId,
+    sectionId,
+    paperId,
+    passageId,
+    targetClass: input.targetClass,
+    durationMinutes,
+    questions,
+    publicPaperBundle,
+  };
+}
+
+function sqlLiteral(val: string): string {
+  return `'${val.replace(/'/g, "''")}'`;
+}
+
+function sqlUuidList(ids: readonly string[]): string {
+  return ids.map((id) => `${sqlLiteral(id)}::uuid`).join(', ');
+}
+
+/**
+ * Generates idempotent per-run SQL seed statements and returns an explicit
+ * ownership manifest so teardown only deletes objects owned by this run.
+ */
+export function buildSyntheticSeedSql(input: {
+  readonly runId: string;
+  readonly cohort: readonly SyntheticStudentRecord[];
+  readonly paperFixture: SyntheticPaperFixture;
+  readonly precomputedArgon2PinHash?: string;
+}): { readonly seedSql: string; readonly manifest: SyntheticRunManifest } {
+  const runId = normalizeRunId(input.runId);
+  const expectedPrefix = computeRunNamespacePrefix(runId);
+  const { cohort, paperFixture } = input;
+
+  if (cohort.length === 0) {
+    throw new Error('Cannot seed an empty synthetic student cohort.');
+  }
+  if (paperFixture.namespacePrefix !== expectedPrefix) {
+    throw new Error(
+      `Paper fixture namespace "${paperFixture.namespacePrefix}" does not match runId "${runId}" (${expectedPrefix}).`
+    );
+  }
+  for (const s of cohort) {
+    if (s.namespacePrefix !== expectedPrefix || !s.username.startsWith(`load_s_${runId}_`)) {
+      throw new Error(`Student "${s.username}" does not belong to run "${runId}".`);
+    }
+  }
+
+  const pinHashPlaceholder =
+    input.precomputedArgon2PinHash ?? '$argon2id$v=19$m=19456,t=2,p=1$SYNTHETIC_LOAD_HASH_PLACEHOLDER';
+
+  const profileRows: string[] = [];
+  const roleRows: string[] = [];
+  const guardianIds = new Set<string>();
+  const linkRows: string[] = [];
+  const consentRows: string[] = [];
+  const credRows: string[] = [];
+
+  for (const s of cohort) {
+    if (!guardianIds.has(s.guardianId)) {
+      guardianIds.add(s.guardianId);
+      profileRows.push(
+        `(${sqlLiteral(s.guardianId)}, 'guardian', 'supabase_auth', ${sqlLiteral(`load-guard-${s.guardianId}`)}, 'Load Guardian', NULL, 'active')`
+      );
+      roleRows.push(`(${sqlLiteral(s.guardianId)}, 'guardian')`);
+    }
+    profileRows.push(
+      `(${sqlLiteral(s.studentId)}, 'student', 'local_pin', NULL, ${sqlLiteral(s.displayName)}, ${s.targetClass}, 'active')`
+    );
+    roleRows.push(`(${sqlLiteral(s.studentId)}, 'student')`);
+    linkRows.push(
+      `(${sqlLiteral(s.guardianId)}, ${sqlLiteral(s.studentId)}, 'parent', 'active')`
+    );
+    consentRows.push(
+      `(${sqlLiteral(s.studentId)}, ${sqlLiteral(s.guardianId)}, 'dpdp-load-v1', 'statutory_dpdp_verified', 'statutory_dpdp_verified', 'granted', now())`
+    );
+    credRows.push(
+      `(${sqlLiteral(s.studentId)}, ${sqlLiteral(s.username)}, ${sqlLiteral(pinHashPlaceholder)}, now(), false, 0)`
+    );
+  }
+
+  const manifest: SyntheticRunManifest = {
+    runId,
+    namespacePrefix: expectedPrefix,
+    usernamePrefix: `load_s_${runId}_`,
+    examId: paperFixture.examId,
+    examSlug: paperFixture.examSlug,
+    studentIds: cohort.map((s) => s.studentId),
+    guardianIds: Array.from(guardianIds),
+    usernames: cohort.map((s) => s.username),
+    paperId: paperFixture.paperId,
+    passageIds: [paperFixture.passageId],
+    questionIds: paperFixture.questions.map((q) => q.id),
+    subjectId: paperFixture.subjectId,
+    sectionId: paperFixture.sectionId,
+  };
+
+  const seedSql = [
+    'BEGIN;',
+    `-- Synthetic Phase 5.1 Load-Test Run Seed (runId=${runId}, namespace=${expectedPrefix})`,
+    `INSERT INTO public.exams (id, slug, name, target_classes) VALUES (${sqlLiteral(paperFixture.examId)}, ${sqlLiteral(paperFixture.examSlug)}, ${sqlLiteral(`${paperFixture.baseExamSlug.toUpperCase()} Load (${runId})`)}, ARRAY[6,9]) ON CONFLICT (id) DO NOTHING;`,
+    `INSERT INTO public.test_papers (id, exam_id, title, year, target_class, duration_minutes, total_marks, sections, is_published, is_student_visible, paper_origin) VALUES (${sqlLiteral(paperFixture.paperId)}, ${sqlLiteral(paperFixture.examId)}, ${sqlLiteral(paperFixture.publicPaperBundle.paper.title)}, 2025, ${paperFixture.targetClass}, ${paperFixture.durationMinutes}, ${paperFixture.publicPaperBundle.paper.total_marks}, ARRAY['Mathematics','Intelligence'], true, true, 'GENERATED_MOCK') ON CONFLICT (id) DO NOTHING;`,
+    `INSERT INTO public.profiles (id, account_type, auth_provider, external_subject_id, display_name, target_class, account_status) VALUES\n  ${profileRows.join(',\n  ')}\nON CONFLICT (id) DO NOTHING;`,
+    `INSERT INTO public.user_roles (user_id, role) VALUES\n  ${roleRows.join(',\n  ')}\nON CONFLICT (user_id, role) DO NOTHING;`,
+    `INSERT INTO public.guardian_student_links (guardian_user_id, student_user_id, relationship_label, status) VALUES\n  ${linkRows.join(',\n  ')}\nON CONFLICT (guardian_user_id, student_user_id) DO NOTHING;`,
+    `INSERT INTO public.consent_records (student_user_id, guardian_user_id, consent_version, verification_method, legal_assurance_level, consent_status, granted_at) VALUES\n  ${consentRows.join(',\n  ')};`,
+    `INSERT INTO public.student_credentials (student_user_id, username, pin_hash, pin_updated_at, pin_reset_required, failed_pin_attempts) VALUES\n  ${credRows.join(',\n  ')}\nON CONFLICT (student_user_id) DO NOTHING;`,
+    'COMMIT;',
+  ].join('\n\n');
+
+  return { seedSql, manifest };
+}
+
+function assertSyntheticRunOwnedId(id: string, expectedNamespacePrefix: string, label: string): void {
+  const re = new RegExp(`^${expectedNamespacePrefix}-0000-4000-[0-9a-f]{4}-[0-9a-f]{12}$`);
+  if (!re.test(id)) {
+    throw new Error(
+      `Refusing teardown: ${label} "${id}" is a non-synthetic ID or outside run namespace "${expectedNamespacePrefix}".`
+    );
+  }
+}
+
+/**
+ * Generates fail-closed SQL teardown scoped strictly to the explicit IDs recorded in
+ * `SyntheticRunManifest` and verifies run ownership in PostgreSQL before deleting.
+ */
+export function buildSyntheticCleanupSql(manifest: SyntheticRunManifest): string {
+  if (
+    !manifest ||
+    !manifest.runId ||
+    !manifest.examId ||
+    !manifest.examSlug ||
+    manifest.studentIds.length === 0 ||
+    manifest.usernames.length === 0
+  ) {
+    throw new Error('Refusing teardown: non-empty SyntheticRunManifest with exam ownership is required.');
+  }
+  const normalizedRunId = normalizeRunId(manifest.runId);
+  const expectedPrefix = computeRunNamespacePrefix(normalizedRunId);
+  if (manifest.namespacePrefix !== expectedPrefix) {
+    throw new Error(
+      `Refusing teardown: manifest namespace "${manifest.namespacePrefix}" does not match runId "${manifest.runId}".`
+    );
+  }
+
+  for (const id of manifest.studentIds) assertSyntheticRunOwnedId(id, expectedPrefix, 'studentId');
+  for (const id of manifest.guardianIds) assertSyntheticRunOwnedId(id, expectedPrefix, 'guardianId');
+  for (const id of manifest.passageIds) assertSyntheticRunOwnedId(id, expectedPrefix, 'passageId');
+  for (const id of manifest.questionIds) assertSyntheticRunOwnedId(id, expectedPrefix, 'questionId');
+  assertSyntheticRunOwnedId(manifest.paperId, expectedPrefix, 'paperId');
+  assertSyntheticRunOwnedId(manifest.examId, expectedPrefix, 'examId');
+
+  const expectedSlugPrefix = `load-${normalizedRunId.replace(/[^a-z0-9]/g, '') || 'run'}-`;
+  if (!manifest.examSlug.startsWith(expectedSlugPrefix)) {
+    throw new Error(
+      `Refusing teardown: examSlug "${manifest.examSlug}" lacks run-owned prefix "${expectedSlugPrefix}".`
+    );
+  }
+
+  const expectedUserPrefix = `load_s_${normalizedRunId}_`;
+  for (const u of manifest.usernames) {
+    if (!u.startsWith(expectedUserPrefix)) {
+      throw new Error(`Refusing teardown: username "${u}" lacks ownership prefix "${expectedUserPrefix}".`);
+    }
+  }
+
+  const studentIdSql = sqlUuidList(manifest.studentIds);
+  const guardianIdSql = manifest.guardianIds.length > 0 ? sqlUuidList(manifest.guardianIds) : null;
+  const userPrefixPattern = `${expectedUserPrefix}%`;
+
+  return [
+    'BEGIN;',
+    `-- Ownership-verified manifest cleanup for runId=${manifest.runId} (namespace=${expectedPrefix})`,
+    'DO $$',
+    'BEGIN',
+    '  IF EXISTS (',
+    '    SELECT 1 FROM public.student_credentials sc',
+    `    WHERE sc.student_user_id IN (${studentIdSql})`,
+    `      AND sc.username NOT LIKE ${sqlLiteral(userPrefixPattern)}`,
+    '  ) THEN',
+    `    RAISE EXCEPTION 'Refusing teardown: manifest contains non-owned credential rows for run %', ${sqlLiteral(manifest.runId)};`,
+    '  END IF;',
+    '  IF EXISTS (',
+    '    SELECT 1 FROM public.exams e',
+    `    WHERE e.id = ${sqlLiteral(manifest.examId)}::uuid`,
+    `      AND e.slug <> ${sqlLiteral(manifest.examSlug)}`,
+    '  ) THEN',
+    `    RAISE EXCEPTION 'Refusing teardown: manifest examId % does not match expected slug %', ${sqlLiteral(manifest.examId)}, ${sqlLiteral(manifest.examSlug)};`,
+    '  END IF;',
+    'END $$;',
+    `DELETE FROM public.auth_sessions WHERE user_id IN (${studentIdSql});`,
+    `DELETE FROM public.attempt_evaluation_items WHERE evaluation_id IN (SELECT id FROM public.attempt_evaluations WHERE attempt_id IN (SELECT id FROM public.user_attempts WHERE user_id IN (${studentIdSql})));`,
+    `DELETE FROM public.attempt_evaluations WHERE attempt_id IN (SELECT id FROM public.user_attempts WHERE user_id IN (${studentIdSql}));`,
+    `DELETE FROM public.user_attempts WHERE user_id IN (${studentIdSql});`,
+    `DELETE FROM public.student_practice_session_items WHERE session_id IN (SELECT id FROM public.student_practice_sessions WHERE user_id IN (${studentIdSql}));`,
+    `DELETE FROM public.student_practice_sessions WHERE user_id IN (${studentIdSql});`,
+    `DELETE FROM public.student_credentials WHERE student_user_id IN (${studentIdSql}) AND username LIKE ${sqlLiteral(userPrefixPattern)};`,
+    `DELETE FROM public.consent_records WHERE student_user_id IN (${studentIdSql});`,
+    `DELETE FROM public.guardian_student_links WHERE student_user_id IN (${studentIdSql});`,
+    `DELETE FROM public.user_roles WHERE user_id IN (${studentIdSql});`,
+    `DELETE FROM public.profiles WHERE id IN (${studentIdSql});`,
+    guardianIdSql ? `DELETE FROM public.user_roles WHERE user_id IN (${guardianIdSql});` : '-- no guardian roles',
+    guardianIdSql ? `DELETE FROM public.profiles WHERE id IN (${guardianIdSql});` : '-- no guardians',
+    `DELETE FROM public.test_papers WHERE id = ${sqlLiteral(manifest.paperId)}::uuid AND exam_id = ${sqlLiteral(manifest.examId)}::uuid;`,
+    `DELETE FROM public.exams WHERE id = ${sqlLiteral(manifest.examId)}::uuid AND slug = ${sqlLiteral(manifest.examSlug)};`,
+    'COMMIT;',
+  ].join('\n');
+}
+
+const SENSITIVE_KEY_PATTERN =
+  /(^|_)(pin|pin_hash|pinhash|service_role|supabase_service_role_key|student_session_secret|sessiontoken|rawsessiontoken|correct_option|correctoption|authorization)$/i;
+
+const SENSITIVE_STRING_PATTERNS = [
+  /ep-student-session=[^\s;,'"]+/gi,
+  /SUPABASE_SERVICE_ROLE_KEY=[^\s;,'"]+/gi,
+  /\bpin["']?\s*[:=]\s*["']?[0-9]{4,12}["']?/gi,
+  /"(?:rawSessionToken|sessionToken|correct_option|correctOption)"\s*:\s*"[^"]+"/gi,
+] as const;
+
+export function redactSensitiveLoadTestValues(text: string): string {
+  let out = text;
+  out = out.replace(/ep-student-session=[^\s;,'"]+/gi, 'ep-student-session=[REDACTED]');
+  out = out.replace(/SUPABASE_SERVICE_ROLE_KEY=[^\s;,'"]+/gi, 'SUPABASE_SERVICE_ROLE_KEY=[REDACTED]');
+  out = out.replace(/\b(pin["']?\s*[:=]\s*["']?)[0-9]{4,12}(["']?)/gi, '$1[REDACTED]$2');
+  out = out.replace(
+    /("(?:rawSessionToken|sessionToken|correct_option|correctOption)"\s*:\s*")[^"]+(")/gi,
+    '$1[REDACTED]$2'
+  );
+  return out;
+}
+
+function scanArtifactForSensitiveMaterial(node: unknown, pathLabel: string): void {
+  if (node === null || node === undefined) return;
+  if (typeof node === 'string') {
+    for (const pattern of SENSITIVE_STRING_PATTERNS) {
+      pattern.lastIndex = 0;
+      if (pattern.test(node)) {
+        throw new Error(`Load artifact contains sensitive credential/token pattern at ${pathLabel}.`);
+      }
+    }
+    return;
+  }
+  if (Array.isArray(node)) {
+    node.forEach((item, index) => scanArtifactForSensitiveMaterial(item, `${pathLabel}[${index}]`));
+    return;
+  }
+  if (typeof node === 'object') {
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      if (SENSITIVE_KEY_PATTERN.test(key)) {
+        throw new Error(`Load artifact contains sensitive key "${key}" at ${pathLabel}.${key}.`);
+      }
+      scanArtifactForSensitiveMaterial(value, `${pathLabel}.${key}`);
+    }
+  }
+}
+
+export function assertLoadArtifactSafe(artifact: unknown): void {
+  scanArtifactForSensitiveMaterial(artifact, 'root');
+}

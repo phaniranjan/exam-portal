@@ -98,11 +98,13 @@ Vitest (`npm run test:run`), ESLint (`npm run lint`), TypeScript checks (`npm ru
 | **Sync Durability** | `0` lost server-acknowledged responses | Fault-injection / network drop E2E |
 | **Submission Consistency** | Idempotent & race-free under concurrent retries | Parallel duplicate `POST` + expiry stress test |
 
-### 3.2 Progressive Load Testing Profiles (`k6` / Locust — Planned Phases 5 & 9)
-- **Profile 1 (Initial Baseline):** `100` concurrent active test-takers.
-- **Profile 2 (MVP 1.0 Acceptance — Phase 5 Gate):** `500` concurrent active test-takers executing staggered starts, 15s response syncs, and a **simultaneous submission/expiry burst**.
-- **Profile 3 (Growth Validation):** `2,000` concurrent sessions.
-- **Profile 4 (Expansion Validation — Phase 9):** `5,000+` concurrent sessions supporting progression toward `100,000` registered students.
+### 3.2 Progressive Load Testing Profiles (`k6` Recommended `[OD-TEST-01 Open]` — Phase 5.1 Harness Ready)
+- **Profile 1 (Initial Baseline):** `100` concurrent active test-takers (harness & in-process Next.js route simulation implemented in Phase 5.1; live staging DB/HTTP execution pending `OD-ARCH-01`, `OD-TEST-01`, `OD-TEST-02`).
+- **Profile 2 (MVP 1.0 Acceptance — Phase 5 Gate):** `500` concurrent active test-takers executing staggered starts, 15s response syncs, and a **simultaneous submission/expiry burst** (reproducible `k6` profile defined in `load-tests/k6/cbt-load-test.js`; gate NOT claimed passed until full staging run executes).
+- **Profile 3 (Growth Validation):** `2,000` concurrent sessions (`Phase 9` scope).
+- **Profile 4 (Expansion Validation — Phase 9):** `5,000+` concurrent sessions supporting progression toward `100,000` registered students (`Phase 9` scope).
+
+Load scenarios in `load-tests/` enforce strict non-production origin guards (`assertNonProductionTarget`), zero real child PII (`load_s_*` synthetic cohort), zero secrets/answer keys in artifacts (`assertLoadArtifactSafe`), and manual bounded CI execution (`.github/workflows/load-test-manual.yml`). See [PHASE_5_1_LOAD_TESTING_READINESS.md](./PHASE_5_1_LOAD_TESTING_READINESS.md).
 
 ### 3.3 Security, Compatibility & Accessibility Testing
 - **Cross-Client Offline & Sync Failure Scenario Matrix (Web Phase 2 & Mobile Phase 9):** Verify network loss during sync, app crash/restart recovery, duplicate sync retries, delayed acks, multi-device/multi-tab `409` conflicts, deadline expiry while offline (`now >= expires_at` submitting last server-acknowledged answers), and submission timeout retries.
@@ -145,5 +147,5 @@ Vitest (`npm run test:run`), ESLint (`npm run lint`), TypeScript checks (`npm ru
 
 | ID | Topic | Decision Needed |
 | :--- | :--- | :--- |
-| **OD-TEST-01** | **E2E & Load Tooling** | Confirm Playwright for E2E and k6 (vs. Locust) for burst load testing in Phase 5. |
-| **OD-TEST-02** | **Staging Supabase Strategy** | Ephemeral local Supabase (`supabase start`) in GitHub Actions vs. dedicated staging project for RLS integration tests. |
+| **OD-TEST-01** | **E2E & Load Tooling** | Confirm Playwright for E2E (active) and **`k6`** (recommended over Locust in `PHASE_5_1_LOAD_TESTING_READINESS.md`) for burst load testing in Phase 5. *(Remains Open pending explicit approval.)* |
+| **OD-TEST-02** | **Staging Supabase Strategy** | Hybrid strategy recommended in Phase 5.1: ephemeral local Postgres/Supabase in GitHub Actions for RLS/smoke checks + dedicated non-production staging Supabase project for 100/500-user load validation. *(Remains Open pending explicit approval.)* |

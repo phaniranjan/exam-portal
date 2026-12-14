@@ -77,14 +77,12 @@ flowchart LR
   - Extraction quality dashboard, prioritized review queues, manual fallback correction workflow for degraded/failed scans, and side-by-side PDF review UI (`FR-018`) requiring independent answer-key verification and four-eyes approval before promoting drafts to `question_versions`.
 - **Exit Criteria:** Multi-year sample AISSEE Class 6 & 9 PDFs (digital & scanned) bulk-ingested, partial batch failures isolated, answers & classifications independently verified against source PDFs, approved by a second reviewer, and playable as both historical papers and generated mocks.
 
-### Phase 5 — Pilot, Performance, Security & Infrastructure Validation
+### Phase 5 — Pilot, Performance, Security & Infrastructure Validation *(5.1 Readiness Implemented; 500-User Staging Gate Pending)*
 - **Objective:** Validate scalability, security, reliability, and child-privacy compliance under realistic load before public launch.
-- **Dependencies:** Phases 1–4 complete; cloud hosting provider selected (`OD-ARCH-01`, `ADR-008`); legal/privacy sign-off initiated (`OD-PRD-01`).
+- **Dependencies:** Phases 1–4 complete; cloud hosting provider selected (`OD-ARCH-01`, `ADR-008`); load/staging strategy approved (`OD-TEST-01`, `OD-TEST-02`); legal/privacy sign-off initiated (`OD-PRD-01`).
 - **Deliverables:**
-  - Load test suite simulating **500 concurrent students** (MVP acceptance profile) including simultaneous exam starts, 15s sync waves, and a simultaneous submission/expiry burst.
-  - Security & penetration verification (RLS cross-user tests, `service_role` RBAC bypass checks, answer-key checks, rate-limiting verification, upload fuzzing).
-  - Closed pilot with real students (10–14 age group) validating mobile responsiveness, KaTeX legibility, and UX.
-  - Backup & PITR restore drill, OpenTelemetry monitoring, and alerting runbooks.
+  - **Phase 5.1 Load-Testing Readiness (`[Implemented]`):** Load profile/safety framework (`load-tests/lib/`), reusable synthetic `load_s_*` fixtures, `k6` runner covering CBT Scenarios A–E (`100` & `500` VU profiles), PostgreSQL telemetry probes (`load-tests/sql/pg_telemetry_probes.sql`), manual bounded CI workflow (`.github/workflows/load-test-manual.yml`), deterministic 100-student in-process Next.js route simulation, and readiness report (`docs/PHASE_5_1_LOAD_TESTING_READINESS.md`).
+  - **Phase 5.2+ Remaining Gates (`[Pending]`):** Live staging `100`-user baseline and **500 concurrent students** (MVP acceptance gate), `TIME_EXPIRED` background sweep worker (`OD-ARCH-02`), security/penetration verification, closed student pilot (ages 10–14), and backup/PITR restore drill + OpenTelemetry alerts.
 - **Performance & Availability Gates:** 0 lost acknowledged responses; 0 duplicate scores; p95 targets met at 500 concurrent sessions.
 - **Exit Criteria:** Pilot sign-off, security checklist green, legal/parental consent sign-off complete.
 

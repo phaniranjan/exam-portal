@@ -1,0 +1,105 @@
+name: Manual Load Test (Non-Production Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Load profile (smoke | baseline_100 | mvp_acceptance_500)"
+        required: true
+        default: "smoke"
+        type: choice
+        options:
+          - smoke
+          - baseline_100
+          - mvp_acceptance_500
+      network_mode:
+        description: "Network simulation mode (shared_nat_school | distributed_clients)"
+        required: true
+        default: "shared_nat_school"
+        type: choice
+        options:
+          - shared_nat_school
+          - distributed_clients
+      target_env:
+        description: "Explicit non-production target (ci_ephemeral | staging). Production is blocked."
+        required: true
+        default: "ci_ephemeral"
+        type: choice
+        options:
+          - ci_ephemeral
+          - staging
+      target_url:
+        description: "Must match load-tests/config/approved-targets.json for the selected target_env"
+        required: true
+        default: "http://127.0.0.1:3100"
+        type: string
+      max_vus:
+        description: "Bounded virtual users (1..500)"
+        required: true
+        default: "10"
+        type: string
+      duration_seconds:
+        description: "Bounded max stage duration in seconds (5..900)"
+        required: true
+        default: "20"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-load-test-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  load-test-harness:
+    name: Non-Production CBT Load Readiness & Bounded Run
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enforce approved-targets.json allowlist before install
+        env:
+          TARGET_ENV: ${{ inputs.target_env }}
+          TARGET_URL: ${{ inputs.target_url }}
+        run: |
+          if [ "$TARGET_ENV" = "production" ] || [ "$TARGET_ENV" = "prod" ]; then
+            echo "Refusing to execute load test against production."
+            exit 1
+          fi
+          node -e "const fs=require('node:fs'); const policy=JSON.parse(fs.readFileSync('load-tests/config/approved-targets.json','utf8')); const env=process.env.TARGET_ENV; const url=new URL(process.env.TARGET_URL); for(const p of policy.protectedProductionPatterns){ if(new RegExp(p,'i').test(url.hostname)) throw new Error('Protected production host rejected'); } if(env==='staging'){ const ok=(policy.approvedStagingTargets||[]).map(t=>t.origin).includes(url.origin); if(!ok) throw new Error('Staging origin not in approved-targets.json'); } else if(env==='ci_ephemeral'||env==='local'){ if(!policy.approvedLocalOrigins.includes(url.origin)) throw new Error('Local origin not in approved-targets.json'); } else { throw new Error('Invalid target_env'); }"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run deterministic route concurrency smoke suite
+        run: npx vitest run tests/load/loadReadiness.test.ts tests/integration/loadHarnessSimulation.test.ts
+
+      - name: Run bounded non-production load readiness preflight
+        env:
+          LOAD_PROFILE: ${{ inputs.profile }}
+          LOAD_NETWORK_MODE: ${{ inputs.network_mode }}
+          LOAD_TARGET_ENV: ${{ inputs.target_env }}
+          LOAD_TARGET_URL: ${{ inputs.target_url }}
+          LOAD_MAX_VUS: ${{ inputs.max_vus }}
+          LOAD_DURATION_SECONDS: ${{ inputs.duration_seconds }}
+          ALLOW_STAGING_LOAD_TEST: ${{ inputs.target_env == 'staging' && 'true' || 'false' }}
+        run: |
+          node scripts/run-load-smoke.mjs --profile "$LOAD_PROFILE" --network-mode "$LOAD_NETWORK_MODE" --target-env "$LOAD_TARGET_ENV" --target-url "$LOAD_TARGET_URL" --vus "$LOAD_MAX_VUS" --duration "$LOAD_DURATION_SECONDS"
+
+      - name: Upload machine-readable load readiness artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase5-load-readiness-artifacts
+          path: load-tests/reports/
+          retention-days: 14
+          if-no-files-found: ignore
