@@ -1,3 +1,4 @@
+import type { EvaluatedCoverageMatrixItem } from '@/src/domain/admin/coverageReadiness';
 import {
   DUPLICATE_METRICS_LIMITATION_NOTE,
   LINEAGE_LIMITATION_NOTE,
@@ -569,6 +570,80 @@ export function formatIngestionQualityReportCsv(input: {
       '',
       '',
       '',
+      input.generatedAtIso,
+    ]);
+  }
+
+  return rows.map((r) => r.map(escapeCsvCell).join(',')).join('\r\n') + '\r\n';
+}
+
+export function formatContentCoverageCsv(input: {
+  readonly generatedAtIso: string;
+  readonly items: readonly EvaluatedCoverageMatrixItem[];
+}): string {
+  const headers = [
+    'row_key',
+    'target_type',
+    'exam_name',
+    'target_class',
+    'year',
+    'title',
+    'source_filename',
+    'pdf_kind',
+    'ingestion_status',
+    'copyright_verified',
+    'expected_questions',
+    'expected_questions_state',
+    'extracted_questions',
+    'missing_questions',
+    'linked_questions',
+    'answer_keys_verified',
+    'answer_keys_awaiting',
+    'answer_key_discrepancies',
+    'subject_verified',
+    'topic_verified',
+    'unresolved_classification',
+    'near_duplicate_candidates',
+    'confirmed_duplicates_state',
+    'paper_lifecycle_status',
+    'historical_playback_status',
+    'historical_blockers',
+    'mock_eligibility_status',
+    'mock_eligible_questions',
+    'generated_at_utc',
+  ];
+
+  const rows: unknown[][] = [headers];
+  for (const item of input.items) {
+    rows.push([
+      item.rowKey,
+      item.targetType,
+      item.examName ?? '',
+      item.targetClass,
+      item.year,
+      item.title,
+      item.sourceFilename ?? '',
+      item.pdfKind ?? 'UNKNOWN',
+      item.ingestionStatus,
+      item.copyrightVerified === null ? 'UNKNOWN' : item.copyrightVerified ? 'YES' : 'NO',
+      item.metrics.expectedQuestions.value ?? '',
+      item.metrics.expectedQuestions.state,
+      item.metrics.extractedQuestions,
+      item.metrics.missingQuestions.value ?? '',
+      item.metrics.linkedQuestions,
+      item.metrics.answerKeysVerified,
+      item.metrics.answerKeysAwaiting,
+      item.metrics.answerKeyDiscrepancies,
+      item.metrics.subjectVerifiedCount,
+      item.metrics.topicVerifiedCount,
+      item.metrics.unresolvedClassificationIssues,
+      item.metrics.nearDuplicateCandidates,
+      item.metrics.confirmedDuplicates.state,
+      item.paperLifecycleStatus ?? '',
+      item.historicalPlayback.status,
+      item.historicalPlayback.blockerCodes.join('|'),
+      item.mockGeneration.status,
+      item.mockGeneration.eligibleCount,
       input.generatedAtIso,
     ]);
   }

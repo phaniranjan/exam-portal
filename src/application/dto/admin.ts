@@ -187,9 +187,90 @@ export interface AdminMockPaperQuestionItemDto {
   readonly negativeMarks: number;
 }
 
+import type {
+  CoverageIngestionState,
+  CoverageMatrixSortBy,
+  CoverageOverviewMetrics,
+  CoverageReadinessFilterStatus,
+  CoverageTargetType,
+  EvaluatedCoverageMatrixItem,
+  YearCoverageGapSummary,
+} from '@/src/domain/admin/coverageReadiness';
+import type { PdfKind } from '@/src/domain/admin/ingestion';
+
 export interface AdminGeneratedMockDetailDto {
   readonly principal: AdminPrincipalDto;
   readonly paper: GeneratedMockPaperRecord;
   readonly run: GeneratedPaperRunRecord | null;
   readonly questions: readonly AdminMockPaperQuestionItemDto[];
+}
+
+export interface AdminCoverageSourceDocumentDetail {
+  readonly id: string;
+  readonly batchId: string;
+  readonly originalFilename: string;
+  readonly pdfKind: PdfKind;
+  readonly pageCount: number | null;
+  readonly expectedQuestionCount: number | null;
+  readonly expectedQuestionCountVerifiedAt: string | null;
+  readonly sha256Checksum: string;
+  readonly reprocessRevision: number;
+  readonly copyrightVerified: boolean;
+  readonly officialSource: string;
+  readonly ingestionStatus: CoverageIngestionState;
+  readonly createdAt: string;
+}
+
+export interface AdminCoverageQuestionReadinessDetail {
+  readonly questionId: string;
+  readonly questionNumber: number | null;
+  readonly questionVersionId: string | null;
+  readonly versionNumber: number;
+  readonly sectionName: string;
+  readonly subjectId: string | null;
+  readonly topicLabel: string | null;
+  readonly lifecycleStatus: QuestionLifecycleStatus;
+  readonly isMockEligible: boolean;
+  readonly hasCurrentAnswerKey: boolean;
+  readonly fourEyesSatisfied: boolean;
+}
+
+export interface AdminCoverageAuditSummaryItem {
+  readonly id: string;
+  readonly action: string;
+  readonly actorUserId: string;
+  readonly actorDisplayName: string;
+  readonly actorRole: string;
+  readonly createdAt: string;
+}
+
+export interface AdminContentCoverageMatrixDto {
+  readonly principal: AdminPrincipalDto;
+  readonly filters: {
+    readonly examId: string | null;
+    readonly targetClass: 6 | 9 | null;
+    readonly year: number | null;
+    readonly yearFrom: number | null;
+    readonly yearTo: number | null;
+    readonly pdfKind: PdfKind | null;
+    readonly ingestionStatus: CoverageIngestionState | null;
+    readonly readinessStatus: CoverageReadinessFilterStatus | null;
+    readonly searchQuery: string | null;
+    readonly sortBy: CoverageMatrixSortBy;
+  };
+  readonly overview: CoverageOverviewMetrics;
+  readonly yearGaps: YearCoverageGapSummary;
+  readonly items: readonly EvaluatedCoverageMatrixItem[];
+  readonly pagination: QuestionBankPagination;
+  readonly generatedAt: string;
+}
+
+export interface AdminPaperReadinessDetailDto {
+  readonly principal: AdminPrincipalDto;
+  readonly targetType: CoverageTargetType;
+  readonly readiness: EvaluatedCoverageMatrixItem;
+  readonly sourceDocuments: readonly AdminCoverageSourceDocumentDetail[];
+  readonly questions: readonly AdminCoverageQuestionReadinessDetail[];
+  readonly reviewHistory: readonly AdminCoverageAuditSummaryItem[];
+  readonly generatedAt: string;
 }
