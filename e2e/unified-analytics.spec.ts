@@ -342,10 +342,10 @@ test.describe('Phase 3.3.4.3 Unified Analytics UI E2E & Accessibility', () => {
     await expect(
       page.getByRole('heading', { name: 'Unified Performance Analytics' })
     ).toBeVisible();
-    await expect(page.getByText('71.4%')).toBeVisible();
-    await expect(page.getByText('77.2%')).toBeVisible();
-    await expect(page.getByText('68%')).toBeVisible();
-    await expect(page.getByText('74.8%')).toBeVisible();
+    await expect(page.getByText('71.4%', { exact: true })).toBeVisible();
+    await expect(page.getByText('77.2%', { exact: true })).toBeVisible();
+    await expect(page.getByText('68%', { exact: true })).toBeVisible();
+    await expect(page.getByText('74.8%', { exact: true })).toBeVisible();
 
     // Subject trends & Mock vs Practice indicators
     await expect(page.getByText('Improving', { exact: true })).toBeVisible();
