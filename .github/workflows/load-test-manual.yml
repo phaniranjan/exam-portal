@@ -3,6 +3,11 @@ name: Manual Load Test (Non-Production Only)
 on:
   workflow_dispatch:
     inputs:
+      run_id:
+        description: "Unique synthetic namespace identifier (3-20 lowercase [a-z0-9_-])"
+        required: true
+        default: "p52_manual_01"
+        type: string
       profile:
         description: "Load profile (smoke | baseline_100 | mvp_acceptance_500)"
         required: true
@@ -80,11 +85,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run deterministic route concurrency smoke suite
-        run: npx vitest run tests/load/loadReadiness.test.ts tests/integration/loadHarnessSimulation.test.ts
+      - name: Run deterministic route concurrency and live HTTP runner tests
+        run: npx vitest run tests/load/loadReadiness.test.ts tests/load/liveStagingRunner.test.ts tests/integration/loadHarnessSimulation.test.ts
 
-      - name: Run bounded non-production load readiness preflight
+      - name: Run bounded non-production load readiness preflight and live validation gate
         env:
+          LOAD_RUN_ID: ${{ inputs.run_id }}
           LOAD_PROFILE: ${{ inputs.profile }}
           LOAD_NETWORK_MODE: ${{ inputs.network_mode }}
           LOAD_TARGET_ENV: ${{ inputs.target_env }}
@@ -92,10 +98,23 @@ jobs:
           LOAD_MAX_VUS: ${{ inputs.max_vus }}
           LOAD_DURATION_SECONDS: ${{ inputs.duration_seconds }}
           ALLOW_STAGING_LOAD_TEST: ${{ inputs.target_env == 'staging' && 'true' || 'false' }}
+          GITHUB_ACTOR: ${{ github.actor }}
         run: |
           node scripts/run-load-smoke.mjs --profile "$LOAD_PROFILE" --network-mode "$LOAD_NETWORK_MODE" --target-env "$LOAD_TARGET_ENV" --target-url "$LOAD_TARGET_URL" --vus "$LOAD_MAX_VUS" --duration "$LOAD_DURATION_SECONDS"
+          node scripts/run-live-load.mjs --run-id "$LOAD_RUN_ID" --profile "$LOAD_PROFILE" --network-mode "$LOAD_NETWORK_MODE" --target-env "$LOAD_TARGET_ENV" --target-url "$LOAD_TARGET_URL" --vus "$LOAD_MAX_VUS" --duration "$LOAD_DURATION_SECONDS" --operator "$GITHUB_ACTOR"
 
-      - name: Upload machine-readable load readiness artifacts
+      - name: Execute PostgreSQL telemetry and synthetic cleanup verification
+        if: always()
+        env:
+          STAGING_DB_URL: ${{ secrets.STAGING_LOAD_DB_URL }}
+        run: |
+          if [ -n "${STAGING_DB_URL:-}" ]; then
+            psql "$STAGING_DB_URL" -v ON_ERROR_STOP=1 -f load-tests/sql/pg_telemetry_probes.sql
+          else
+            echo "STAGING_LOAD_DB_URL not configured; skipping live staging cleanup and PG probe SQL execution (recorded as UNMEASURED/BLOCKED)."
+          fi
+
+      - name: Upload redacted Phase 5.2 load validation artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:

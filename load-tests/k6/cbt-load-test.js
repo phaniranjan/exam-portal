@@ -112,6 +112,8 @@ const acknowledgedResponseLoss = new Counter('acknowledged_response_loss');
 
 const doubleStartChecksPassed = new Counter('double_start_checks_passed');
 const doubleStartFailures = new Counter('double_start_failures');
+const resumeOrderMismatch = new Counter('resume_order_mismatch');
+const preSubmitAnswerKeyLeak = new Counter('pre_submit_no_answer_key_leak');
 const idempotentSubmitRetriesVerified = new Counter('idempotent_submit_retries_verified');
 const submitMissingAnswerKeyEvidence = new Counter('submit_missing_answer_key_evidence');
 const httpDuplicateSubmitMismatch = new Counter('http_duplicate_submit_mismatch');
@@ -200,6 +202,15 @@ export function runCbtExamJourney() {
     });
     dashboardLatencyMs.add(mocksRes.timings.duration);
     check(mocksRes, { 'mocks 200': (r) => r.status === 200 });
+
+    const mockDetailRes = http.get(`${RAW_TARGET_URL}/api/student/mocks/${encodeURIComponent(PAPER_ID)}`, {
+      headers: { Accept: 'application/json' },
+    });
+    dashboardLatencyMs.add(mockDetailRes.timings.duration);
+    check(mockDetailRes, { 'mock detail 200/404': (r) => r.status === 200 || r.status === 404 });
+    if (String(mockDetailRes.body || '').indexOf('correctOption') !== -1 || String(mockDetailRes.body || '').indexOf('correct_option') !== -1) {
+      preSubmitAnswerKeyLeak.add(1);
+    }
   });
 
   let attemptId = null;
@@ -261,6 +272,30 @@ export function runCbtExamJourney() {
       sessionToken = parsed.activeSessionToken;
       syncVersion = Number(parsed.lastSyncVersion || 0);
       questionOrder = parsed.questionOrder;
+      if (String(startRes.body || '').indexOf('correctOption') !== -1 || String(startRes.body || '').indexOf('correct_option') !== -1) {
+        preSubmitAnswerKeyLeak.add(1);
+      }
+
+      const resumeRes = http.post(
+        `${RAW_TARGET_URL}/api/attempts`,
+        JSON.stringify({ paperId: PAPER_ID, intent: 'resume', expectedAttemptId: attemptId }),
+        { headers: sameOriginHeaders() }
+      );
+      if (resumeRes.status === 200) {
+        let resumeParsed = null;
+        try {
+          resumeParsed = resumeRes.json();
+        } catch {
+          resumeParsed = null;
+        }
+        if (
+          !resumeParsed ||
+          JSON.stringify(resumeParsed.questionOrder || []) !== JSON.stringify(questionOrder) ||
+          JSON.stringify(resumeParsed.questionOptionOrders || {}) !== JSON.stringify(parsed.questionOptionOrders || {})
+        ) {
+          resumeOrderMismatch.add(1);
+        }
+      }
     }
   });
 
@@ -276,8 +311,9 @@ export function runCbtExamJourney() {
     for (let wave = 0; wave < 3; wave++) {
       const qKey = questionOrder[wave % questionOrder.length] || `${RUN_NS_HEX}-0000-4000-9000-${String(wave + 1).padStart(12, '0')}`;
       const choice = ['A', 'B', 'C', 'D'][(cbtAccountIdx + wave) % 4];
+      const paletteState = wave % 2 === 1 ? 'marked_for_review' : 'answered';
       const desiredResponses = Object.assign({}, acknowledgedResponses, { [qKey]: choice });
-      const desiredPalette = Object.assign({}, acknowledgedPalette, { [qKey]: 'answered' });
+      const desiredPalette = Object.assign({}, acknowledgedPalette, { [qKey]: paletteState });
 
       let acked = false;
       for (let attempt = 0; attempt < 2 && !acked; attempt++) {
@@ -315,7 +351,7 @@ export function runCbtExamJourney() {
           syncAcknowledgedTotal.add(1);
           syncVersion = Number(ackBody.lastSyncVersion);
           acknowledgedResponses[qKey] = choice;
-          acknowledgedPalette[qKey] = 'answered';
+          acknowledgedPalette[qKey] = paletteState;
           acked = true;
         } else if (syncRes.status === 409) {
           syncConflictsTotal.add(1);
@@ -403,6 +439,12 @@ export function runCbtExamJourney() {
           }
         }
       }
+      if (s1.status === 200) {
+        const resultRes = http.get(`${RAW_TARGET_URL}/api/student/results/${encodeURIComponent(attemptId)}`, {
+          headers: { Accept: 'application/json' },
+        });
+        check(resultRes, { 'post-submit result 200': (r) => r.status === 200 });
+      }
     } else {
       acknowledgedResponseLoss.add(Math.max(1, Object.keys(acknowledgedResponses).length));
     }
@@ -446,6 +488,13 @@ export function runPracticeJourney() {
       : `${RUN_NS_HEX}-0000-4000-9000-000000000001`;
     const prevVer = Number(session.lastSyncVersion || 0);
 
+    const sessionBundleRes = http.get(
+      `${RAW_TARGET_URL}/api/student/practice-sessions/${encodeURIComponent(session.sessionId)}`,
+      { headers: { Accept: 'application/json' } }
+    );
+    practiceLifecycleMs.add(sessionBundleRes.timings.duration);
+    check(sessionBundleRes, { 'practice session get 200': (r) => r.status === 200 });
+
     const syncRes = http.patch(
       `${RAW_TARGET_URL}/api/student/practice-sessions/${encodeURIComponent(session.sessionId)}/sync`,
       JSON.stringify({
@@ -482,6 +531,12 @@ export function runPracticeJourney() {
     );
     practiceLifecycleMs.add(submitRes.timings.duration);
     check(submitRes, { 'practice submit 200': (r) => r.status === 200 });
+
+    const analyticsRes = http.get(`${RAW_TARGET_URL}/api/student/analytics/unified?targetClass=6`, {
+      headers: { Accept: 'application/json' },
+    });
+    practiceLifecycleMs.add(analyticsRes.timings.duration);
+    check(analyticsRes, { 'unified analytics 200': (r) => r.status === 200 });
   });
 
   sleep(2);

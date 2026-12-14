@@ -19,7 +19,11 @@ import {
   markSyncAcknowledged,
   type HttpRequestSpec,
 } from './scenarios';
-import { evaluateSloCompliance, type LoadSloEvaluation } from './telemetry';
+import {
+  evaluateSloCompliance,
+  type HttpStatusBreakdown,
+  type LoadSloEvaluation,
+} from './telemetry';
 
 export interface RouteHttpResponse {
   readonly status: number;
@@ -41,6 +45,7 @@ export interface ConcurrentSimulationInput {
   readonly allowRateLimitBlocks?: boolean;
   readonly allowStagingRun?: boolean;
   readonly stagingAllowlistOverride?: readonly string[];
+  readonly localAllowlistOverride?: readonly string[];
   readonly cbtStudents?: number;
   readonly practiceStudents: number;
   readonly concurrentStudents?: number;
@@ -48,6 +53,8 @@ export interface ConcurrentSimulationInput {
   readonly paperId?: string;
   readonly subjectId?: string;
   readonly questionCount?: number;
+  readonly perRequestTimeoutMs?: number;
+  readonly abortSignal?: AbortSignal;
   readonly executor?: RouteHttpExecutor;
   readonly forceExpiryForAttempt?: (attemptId: string) => void;
   readonly inspectInvariants?: () => {
@@ -93,6 +100,14 @@ export interface ConcurrentSimulationReport {
     readonly idempotentSubmitRetriesVerified: number;
     readonly timeExpiredPreservedAckCount: number;
     readonly compressedQuestionPayloadBytes: number;
+    readonly resumeOrderMismatches: number;
+    readonly markedForReviewVerifiedCount: number;
+    readonly postSubmitResultsVerifiedCount: number;
+    readonly timeoutCount: number;
+    readonly authFailureCount: number;
+    readonly requestsPerSecond: number;
+    readonly cancelled: boolean;
+    readonly httpStatusCounts: HttpStatusBreakdown;
   };
   readonly sloEvaluation: LoadSloEvaluation;
 }
@@ -112,32 +127,47 @@ function parseSetCookies(setCookieHeader: string | undefined, jar: Map<string, s
   }
 }
 
-export function createFetchRouteExecutor(): RouteHttpExecutor {
+export function createFetchRouteExecutor(perRequestTimeoutMs = 10_000): RouteHttpExecutor {
   return async (spec, cookieJar) => {
     const cookieHeader = Array.from(cookieJar.entries())
       .map(([k, v]) => `${k}=${v}`)
       .join('; ');
-    const res = await fetch(spec.url, {
-      method: spec.method,
-      headers: {
-        ...spec.headers,
-        ...(cookieHeader ? { cookie: cookieHeader } : {}),
-      },
-      body: spec.body ? JSON.stringify(spec.body) : undefined,
-    });
-    const setCookie = res.headers.get('set-cookie') ?? undefined;
-    parseSetCookies(setCookie, cookieJar);
-    let body: unknown = null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort('request_timeout'), perRequestTimeoutMs);
     try {
-      body = await res.json();
-    } catch {
-      body = null;
+      const res = await fetch(spec.url, {
+        method: spec.method,
+        headers: {
+          ...spec.headers,
+          ...(cookieHeader ? { cookie: cookieHeader } : {}),
+        },
+        body: spec.body ? JSON.stringify(spec.body) : undefined,
+        signal: controller.signal,
+      });
+      const anyHeaders = res.headers as unknown as { getSetCookie?: () => string[] };
+      const setCookies =
+        typeof anyHeaders.getSetCookie === 'function'
+          ? anyHeaders.getSetCookie()
+          : res.headers.get('set-cookie')
+            ? [res.headers.get('set-cookie')!]
+            : [];
+      for (const raw of setCookies) {
+        parseSetCookies(raw, cookieJar);
+      }
+      let body: unknown = null;
+      try {
+        body = await res.json();
+      } catch {
+        body = null;
+      }
+      const headers: Record<string, string> = {};
+      res.headers.forEach((v, k) => {
+        headers[k.toLowerCase()] = v;
+      });
+      return { status: res.status, headers, body };
+    } finally {
+      clearTimeout(timer);
     }
-    const headers: Record<string, string> = {};
-    res.headers.forEach((v, k) => {
-      headers[k.toLowerCase()] = v;
-    });
-    return { status: res.status, headers, body };
   };
 }
 
@@ -168,16 +198,61 @@ function isValidSyncAck(
 export async function runConcurrentCbtLoadSimulation(
   input: ConcurrentSimulationInput
 ): Promise<ConcurrentSimulationReport> {
+  const simStartMs = performance.now();
   const target = assertNonProductionTarget({
     targetUrl: input.targetUrl,
     targetEnv: input.targetEnv,
     allowStagingRun: input.allowStagingRun,
     stagingAllowlistOverride: input.stagingAllowlistOverride,
+    localAllowlistOverride: input.localAllowlistOverride,
   });
 
   const networkMode: NetworkTestMode = input.networkMode ?? 'shared_nat_school';
-  const executor = input.executor ?? createFetchRouteExecutor();
+  const baseExecutor = input.executor ?? createFetchRouteExecutor(input.perRequestTimeoutMs);
   const executorIsInProcess = Boolean(input.executor);
+
+  const statusCounts = {
+    status2xx: 0,
+    status401: 0,
+    status403: 0,
+    status409: 0,
+    status422: 0,
+    status429: 0,
+    status5xx: 0,
+    statusOther: 0,
+  };
+  let timeoutCount = 0;
+  let authFailureCount = 0;
+  let totalHttpRequests = 0;
+
+  const executor: RouteHttpExecutor = async (spec, cookieJar) => {
+    if (input.abortSignal?.aborted) {
+      throw new Error('Load simulation aborted');
+    }
+    totalHttpRequests += 1;
+    try {
+      const res = await baseExecutor(spec, cookieJar);
+      if (res.status >= 200 && res.status < 300) statusCounts.status2xx += 1;
+      else if (res.status === 401) {
+        statusCounts.status401 += 1;
+        authFailureCount += 1;
+      } else if (res.status === 403) {
+        statusCounts.status403 += 1;
+        authFailureCount += 1;
+      } else if (res.status === 409) statusCounts.status409 += 1;
+      else if (res.status === 422) statusCounts.status422 += 1;
+      else if (res.status === 429) statusCounts.status429 += 1;
+      else if (res.status >= 500) statusCounts.status5xx += 1;
+      else statusCounts.statusOther += 1;
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/timeout|abort/i.test(msg)) {
+        timeoutCount += 1;
+      }
+      throw err;
+    }
+  };
   const runPrefix = input.runPrefix ?? 'sim';
   const cbtCount = input.cbtStudents ?? input.concurrentStudents ?? 10;
   const practiceCount = input.practiceStudents;
@@ -216,13 +291,16 @@ export async function runConcurrentCbtLoadSimulation(
   let syncAcknowledgedTotal = 0;
   let syncConflictsTotal = 0;
   let syncRejectionsTotal = 0;
-  const syncRetriesTotal = 0;
+  let syncRetriesTotal = 0;
   let unacknowledgedSyncRequests = 0;
   let acknowledgedLossCount = 0;
   let duplicateQuestionCount = 0;
   let staleConflicts = 0;
   let idempotentRetries = 0;
   let expiredPreservedCount = 0;
+  let resumeOrderMismatches = 0;
+  let markedForReviewVerifiedCount = 0;
+  let postSubmitResultsVerifiedCount = 0;
 
   const questionIds = paperFixture.questions.map((q) => q.id);
   const pin = getSyntheticDefaultPin();
@@ -271,6 +349,12 @@ export async function runConcurrentCbtLoadSimulation(
     dashboardLatencies.push(mocksTimed.elapsedMs);
     input.onPayloadInspected?.('mocks', mocksTimed.response.body);
 
+    const mockDetailTimed = await timedCall(() => executor(reqs.mockDetail, jar));
+    if (mockDetailTimed.response.status === 200) {
+      dashboardLatencies.push(mockDetailTimed.elapsedMs);
+      input.onPayloadInspected?.('mockDetail', mockDetailTimed.response.body);
+    }
+
     // Concurrent double-start check on every 5th student
     const startPromises = [
       timedCall(() => executor(reqs.startAttempt, jar)),
@@ -289,12 +373,33 @@ export async function runConcurrentCbtLoadSimulation(
       readonly activeSessionToken: string;
       readonly lastSyncVersion: number;
       readonly questionOrder?: readonly string[];
+      readonly questionOptionOrders?: Readonly<Record<string, readonly string[]>>;
     };
 
     if (startBody.questionOrder) {
       const uniqueQ = new Set(startBody.questionOrder);
       if (uniqueQ.size !== startBody.questionOrder.length) {
         duplicateQuestionCount += startBody.questionOrder.length - uniqueQ.size;
+      }
+
+      if (studentIdx % 4 === 0) {
+        const resumeTimed = await timedCall(() =>
+          executor(reqs.makeResumeAttempt(startBody.attemptId), jar)
+        );
+        if (resumeTimed.response.status === 200 && resumeTimed.response.body) {
+          input.onPayloadInspected?.('attemptResume', resumeTimed.response.body);
+          const rBody = resumeTimed.response.body as {
+            readonly questionOrder?: readonly string[];
+            readonly questionOptionOrders?: Readonly<Record<string, readonly string[]>>;
+          };
+          if (
+            JSON.stringify(rBody.questionOrder ?? []) !== JSON.stringify(startBody.questionOrder) ||
+            JSON.stringify(rBody.questionOptionOrders ?? {}) !==
+              JSON.stringify(startBody.questionOptionOrders ?? {})
+          ) {
+            resumeOrderMismatches += 1;
+          }
+        }
       }
     }
 
@@ -307,12 +412,14 @@ export async function runConcurrentCbtLoadSimulation(
     const expectedPersistedResponses: Record<string, string> = {};
 
     for (let w = 0; w < input.syncWavesPerStudent; w++) {
+      if (input.abortSignal?.aborted) break;
       const qId = questionIds[w % questionIds.length]!;
       const choice = (['A', 'B', 'C', 'D'] as const)[(studentIdx + w) % 4]!;
+      const paletteState = w % 2 === 1 ? 'marked_for_review' : 'answered';
       syncState = {
         ...syncState,
         pendingResponses: { ...syncState.pendingResponses, [qId]: choice },
-        pendingPalette: { ...syncState.pendingPalette, [qId]: 'answered' },
+        pendingPalette: { ...syncState.pendingPalette, [qId]: paletteState },
       };
 
       // Stale multi-tab conflict probe
@@ -342,37 +449,59 @@ export async function runConcurrentCbtLoadSimulation(
 
       const delta = buildChangedOnlySyncDelta(syncState);
       if (delta) {
-        syncRequestsTotal += 1;
-        const expectedPrevVer = syncState.lastAcknowledgedVersion;
-        const syncTimed = await timedCall(() =>
-          executor(
-            {
-              method: 'PATCH',
-              url: `${target.origin}/api/attempts/${encodeURIComponent(startBody.attemptId)}/sync`,
-              headers: {
-                'Content-Type': 'application/json',
-                Origin: target.origin,
-                'Sec-Fetch-Site': 'same-origin',
+        let waveAcked = false;
+        let expectedPrevVer = syncState.lastAcknowledgedVersion;
+        for (let attemptIdx = 0; attemptIdx < 2 && !waveAcked; attemptIdx++) {
+          syncRequestsTotal += 1;
+          if (attemptIdx > 0) {
+            syncRetriesTotal += 1;
+          }
+          const syncTimed = await timedCall(() =>
+            executor(
+              {
+                method: 'PATCH',
+                url: `${target.origin}/api/attempts/${encodeURIComponent(startBody.attemptId)}/sync`,
+                headers: {
+                  'Content-Type': 'application/json',
+                  Origin: target.origin,
+                  'Sec-Fetch-Site': 'same-origin',
+                },
+                body: {
+                  ...delta.body,
+                  expectedSyncVersion: expectedPrevVer,
+                },
               },
-              body: delta.body,
-            },
-            jar
-          )
-        );
-        syncLatencies.push(syncTimed.elapsedMs);
-        if (isValidSyncAck(syncTimed.response, startBody.attemptId, expectedPrevVer)) {
-          syncAcknowledgedTotal += 1;
-          syncState = markSyncAcknowledged(
-            syncState,
-            delta.sentResponses,
-            delta.sentPalette,
-            syncTimed.response.body.lastSyncVersion
+              jar
+            )
           );
-          Object.assign(expectedPersistedResponses, delta.sentResponses);
-        } else {
+          syncLatencies.push(syncTimed.elapsedMs);
+          if (isValidSyncAck(syncTimed.response, startBody.attemptId, expectedPrevVer)) {
+            syncAcknowledgedTotal += 1;
+            syncState = markSyncAcknowledged(
+              syncState,
+              delta.sentResponses,
+              delta.sentPalette,
+              syncTimed.response.body.lastSyncVersion
+            );
+            Object.assign(expectedPersistedResponses, delta.sentResponses);
+            if (Object.values(delta.sentPalette).includes('marked_for_review')) {
+              markedForReviewVerifiedCount += 1;
+            }
+            waveAcked = true;
+          } else if (syncTimed.response.status === 409) {
+            syncConflictsTotal += 1;
+            const conflictVer = Number(
+              (syncTimed.response.body as Record<string, unknown> | null)?.currentSyncVersion
+            );
+            if (Number.isInteger(conflictVer) && conflictVer >= 0) {
+              expectedPrevVer = conflictVer;
+            }
+          } else {
+            syncRejectionsTotal += 1;
+          }
+        }
+        if (!waveAcked) {
           unacknowledgedSyncRequests += 1;
-          if (syncTimed.response.status === 409) syncConflictsTotal += 1;
-          else syncRejectionsTotal += 1;
         }
       }
     }
@@ -422,6 +551,10 @@ export async function runConcurrentCbtLoadSimulation(
       readonly submissionReason?: string;
       readonly answerKey?: readonly { readonly questionId: string; readonly userOption: string | null }[];
     };
+    const resultRes = await timedCall(() => executor(reqs.makeResultReview(startBody.attemptId), jar));
+    if (resultRes.response.status === 200) {
+      postSubmitResultsVerifiedCount += 1;
+    }
     const answerKeyList = Array.isArray(submitBody?.answerKey) ? submitBody.answerKey : null;
     if (!answerKeyList || answerKeyList.length === 0) {
       acknowledgedLossCount += Math.max(1, Object.keys(expectedPersistedResponses).length);
@@ -504,6 +637,12 @@ export async function runConcurrentCbtLoadSimulation(
       readonly lastSyncVersion: number;
     };
 
+    const pGet = await timedCall(() => executor(pReqs.makeGetSession(pBody.sessionId), jar));
+    practiceLatencies.push(pGet.elapsedMs);
+    if (pGet.response.status === 200) {
+      input.onPayloadInspected?.('practiceSessionGet', pGet.response.body);
+    }
+
     const pSync = await timedCall(() =>
       executor(
         pReqs.makeSync({
@@ -539,13 +678,29 @@ export async function runConcurrentCbtLoadSimulation(
     if (pSubmit.response.status !== 200) {
       throw new Error(`Practice submit failed: ${pSubmit.response.status}`);
     }
+
+    const pAnalytics = await timedCall(() => executor(pReqs.unifiedAnalytics, jar));
+    if (pAnalytics.response.status === 200) {
+      practiceLatencies.push(pAnalytics.elapsedMs);
+    }
   };
 
-  await Promise.all([
-    ...cbtCohort.map((s, idx) => runSingleCbtStudent(s, idx)),
-    ...practiceCohort.map((s, idx) => runSinglePracticeStudent(s, idx)),
-  ]);
+  let cancelled = Boolean(input.abortSignal?.aborted);
+  try {
+    await Promise.all([
+      ...cbtCohort.map((s, idx) => runSingleCbtStudent(s, idx)),
+      ...practiceCohort.map((s, idx) => runSinglePracticeStudent(s, idx)),
+    ]);
+  } catch (err) {
+    if (input.abortSignal?.aborted) {
+      cancelled = true;
+    } else {
+      throw err;
+    }
+  }
 
+  const elapsedSeconds = Math.max(0.001, (performance.now() - simStartMs) / 1000);
+  const requestsPerSecond = Number((totalHttpRequests / elapsedSeconds).toFixed(2));
   const postState = input.inspectInvariants?.();
   const duplicateActiveAttempts = postState?.duplicateActiveAttempts ?? 0;
   const duplicateEvaluations = postState?.duplicateEvaluations ?? 0;
@@ -555,6 +710,12 @@ export async function runConcurrentCbtLoadSimulation(
     profileId: input.profileId,
     targetEnv: target.targetEnv,
     executed: true,
+    cancelled,
+    requestsPerSecond,
+    timeoutCount,
+    authFailureCount,
+    syncRetriesTotal,
+    httpStatusCounts: statusCounts,
     dashboardApiLatenciesMs: dashboardLatencies,
     firstQuestionLatenciesMs: firstQuestionLatencies,
     inTestNavigationLatenciesMs: [],
@@ -595,6 +756,14 @@ export async function runConcurrentCbtLoadSimulation(
       idempotentSubmitRetriesVerified: idempotentRetries,
       timeExpiredPreservedAckCount: expiredPreservedCount,
       compressedQuestionPayloadBytes: compressedPayloadBytes,
+      resumeOrderMismatches,
+      markedForReviewVerifiedCount,
+      postSubmitResultsVerifiedCount,
+      timeoutCount,
+      authFailureCount,
+      requestsPerSecond,
+      cancelled,
+      httpStatusCounts: statusCounts,
     },
     sloEvaluation,
   };

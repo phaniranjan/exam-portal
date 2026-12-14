@@ -155,6 +155,7 @@ export interface NonProductionTargetInput {
   readonly targetEnv: LoadTargetEnvironment;
   readonly allowStagingRun?: boolean;
   readonly stagingAllowlistOverride?: readonly string[];
+  readonly localAllowlistOverride?: readonly string[];
 }
 
 export interface ValidatedNonProductionTarget {
@@ -223,9 +224,13 @@ export function assertNonProductionTarget(
   }
 
   if (rawEnv === 'local' || rawEnv === 'ci_ephemeral') {
-    if (!TARGET_POLICY.approvedLocalOrigins.includes(parsed.origin)) {
+    const allowedLocals =
+      input.localAllowlistOverride && input.localAllowlistOverride.length > 0
+        ? input.localAllowlistOverride
+        : TARGET_POLICY.approvedLocalOrigins;
+    if (!allowedLocals.includes(parsed.origin)) {
       throw new Error(
-        `targetEnv="${rawEnv}" only permits approved loopback origins (${TARGET_POLICY.approvedLocalOrigins.join(', ')}), received "${parsed.origin}".`
+        `targetEnv="${rawEnv}" only permits approved loopback origins (${allowedLocals.join(', ')}), received "${parsed.origin}".`
       );
     }
   }
@@ -254,8 +259,7 @@ export function assertBoundedCiRun(input: {
       `CI load runs must stay bounded between 1 and ${CI_BOUNDED_MAX_VUS} VUs (received ${input.maxVus}).`
     );
   }
-  if (
-    !Number.isInteger(input.durationSeconds) ||
+  if (!Number.isInteger(input.durationSeconds) ||
     input.durationSeconds < 5 ||
     input.durationSeconds > CI_BOUNDED_MAX_DURATION_SECONDS
   ) {
@@ -263,4 +267,175 @@ export function assertBoundedCiRun(input: {
       `CI load run duration must stay between 5 and ${CI_BOUNDED_MAX_DURATION_SECONDS} seconds (received ${input.durationSeconds}).`
     );
   }
+}
+
+export const OPEN_STAGING_BLOCKER_IDS = [
+  'OD-ARCH-01',
+  'OD-TEST-01',
+  'OD-TEST-02',
+  'OD-PRD-01',
+] as const;
+
+/**
+ * Validates that a run identifier is URL/SQL-safe and keeps `load_s_<runId>_0001` within
+ * PostgreSQL's 32-char username limit (`student_credentials.username` check constraint).
+ */
+export function validateLoadRunId(rawRunId: string): string {
+  const trimmed = typeof rawRunId === 'string' ? rawRunId.trim() : '';
+  if (
+    !/^[a-z0-9][a-z0-9_-]{1,18}[a-z0-9]$/.test(trimmed) ||
+    /(__|--)/.test(trimmed)
+  ) {
+    throw new Error(
+      `Invalid runId "${String(rawRunId)}": expected 3-20 lowercase [a-z0-9_-] chars without repeated separators.`
+    );
+  }
+  return trimmed;
+}
+
+export interface StagingExecutionReadinessResult {
+  readonly ready: boolean;
+  readonly status: 'READY' | 'BLOCKED';
+  readonly blockers: readonly string[];
+  readonly targetOrigin: string;
+  readonly targetEnv: LoadTargetEnvironment;
+  readonly reason: string;
+}
+
+export function evaluateStagingExecutionReadiness(input: {
+  readonly targetUrl: string;
+  readonly targetEnv: LoadTargetEnvironment;
+  readonly allowStagingRun?: boolean;
+  readonly stagingAllowlistOverride?: readonly string[];
+  readonly localAllowlistOverride?: readonly string[];
+  readonly openDecisionsApproved?: boolean;
+}): StagingExecutionReadinessResult {
+  const rawEnv = String(input.targetEnv ?? '').trim().toLowerCase();
+  if (rawEnv === 'production' || rawEnv === 'prod') {
+    throw new Error('Load tests are strictly prohibited from targeting production environments.');
+  }
+  if (rawEnv !== 'local' && rawEnv !== 'ci_ephemeral' && rawEnv !== 'staging') {
+    throw new Error(`Unsupported targetEnv "${String(input.targetEnv)}".`);
+  }
+
+  const parsed = new URL(input.targetUrl.trim());
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Load target URL must use http or https (received ${parsed.protocol}).`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Load target URL must never contain embedded credentials.');
+  }
+  if (FORBIDDEN_PROD_HOST_PATTERNS.some((pattern) => pattern.test(parsed.hostname))) {
+    throw new Error(
+      `Load target hostname "${parsed.hostname}" matches a protected production domain pattern.`
+    );
+  }
+
+  if (rawEnv === 'staging') {
+    const approvedStaging = [
+      ...TARGET_POLICY.approvedStagingTargets.map((t) => t.origin),
+      ...(input.stagingAllowlistOverride ?? []),
+    ]
+      .map((o) => o.trim().replace(/\/+$/, ''))
+      .filter(Boolean);
+
+    const blockers: string[] = [];
+    if (!input.allowStagingRun) {
+      blockers.push('ALLOW_STAGING_CONFIRMATION_REQUIRED');
+    }
+    if (!approvedStaging.includes(parsed.origin)) {
+      blockers.push('OD-TEST-02');
+    }
+    if (!input.openDecisionsApproved && TARGET_POLICY.approvedStagingTargets.length === 0) {
+      for (const id of OPEN_STAGING_BLOCKER_IDS) {
+        if (!blockers.includes(id)) blockers.push(id);
+      }
+    }
+
+    if (blockers.length > 0) {
+      return {
+        ready: false,
+        status: 'BLOCKED',
+        blockers,
+        targetOrigin: parsed.origin,
+        targetEnv: rawEnv,
+        reason: `Staging execution blocked pending ${blockers.join(', ')} (approvedStagingTargets empty or unapproved origin).`,
+      };
+    }
+
+    return {
+      ready: true,
+      status: 'READY',
+      blockers: [],
+      targetOrigin: parsed.origin,
+      targetEnv: rawEnv,
+      reason: 'Approved non-production staging target ready.',
+    };
+  }
+
+  const allowedLocals =
+    input.localAllowlistOverride && input.localAllowlistOverride.length > 0
+      ? input.localAllowlistOverride
+      : TARGET_POLICY.approvedLocalOrigins;
+  if (!allowedLocals.includes(parsed.origin)) {
+    throw new Error(
+      `targetEnv="${rawEnv}" only permits approved loopback origins (${allowedLocals.join(', ')}), received "${parsed.origin}".`
+    );
+  }
+
+  return {
+    ready: true,
+    status: 'READY',
+    blockers: [],
+    targetOrigin: parsed.origin,
+    targetEnv: rawEnv,
+    reason: 'Approved loopback execution target ready.',
+  };
+}
+
+export type Phase5ReadyProfileId = 'smoke' | 'baseline_100' | 'mvp_acceptance_500';
+
+export interface LoadStageSchedule {
+  readonly profileId: Phase5ReadyProfileId;
+  readonly rampUpSeconds: number;
+  readonly steadyStateSeconds: number;
+  readonly rampDownSeconds: number;
+  readonly totalDurationSeconds: number;
+  readonly perRequestTimeoutMs: number;
+  readonly maxRunTimeoutMs: number;
+}
+
+export function buildLoadStageSchedule(
+  profileId: Phase5ReadyProfileId,
+  overrides?: {
+    readonly durationSeconds?: number;
+    readonly perRequestTimeoutMs?: number;
+  }
+): LoadStageSchedule {
+  const profile = LOAD_PROFILES[profileId];
+  if (profile.scopeStatus !== 'phase_5_1_ready') {
+    throw new Error(`Profile "${profileId}" is reserved for future Phase 9 scaling.`);
+  }
+  const profileTotalSeconds =
+    profile.rampUpSeconds + profile.syncWindowSeconds + profile.submitBurstSeconds;
+  const totalDurationSeconds = Math.max(
+    5,
+    Math.min(900, Math.floor(overrides?.durationSeconds ?? profileTotalSeconds))
+  );
+  const rampUpSeconds = Math.max(1, Math.floor(totalDurationSeconds * 0.15));
+  const rampDownSeconds = Math.max(1, Math.floor(totalDurationSeconds * 0.15));
+  const steadyStateSeconds = Math.max(1, totalDurationSeconds - rampUpSeconds - rampDownSeconds);
+  const perRequestTimeoutMs = Math.max(
+    1000,
+    Math.min(60_000, Math.floor(overrides?.perRequestTimeoutMs ?? 10_000))
+  );
+  return {
+    profileId,
+    rampUpSeconds,
+    steadyStateSeconds,
+    rampDownSeconds,
+    totalDurationSeconds,
+    perRequestTimeoutMs,
+    maxRunTimeoutMs: (totalDurationSeconds + 60) * 1000,
+  };
 }

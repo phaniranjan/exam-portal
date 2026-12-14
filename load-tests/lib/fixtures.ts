@@ -49,11 +49,20 @@ export interface SyntheticRunManifest {
   readonly paperId: string;
   readonly passageIds: readonly string[];
   readonly questionIds: readonly string[];
+  readonly questionVersionIds?: readonly string[];
+  readonly answerKeyIds?: readonly string[];
   readonly subjectId: string;
   readonly sectionId: string;
+  readonly includeQuestionBank?: boolean;
 }
 
 const SYNTHETIC_DEFAULT_PIN = '482915';
+
+/**
+ * Verifiable Argon2id PHC hash matching `src/infrastructure/auth/pinHasher.ts` for `SYNTHETIC_DEFAULT_PIN`.
+ */
+export const DEFAULT_SYNTHETIC_PIN_ARGON2ID_HASH =
+  '$argon2id$v=19$m=19456,t=2,p=1$3tddpP1a97GqPa5FnHbQ7g$OZ2V40evO7bylEWBR5s7SP49KUUB2NVXJHVjqLEyaa4';
 
 function normalizeRunId(rawRunPrefix: string): string {
   const clean = rawRunPrefix.replace(/[^a-z0-9_]/gi, '').toLowerCase();
@@ -249,10 +258,12 @@ export function buildSyntheticSeedSql(input: {
   readonly cohort: readonly SyntheticStudentRecord[];
   readonly paperFixture: SyntheticPaperFixture;
   readonly precomputedArgon2PinHash?: string;
+  readonly includeQuestionBank?: boolean;
 }): { readonly seedSql: string; readonly manifest: SyntheticRunManifest } {
   const runId = normalizeRunId(input.runId);
   const expectedPrefix = computeRunNamespacePrefix(runId);
   const { cohort, paperFixture } = input;
+  const includeQuestionBank = Boolean(input.includeQuestionBank);
 
   if (cohort.length === 0) {
     throw new Error('Cannot seed an empty synthetic student cohort.');
@@ -268,8 +279,7 @@ export function buildSyntheticSeedSql(input: {
     }
   }
 
-  const pinHashPlaceholder =
-    input.precomputedArgon2PinHash ?? '$argon2id$v=19$m=19456,t=2,p=1$SYNTHETIC_LOAD_HASH_PLACEHOLDER';
+  const pinHash = input.precomputedArgon2PinHash ?? DEFAULT_SYNTHETIC_PIN_ARGON2ID_HASH;
 
   const profileRows: string[] = [];
   const roleRows: string[] = [];
@@ -297,9 +307,16 @@ export function buildSyntheticSeedSql(input: {
       `(${sqlLiteral(s.studentId)}, ${sqlLiteral(s.guardianId)}, 'dpdp-load-v1', 'statutory_dpdp_verified', 'statutory_dpdp_verified', 'granted', now())`
     );
     credRows.push(
-      `(${sqlLiteral(s.studentId)}, ${sqlLiteral(s.username)}, ${sqlLiteral(pinHashPlaceholder)}, now(), false, 0)`
+      `(${sqlLiteral(s.studentId)}, ${sqlLiteral(s.username)}, ${sqlLiteral(pinHash)}, now(), false, 0)`
     );
   }
+
+  const questionVersionIds = paperFixture.questions.map((_, i) =>
+    deterministicRunUuid(expectedPrefix, '9100', i + 1)
+  );
+  const answerKeyIds = paperFixture.questions.map((_, i) =>
+    deterministicRunUuid(expectedPrefix, '9200', i + 1)
+  );
 
   const manifest: SyntheticRunManifest = {
     runId,
@@ -313,17 +330,52 @@ export function buildSyntheticSeedSql(input: {
     paperId: paperFixture.paperId,
     passageIds: [paperFixture.passageId],
     questionIds: paperFixture.questions.map((q) => q.id),
+    questionVersionIds,
+    answerKeyIds,
     subjectId: paperFixture.subjectId,
     sectionId: paperFixture.sectionId,
+    includeQuestionBank,
   };
 
   const allProfileIdsSql = sqlUuidList([...manifest.studentIds, ...manifest.guardianIds]);
   const studentIdSql = sqlUuidList(manifest.studentIds);
   const usernameListSql = manifest.usernames.map((u) => sqlLiteral(u)).join(', ');
 
+  const questionBankStatements: string[] = [];
+  if (includeQuestionBank) {
+    const passageSql = `INSERT INTO public.passages (id, paper_id, title, content) VALUES (${sqlLiteral(paperFixture.passageId)}, ${sqlLiteral(paperFixture.paperId)}, 'Synthetic Load Reading Passage', 'Deterministic passage used strictly for CBT payload sizing and render timing tests.');`;
+
+    const questionRows = paperFixture.questions.map(
+      (q, idx) =>
+        `(${sqlLiteral(q.id)}, ${sqlLiteral(paperFixture.paperId)}, ${idx === paperFixture.questions.length - 1 ? sqlLiteral(paperFixture.passageId) : 'NULL'}, ${sqlLiteral(q.section)}, ${q.questionNumber}, ${sqlLiteral(q.questionText)}, NULL, ${sqlLiteral(JSON.stringify(q.options))}::jsonb, 'A', ${q.marks}, ${q.negativeMarks}, 'Synthetic answer explanation.')`
+    );
+
+    const versionRows = paperFixture.questions.map((q, idx) =>
+      `(${sqlLiteral(questionVersionIds[idx]!)}, ${sqlLiteral(q.id)}, 1, ${sqlLiteral(paperFixture.examId)}, ${paperFixture.targetClass}, ${sqlLiteral(paperFixture.subjectId)}, ${sqlLiteral(paperFixture.sectionId)}, ${sqlLiteral(q.section)}, 'Arithmetic', 'medium', 'single_choice', 'SEED_IMPORT', 'published', ${idx === paperFixture.questions.length - 1 ? sqlLiteral(paperFixture.passageId) : 'NULL'}, ${sqlLiteral(q.questionText)}, ${sqlLiteral(JSON.stringify(q.options))}::jsonb, NULL, 2025, NULL, NULL, NULL, NULL, now(), now())`
+    );
+
+    const answerKeyRows = paperFixture.questions.map(
+      (q, idx) =>
+        `(${sqlLiteral(answerKeyIds[idx]!)}, ${sqlLiteral(q.id)}, ${sqlLiteral(questionVersionIds[idx]!)}, 1, true, 'A', ${q.marks}, ${q.negativeMarks}, 'Synthetic explanation', now())`
+    );
+
+    const paperQuestionRows = paperFixture.questions.map(
+      (q, idx) =>
+        `(${sqlLiteral(paperFixture.paperId)}, ${sqlLiteral(q.id)}, ${sqlLiteral(questionVersionIds[idx]!)}, ${q.questionNumber}, ${sqlLiteral(paperFixture.sectionId)}, ${sqlLiteral(q.section)}, ${sqlLiteral(paperFixture.subjectId)}, 'Arithmetic', 'medium', ${q.marks}, ${q.negativeMarks})`
+    );
+
+    questionBankStatements.push(
+      passageSql,
+      `INSERT INTO public.questions (id, paper_id, passage_id, section, question_number, question_text, diagram_url, options, correct_option, marks, negative_marks, explanation) VALUES\n  ${questionRows.join(',\n  ')};`,
+      `INSERT INTO public.question_versions (id, question_id, version_number, exam_id, target_class, subject_id, section_id, section_name, topic_label, difficulty, question_type, origin_source, lifecycle_status, passage_id, question_text, options, diagram_url, origin_year, prepared_by, reviewed_by, approved_by, published_by, approved_at, published_at) VALUES\n  ${versionRows.join(',\n  ')};`,
+      `INSERT INTO public.question_answer_keys (id, question_id, question_version_id, revision_number, is_current, correct_option, marks, negative_marks, explanation, approved_at) VALUES\n  ${answerKeyRows.join(',\n  ')};`,
+      `INSERT INTO public.test_paper_questions (paper_id, question_id, question_version_id, question_number, section_id, section_name, subject_id, topic_label, difficulty, marks, negative_marks) VALUES\n  ${paperQuestionRows.join(',\n  ')};`
+    );
+  }
+
   const seedSql = [
     'BEGIN;',
-    `-- Synthetic Phase 5.1 Load-Test Run Seed (runId=${runId}, namespace=${expectedPrefix})`,
+    `-- Synthetic Phase 5.2 Load-Test Run Seed (runId=${runId}, namespace=${expectedPrefix})`,
     "SET LOCAL lock_timeout = '5s';",
     `SELECT pg_advisory_xact_lock(hashtext('ep-load-run-seed'), hashtext(${sqlLiteral(runId)}));`,
     'DO $$',
@@ -354,7 +406,10 @@ export function buildSyntheticSeedSql(input: {
     '  END IF;',
     'END $$;',
     `INSERT INTO public.exams (id, slug, name, target_classes) VALUES (${sqlLiteral(paperFixture.examId)}, ${sqlLiteral(paperFixture.examSlug)}, ${sqlLiteral(`${paperFixture.baseExamSlug.toUpperCase()} Load (${runId})`)}, ARRAY[6,9]);`,
+    `INSERT INTO public.subjects (id, exam_id, target_class, slug, name, display_order, is_active) VALUES (${sqlLiteral(paperFixture.subjectId)}, ${sqlLiteral(paperFixture.examId)}, ${paperFixture.targetClass}, 'mathematics', 'Mathematics', 1, true);`,
+    `INSERT INTO public.exam_sections (id, exam_id, target_class, subject_id, slug, name, display_order, default_question_count, default_marks_per_question, is_active) VALUES (${sqlLiteral(paperFixture.sectionId)}, ${sqlLiteral(paperFixture.examId)}, ${paperFixture.targetClass}, ${sqlLiteral(paperFixture.subjectId)}, 'mathematics', 'Mathematics', 1, ${paperFixture.questions.length}, ${paperFixture.targetClass === 6 ? 3 : 4}, true);`,
     `INSERT INTO public.test_papers (id, exam_id, title, year, target_class, duration_minutes, total_marks, sections, is_published, is_student_visible, paper_origin) VALUES (${sqlLiteral(paperFixture.paperId)}, ${sqlLiteral(paperFixture.examId)}, ${sqlLiteral(paperFixture.publicPaperBundle.paper.title)}, 2025, ${paperFixture.targetClass}, ${paperFixture.durationMinutes}, ${paperFixture.publicPaperBundle.paper.total_marks}, ARRAY['Mathematics','Intelligence'], true, true, 'CURATED_CUSTOM');`,
+    ...questionBankStatements,
     `INSERT INTO public.profiles (id, account_type, auth_provider, external_subject_id, display_name, target_class, account_status) VALUES\n  ${profileRows.join(',\n  ')};`,
     `INSERT INTO public.user_roles (user_id, role) VALUES\n  ${roleRows.join(',\n  ')};`,
     `INSERT INTO public.guardian_student_links (guardian_user_id, student_user_id, relationship_label, status) VALUES\n  ${linkRows.join(',\n  ')};`,
@@ -446,11 +501,7 @@ export function buildSyntheticCleanupSql(manifest: SyntheticRunManifest): string
     '  END IF;',
     'END $$;',
     `DELETE FROM public.auth_sessions WHERE user_id IN (${studentIdSql});`,
-    `DELETE FROM public.attempt_evaluation_items WHERE evaluation_id IN (SELECT id FROM public.attempt_evaluations WHERE attempt_id IN (SELECT id FROM public.user_attempts WHERE user_id IN (${studentIdSql})));`,
-    `DELETE FROM public.attempt_evaluations WHERE attempt_id IN (SELECT id FROM public.user_attempts WHERE user_id IN (${studentIdSql}));`,
-    `DELETE FROM public.user_attempts WHERE user_id IN (${studentIdSql});`,
-    `DELETE FROM public.student_practice_session_items WHERE session_id IN (SELECT id FROM public.student_practice_sessions WHERE user_id IN (${studentIdSql}));`,
-    `DELETE FROM public.student_practice_sessions WHERE user_id IN (${studentIdSql});`,
+    `DELETE FROM public.user_attempts WHERE user_id IN (${studentIdSql}) AND status = 'IN_PROGRESS';`,
     `DELETE FROM public.student_credentials WHERE student_user_id IN (${studentIdSql}) AND username LIKE ${sqlLiteral(userPrefixPattern)};`,
     `DELETE FROM public.consent_records WHERE student_user_id IN (${studentIdSql});`,
     `DELETE FROM public.guardian_student_links WHERE student_user_id IN (${studentIdSql});`,
@@ -459,9 +510,88 @@ export function buildSyntheticCleanupSql(manifest: SyntheticRunManifest): string
     guardianIdSql ? `DELETE FROM public.user_roles WHERE user_id IN (${guardianIdSql});` : '-- no guardian roles',
     guardianIdSql ? `DELETE FROM public.profiles WHERE id IN (${guardianIdSql});` : '-- no guardians',
     `DELETE FROM public.test_papers WHERE id = ${sqlLiteral(manifest.paperId)}::uuid AND exam_id = ${sqlLiteral(manifest.examId)}::uuid;`,
+    `DELETE FROM public.exam_sections WHERE id = ${sqlLiteral(manifest.sectionId)}::uuid AND exam_id = ${sqlLiteral(manifest.examId)}::uuid;`,
+    `DELETE FROM public.subjects WHERE id = ${sqlLiteral(manifest.subjectId)}::uuid AND exam_id = ${sqlLiteral(manifest.examId)}::uuid;`,
     `DELETE FROM public.exams WHERE id = ${sqlLiteral(manifest.examId)}::uuid AND slug = ${sqlLiteral(manifest.examSlug)};`,
     'COMMIT;',
   ].join('\n');
+}
+
+export interface SyntheticCleanupVerificationCounts {
+  readonly remaining_credentials: number;
+  readonly remaining_auth_sessions: number;
+  readonly remaining_profiles: number;
+  readonly remaining_exams: number;
+  readonly remaining_subjects: number;
+  readonly remaining_test_papers: number;
+  readonly immutable_attempt_evaluations: number;
+  readonly immutable_practice_sessions: number;
+  readonly immutable_question_versions: number;
+}
+
+export interface SyntheticCleanupVerificationResult {
+  readonly verifiedClean: boolean;
+  readonly mutableResidualCount: number;
+  readonly immutableResidualCount: number;
+  readonly requiresEphemeralDbReset: boolean;
+  readonly details: readonly string[];
+}
+
+export function buildSyntheticCleanupVerificationSql(manifest: SyntheticRunManifest): string {
+  const studentIdSql = sqlUuidList(manifest.studentIds);
+  const allProfileIdsSql = sqlUuidList([...manifest.studentIds, ...manifest.guardianIds]);
+  const questionIdSql =
+    manifest.questionIds.length > 0 ? sqlUuidList(manifest.questionIds) : 'NULL::uuid';
+
+  return [
+    `-- Post-cleanup verification query for runId=${manifest.runId} (namespace=${manifest.namespacePrefix})`,
+    'SELECT',
+    `  (SELECT COUNT(*)::int FROM public.student_credentials WHERE student_user_id IN (${studentIdSql}) OR username LIKE ${sqlLiteral(`${manifest.usernamePrefix}%`)}) AS remaining_credentials,`,
+    `  (SELECT COUNT(*)::int FROM public.auth_sessions WHERE user_id IN (${studentIdSql})) AS remaining_auth_sessions,`,
+    `  (SELECT COUNT(*)::int FROM public.profiles WHERE id IN (${allProfileIdsSql})) AS remaining_profiles,`,
+    `  (SELECT COUNT(*)::int FROM public.exams WHERE id = ${sqlLiteral(manifest.examId)}::uuid OR slug = ${sqlLiteral(manifest.examSlug)}) AS remaining_exams,`,
+    `  (SELECT COUNT(*)::int FROM public.subjects WHERE id = ${sqlLiteral(manifest.subjectId)}::uuid) AS remaining_subjects,`,
+    `  (SELECT COUNT(*)::int FROM public.test_papers WHERE id = ${sqlLiteral(manifest.paperId)}::uuid) AS remaining_test_papers,`,
+    `  (SELECT COUNT(*)::int FROM public.attempt_evaluations ae JOIN public.user_attempts ua ON ua.id = ae.attempt_id WHERE ua.user_id IN (${studentIdSql})) AS immutable_attempt_evaluations,`,
+    `  (SELECT COUNT(*)::int FROM public.student_practice_sessions WHERE user_id IN (${studentIdSql})) AS immutable_practice_sessions,`,
+    `  (SELECT COUNT(*)::int FROM public.question_versions WHERE question_id IN (${questionIdSql})) AS immutable_question_versions;`,
+  ].join('\n');
+}
+
+export function evaluateCleanupVerification(
+  counts: SyntheticCleanupVerificationCounts
+): SyntheticCleanupVerificationResult {
+  const mutableResidualCount =
+    counts.remaining_credentials +
+    counts.remaining_auth_sessions +
+    counts.remaining_profiles +
+    counts.remaining_exams +
+    counts.remaining_subjects +
+    counts.remaining_test_papers;
+  const immutableResidualCount =
+    counts.immutable_attempt_evaluations +
+    counts.immutable_practice_sessions +
+    counts.immutable_question_versions;
+
+  const details: string[] = [];
+  if (mutableResidualCount > 0) {
+    details.push(
+      `Mutable synthetic residuals remain (creds=${counts.remaining_credentials}, sessions=${counts.remaining_auth_sessions}, profiles=${counts.remaining_profiles}, exams=${counts.remaining_exams}, subjects=${counts.remaining_subjects}, papers=${counts.remaining_test_papers}).`
+    );
+  }
+  if (immutableResidualCount > 0) {
+    details.push(
+      `Immutable synthetic records remain (attempt_evaluations=${counts.immutable_attempt_evaluations}, practice_sessions=${counts.immutable_practice_sessions}, question_versions=${counts.immutable_question_versions}); ephemeral DB reset/restore required.`
+    );
+  }
+
+  return {
+    verifiedClean: mutableResidualCount === 0 && immutableResidualCount === 0,
+    mutableResidualCount,
+    immutableResidualCount,
+    requiresEphemeralDbReset: immutableResidualCount > 0,
+    details,
+  };
 }
 
 const SENSITIVE_KEY_PATTERN =

@@ -13,10 +13,13 @@ export interface StudentCbtFlowRequests {
   readonly mocks: HttpRequestSpec;
   readonly mockDetail: HttpRequestSpec;
   readonly startAttempt: HttpRequestSpec;
+  readonly makeResumeAttempt: (attemptId: string) => HttpRequestSpec;
+  readonly makeResultReview: (attemptId: string) => HttpRequestSpec;
 }
 
 export interface PracticeLifecycleRequests {
   readonly start: HttpRequestSpec;
+  readonly makeGetSession: (sessionId: string) => HttpRequestSpec;
   readonly makeSync: (input: {
     readonly sessionId: string;
     readonly sessionToken: string;
@@ -29,6 +32,7 @@ export interface PracticeLifecycleRequests {
     readonly idempotencyKey: string;
     readonly responses: Readonly<Record<string, string>>;
   }) => HttpRequestSpec;
+  readonly unifiedAnalytics: HttpRequestSpec;
 }
 
 function buildSameOriginMutationHeaders(
@@ -99,6 +103,21 @@ export function buildStudentCbtFlowRequests(input: {
         intent: 'start',
       },
     },
+    makeResumeAttempt: (attemptId: string) => ({
+      method: 'POST',
+      url: `${origin}/api/attempts`,
+      headers: mutationHeaders,
+      body: {
+        paperId: input.paperId,
+        intent: 'resume',
+        expectedAttemptId: attemptId,
+      },
+    }),
+    makeResultReview: (attemptId: string) => ({
+      method: 'GET',
+      url: `${origin}/api/student/results/${encodeURIComponent(attemptId)}`,
+      headers: { Accept: 'application/json' },
+    }),
   };
 }
 
@@ -125,6 +144,11 @@ export function buildPracticeLifecycleRequests(input: {
         intent: 'start',
       },
     },
+    makeGetSession: (sessionId: string) => ({
+      method: 'GET',
+      url: `${origin}/api/student/practice-sessions/${encodeURIComponent(sessionId)}`,
+      headers: { Accept: 'application/json' },
+    }),
     makeSync: ({ sessionId, sessionToken, expectedSyncVersion, responses }) => ({
       method: 'PATCH',
       url: `${origin}/api/student/practice-sessions/${encodeURIComponent(sessionId)}/sync`,
@@ -148,6 +172,11 @@ export function buildPracticeLifecycleRequests(input: {
         responses: { ...responses },
       },
     }),
+    unifiedAnalytics: {
+      method: 'GET',
+      url: `${origin}/api/student/analytics/unified?targetClass=${input.targetClass}`,
+      headers: { Accept: 'application/json' },
+    },
   };
 }
 

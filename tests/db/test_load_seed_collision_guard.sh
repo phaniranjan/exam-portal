@@ -51,9 +51,10 @@ const [fixturesPath, outDir] = process.argv.slice(2);
 const fixtures = require(fixturesPath);
 
 for (const cfg of [
-  { key: 'guard', runPrefix: 'pg16guard', count: 3 },
-  { key: 'other', runPrefix: 'pg16other', count: 2 },
-  { key: 'conc', runPrefix: 'pg16conc', count: 2 },
+  { key: 'guard', runPrefix: 'pg16guard', count: 3, includeQuestionBank: false },
+  { key: 'other', runPrefix: 'pg16other', count: 2, includeQuestionBank: false },
+  { key: 'conc', runPrefix: 'pg16conc', count: 2, includeQuestionBank: false },
+  { key: 'bank', runPrefix: 'pg16bank', count: 2, includeQuestionBank: true },
 ]) {
   const cohort = fixtures.buildSyntheticStudentCohort({
     count: cfg.count,
@@ -70,11 +71,14 @@ for (const cfg of [
     runId: cfg.runPrefix,
     cohort,
     paperFixture,
+    includeQuestionBank: cfg.includeQuestionBank,
   });
   const cleanupSql = fixtures.buildSyntheticCleanupSql(manifest);
+  const verifySql = fixtures.buildSyntheticCleanupVerificationSql(manifest);
 
   fs.writeFileSync(path.join(outDir, `seed_${cfg.key}.sql`), seedSql, 'utf8');
   fs.writeFileSync(path.join(outDir, `cleanup_${cfg.key}.sql`), cleanupSql, 'utf8');
+  fs.writeFileSync(path.join(outDir, `verify_${cfg.key}.sql`), verifySql, 'utf8');
   fs.writeFileSync(path.join(outDir, `manifest_${cfg.key}.json`), JSON.stringify(manifest), 'utf8');
 }
 NODE
@@ -214,4 +218,23 @@ if [ "$remaining_after_all" != "0" ]; then
   exit 1
 fi
 
-echo "PASS: Generated load seed collision guard, advisory serialization, and manifest teardown verified on $PGDATABASE"
+# 8. Post-cleanup verification query must confirm zero residual mutable/immutable rows for guard/conc/other
+for key in guard conc other; do
+  verify_row="$(psql_cmd -tAc "SELECT row_to_json(v) FROM ($(cat "$TMP_DIR/verify_${key}.sql" | grep -v '^--' | tr -d ';')) v;")"
+  node -e "const r=JSON.parse(process.argv[1]); const sum=Object.values(r).reduce((a,b)=>a+Number(b),0); if(sum!==0){ console.error('Cleanup verification residual for', process.argv[2], r); process.exit(1); }" "$verify_row" "$key"
+done
+
+# 9. Verify full exam-bank seed (subjects, exam_sections, passages, questions, question_versions, question_answer_keys, test_paper_questions) inside an isolated rollback transaction
+BANK_EXAM_ID="$(read_manifest_field "$TMP_DIR/manifest_bank.json" "m.examId")"
+{
+  echo "BEGIN;"
+  grep -v -E '^(BEGIN|COMMIT);$' "$TMP_DIR/seed_bank.sql"
+  echo "SET CONSTRAINTS ALL IMMEDIATE;"
+  echo "DO \$\$ DECLARE qv_cnt INT; ak_cnt INT; tpq_cnt INT; BEGIN SELECT COUNT(*) INTO qv_cnt FROM public.question_versions WHERE exam_id = '$BANK_EXAM_ID'::uuid; SELECT COUNT(*) INTO ak_cnt FROM public.question_answer_keys k JOIN public.question_versions qv ON qv.id = k.question_version_id WHERE qv.exam_id = '$BANK_EXAM_ID'::uuid AND k.is_current = true; SELECT COUNT(*) INTO tpq_cnt FROM public.test_paper_questions tpq JOIN public.test_papers tp ON tp.id = tpq.paper_id WHERE tp.exam_id = '$BANK_EXAM_ID'::uuid; IF qv_cnt <> 5 OR ak_cnt <> 5 OR tpq_cnt <> 5 THEN RAISE EXCEPTION 'Expected full question bank seed counts (5,5,5), got (%,%,%)', qv_cnt, ak_cnt, tpq_cnt; END IF; END \$\$;"
+  echo "ROLLBACK;"
+} | psql_cmd >/dev/null
+
+# 10. Execute PostgreSQL 16 telemetry probes end-to-end
+psql_cmd -f load-tests/sql/pg_telemetry_probes.sql >/dev/null
+
+echo "PASS: Generated load seed collision guard, advisory serialization, full bank constraints, PG telemetry probes, and manifest teardown verified on $PGDATABASE"

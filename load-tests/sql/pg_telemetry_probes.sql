@@ -119,3 +119,34 @@ FROM (
   GROUP BY attempt_id
   HAVING COUNT(*) > 1
 ) dup_rev1;
+
+-- 7. Phase 5.2 Long-Running Query Threshold (>2s), Practice Integrity & Session Footprint
+SELECT
+  pid,
+  state,
+  wait_event_type,
+  wait_event,
+  ROUND(EXTRACT(EPOCH FROM (clock_timestamp() - query_start))::NUMERIC, 3) AS query_seconds
+FROM pg_stat_activity
+WHERE datname = current_database()
+  AND state <> 'idle'
+  AND query_start IS NOT NULL
+  AND (clock_timestamp() - query_start) > interval '2 seconds'
+ORDER BY query_seconds DESC;
+
+SELECT
+  COUNT(*)::INT AS duplicate_active_practice_sessions
+FROM (
+  SELECT user_id, exam_id, target_class, subject_id
+  FROM public.student_practice_sessions
+  WHERE status IN ('IN_PROGRESS', 'SUBMITTED')
+  GROUP BY user_id, exam_id, target_class, subject_id
+  HAVING COUNT(*) > 1
+) dup_practice;
+
+SELECT
+  COUNT(*)::INT AS active_student_auth_sessions
+FROM public.auth_sessions
+WHERE session_kind = 'student'
+  AND revoked_at IS NULL
+  AND expires_at > clock_timestamp();

@@ -440,3 +440,235 @@ describe('Phase 5.1 Sync Durability Telemetry, k6 Hardening & Workflow Contracts
     expect(workflowYml).toContain('network_mode');
   });
 });
+
+describe('Phase 5.2 Live Staging Readiness, Schema Seed, Scenarios & Reporting Contracts (TDD)', () => {
+  it('validates safe runId slugs, enforces fail-closed BLOCKED status for unapproved staging targets, and builds stage schedules', async () => {
+    const profiles = await import('@/load-tests/lib/profiles');
+
+    expect(profiles.validateLoadRunId('p52_smoke_01')).toBe('p52_smoke_01');
+    expect(() => profiles.validateLoadRunId('')).toThrow(/runId/i);
+    expect(() => profiles.validateLoadRunId('UPPER_RUN')).toThrow(/runId/i);
+    expect(() => profiles.validateLoadRunId('bad__run')).toThrow(/runId/i);
+    expect(() => profiles.validateLoadRunId('this_run_id_is_way_too_long_1234')).toThrow(/runId/i);
+
+    const allowlist = JSON.parse(
+      readFileSync(path.join(repoRoot, 'load-tests/config/approved-targets.json'), 'utf8')
+    ) as { approvedStagingTargets: unknown[] };
+    expect(allowlist.approvedStagingTargets).toEqual([]);
+
+    const blockedStaging = profiles.evaluateStagingExecutionReadiness({
+      targetEnv: 'staging',
+      targetUrl: 'https://staging.exam-portal.invalid',
+      allowStagingRun: true,
+    });
+    expect(blockedStaging.ready).toBe(false);
+    expect(blockedStaging.status).toBe('BLOCKED');
+    expect(blockedStaging.blockers).toEqual(
+      expect.arrayContaining(['OD-TEST-02', 'OD-ARCH-01', 'OD-TEST-01'])
+    );
+
+    const localReady = profiles.evaluateStagingExecutionReadiness({
+      targetEnv: 'local',
+      targetUrl: 'http://127.0.0.1:3100',
+      allowStagingRun: false,
+    });
+    expect(localReady.ready).toBe(true);
+    expect(localReady.status).toBe('READY');
+
+    const schedule = profiles.buildLoadStageSchedule('baseline_100', {
+      durationSeconds: 120,
+    });
+    expect(schedule.rampUpSeconds).toBeGreaterThan(0);
+    expect(schedule.steadyStateSeconds).toBeGreaterThan(0);
+    expect(schedule.rampDownSeconds).toBeGreaterThan(0);
+    expect(schedule.rampUpSeconds + schedule.steadyStateSeconds + schedule.rampDownSeconds).toBe(
+      120
+    );
+    expect(schedule.perRequestTimeoutMs).toBeGreaterThanOrEqual(5000);
+  });
+
+  it('seeds complete exam bank with verifiable Argon2id PIN hash and evaluates post-cleanup verification fail-closed', async () => {
+    const fixtures = await import('@/load-tests/lib/fixtures');
+    const { verify } = await import('@node-rs/argon2');
+
+    const pinValid = await verify(
+      fixtures.DEFAULT_SYNTHETIC_PIN_ARGON2ID_HASH,
+      fixtures.getSyntheticDefaultPin(),
+      { algorithm: 2, memoryCost: 19456, timeCost: 2, parallelism: 1, outputLen: 32 }
+    );
+    expect(pinValid).toBe(true);
+
+    const cohort = fixtures.buildSyntheticStudentCohort({
+      count: 3,
+      runPrefix: 'p52full',
+      targetClass: 6,
+    });
+    const paper = fixtures.buildSyntheticPaperFixture({
+      examSlug: 'aissee',
+      targetClass: 6,
+      questionCount: 5,
+      runPrefix: 'p52full',
+    });
+
+    const fullSeed = fixtures.buildSyntheticSeedSql({
+      runId: 'p52full',
+      cohort,
+      paperFixture: paper,
+      includeQuestionBank: true,
+    });
+    expect(fullSeed.manifest.subjectId).toBe(paper.subjectId);
+    expect(fullSeed.manifest.sectionId).toBeDefined();
+    expect(fullSeed.manifest.questionIds).toHaveLength(5);
+    expect(fullSeed.manifest.questionVersionIds).toHaveLength(5);
+    expect(fullSeed.seedSql).toContain('public.subjects');
+    expect(fullSeed.seedSql).toContain('public.exam_sections');
+    expect(fullSeed.seedSql).toContain('public.questions');
+    expect(fullSeed.seedSql).toContain('public.question_versions');
+    expect(fullSeed.seedSql).toContain('public.question_answer_keys');
+    expect(fullSeed.seedSql).toContain('public.test_paper_questions');
+
+    const verifySql = fixtures.buildSyntheticCleanupVerificationSql(fullSeed.manifest);
+    expect(verifySql).toContain('remaining_credentials');
+    expect(verifySql).toContain('remaining_auth_sessions');
+    expect(verifySql).toContain('remaining_profiles');
+    expect(verifySql).toContain('immutable_attempt_evaluations');
+    expect(verifySql).toContain('immutable_practice_sessions');
+
+    expect(
+      fixtures.evaluateCleanupVerification({
+        remaining_credentials: 0,
+        remaining_auth_sessions: 0,
+        remaining_profiles: 0,
+        remaining_exams: 0,
+        remaining_subjects: 0,
+        remaining_test_papers: 0,
+        immutable_attempt_evaluations: 0,
+        immutable_practice_sessions: 0,
+        immutable_question_versions: 0,
+      }).verifiedClean
+    ).toBe(true);
+
+    const leaked = fixtures.evaluateCleanupVerification({
+      remaining_credentials: 2,
+      remaining_auth_sessions: 0,
+      remaining_profiles: 2,
+      remaining_exams: 0,
+      remaining_subjects: 0,
+      remaining_test_papers: 0,
+      immutable_attempt_evaluations: 1,
+      immutable_practice_sessions: 0,
+      immutable_question_versions: 0,
+    });
+    expect(leaked.verifiedClean).toBe(false);
+    expect(leaked.mutableResidualCount).toBe(4);
+    expect(leaked.immutableResidualCount).toBe(1);
+    expect(leaked.requiresEphemeralDbReset).toBe(true);
+  });
+
+  it('builds complete Scenario B-E API requests and formats BLOCKED/HTTP/PG telemetry reports', async () => {
+    const scenarios = await import('@/load-tests/lib/scenarios');
+    const telemetry = await import('@/load-tests/lib/telemetry');
+
+    const cbtReqs = scenarios.buildStudentCbtFlowRequests({
+      targetOrigin: 'http://127.0.0.1:3100',
+      paperId: 'd5000001-0000-4000-a000-000000000001',
+      examSlug: 'aissee',
+      targetClass: 6,
+      username: 'load_s_p52_0001',
+      pin: '482915',
+    });
+    expect(cbtReqs.makeResumeAttempt('att-1').url).toBe('http://127.0.0.1:3100/api/attempts');
+    expect(cbtReqs.makeResumeAttempt('att-1').body).toEqual({
+      paperId: 'd5000001-0000-4000-a000-000000000001',
+      intent: 'resume',
+      expectedAttemptId: 'att-1',
+    });
+    expect(cbtReqs.makeResultReview('att-1').url).toBe(
+      'http://127.0.0.1:3100/api/student/results/att-1'
+    );
+
+    const pReqs = scenarios.buildPracticeLifecycleRequests({
+      targetOrigin: 'http://127.0.0.1:3100',
+      examSlug: 'aissee',
+      subjectId: 'd5000001-0000-4000-b000-000000000001',
+      targetClass: 6,
+      questionCount: 5,
+    });
+    expect(pReqs.makeGetSession('sess-1').url).toBe(
+      'http://127.0.0.1:3100/api/student/practice-sessions/sess-1'
+    );
+    expect(pReqs.unifiedAnalytics.url).toBe(
+      'http://127.0.0.1:3100/api/student/analytics/unified?targetClass=6'
+    );
+
+    const blockedReport = telemetry.evaluateSloCompliance({
+      profileId: 'mvp_acceptance_500',
+      targetEnv: 'staging',
+      executed: false,
+      blockedReason: 'Staging target unapproved (OD-TEST-02)',
+      openDecisionBlockers: ['OD-ARCH-01', 'OD-TEST-01', 'OD-TEST-02'],
+      dashboardApiLatenciesMs: [],
+      firstQuestionLatenciesMs: [],
+      inTestNavigationLatenciesMs: [],
+      compressedQuestionPayloadBytes: null,
+      acknowledgedResponseLoss: 0,
+      duplicateEvaluations: 0,
+      httpStatusCounts: { status2xx: 0, status401: 0, status403: 0, status409: 0, status422: 0, status429: 0, status5xx: 0, statusOther: 0 },
+      requestsPerSecond: 0,
+      timeoutCount: 0,
+      authFailureCount: 0,
+      syncRetriesTotal: 0,
+    });
+    expect(blockedReport.overallStatus).toBe('BLOCKED');
+
+    const md = telemetry.formatLoadReportMarkdown({
+      report: blockedReport,
+      gitSha: 'deadbeef',
+      runner: 'live-staging-runner',
+      runId: 'p52_blk_01',
+      operator: 'ci-operator',
+      triggerSource: 'manual_dispatch',
+      openDecisionBlockers: ['OD-ARCH-01', 'OD-TEST-01', 'OD-TEST-02'],
+      pgTelemetrySummary: {
+        activeConnections: 4,
+        longRunningQueries: 0,
+        lockWaits: 0,
+        duplicateActiveAttempts: 0,
+        duplicateEvaluations: 0,
+        duplicateActivePracticeSessions: 0,
+      },
+    });
+    expect(md).toContain('BLOCKED');
+    expect(md).toContain('p52_blk_01');
+    expect(md).toContain('HTTP Status Breakdown');
+    expect(md).toContain('PostgreSQL Telemetry Summary');
+  });
+
+  it('includes Phase 5.2 scenario steps in k6 script, cleanup/practice probes in SQL, and cleanup gates in manual workflow', () => {
+    const k6Source = readFileSync(path.join(repoRoot, 'load-tests/k6/cbt-load-test.js'), 'utf8');
+    expect(k6Source).toContain('/api/student/mocks/');
+    expect(k6Source).toContain("intent: 'resume'");
+    expect(k6Source).toContain('marked_for_review');
+    expect(k6Source).toContain('/api/student/results/');
+    expect(k6Source).toContain('/api/student/practice-sessions/');
+    expect(k6Source).toContain('/api/student/analytics/unified');
+    expect(k6Source).toContain('pre_submit_no_answer_key_leak');
+
+    const sqlProbes = readFileSync(
+      path.join(repoRoot, 'load-tests/sql/pg_telemetry_probes.sql'),
+      'utf8'
+    );
+    expect(sqlProbes).toContain("interval '2 seconds'");
+    expect(sqlProbes).toContain('student_practice_sessions');
+    expect(sqlProbes).toContain('auth_sessions');
+
+    const workflowYml = readFileSync(
+      path.join(repoRoot, '.github/workflows/load-test-manual.yml'),
+      'utf8'
+    );
+    expect(workflowYml).toContain('run_id');
+    expect(workflowYml).toContain('pg_telemetry_probes.sql');
+    expect(workflowYml).toContain('if: always()');
+    expect(workflowYml).toContain('cleanup');
+  });
+});
