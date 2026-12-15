@@ -10,6 +10,7 @@
     "dev:status": "node scripts/local-dev.mjs status",
     "dev:logs": "node scripts/local-dev.mjs logs",
     "dev:reset": "node scripts/local-dev.mjs reset",
+    "test:local:integration": "node scripts/local-dev-integration-smoke.mjs",
     "build": "next build",
     "start": "next start",
     "lint": "eslint",

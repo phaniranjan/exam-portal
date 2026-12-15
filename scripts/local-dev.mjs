@@ -10,13 +10,16 @@ const stateRoot = path.join(repoRoot, '.local-dev');
 const pidDir = path.join(stateRoot, 'pids');
 const logDir = path.join(stateRoot, 'logs');
 const tmpDir = path.join(stateRoot, 'tmp');
+const stateFile = path.join(stateRoot, 'state.json');
 const composeFile = path.join(repoRoot, 'infra', 'local', 'docker-compose.local.yml');
+const seedBaselineFile = path.join(repoRoot, 'infra', 'local', 'seed-baseline.sql');
 
 const jiti = createJiti(import.meta.url, { alias: { '@': repoRoot } });
 const {
   buildLocalDevEnvTemplate,
   loadMergedLocalEnv,
   redactLocalSecrets,
+  resolvePythonVenvPaths,
   validateLocalEnvironment,
 } = jiti(path.resolve(repoRoot, 'src/infrastructure/localDev/localEnv.ts'));
 const {
@@ -110,7 +113,7 @@ function createRealRuntimeDeps(mergedEnv) {
       const errText = (res.stderr || res.stdout || '').trim();
       return {
         ok: false,
-        reason: `Docker daemon is not running or unreachable (${errText || 'unknown error'}). Start Docker Desktop (e.g., 'docker desktop start') and retry.`,
+        reason: `Docker daemon is not running or unreachable (${errText || 'unknown error'}). Start Docker Desktop (e.g., 'docker desktop start' on Windows/WSL) and retry.`,
       };
     },
     composeUpInfra: async () => {
@@ -133,15 +136,21 @@ function createRealRuntimeDeps(mergedEnv) {
         { env: childEnv, stdio: 'inherit' }
       );
     },
-    isPortInUse: async (port) => {
-      const open = await probeTcpPortOpen(port);
-      if (!open) return false;
-      const running = getManagedContainersRunning();
-      if (port === workerPort && running.has('ingestion-worker')) {
-        return false;
-      }
-      return true;
+    composeStopWorker: async () => {
+      execChecked(
+        'docker',
+        composeArgs(['stop', 'ingestion-worker'], true),
+        { env: childEnv, stdio: 'inherit' }
+      );
     },
+    isDockerInfraRunning: () => {
+      const running = getManagedContainersRunning();
+      return running.has('postgres') || running.has('supabase-gateway');
+    },
+    isDockerWorkerRunning: () => {
+      return getManagedContainersRunning().has('ingestion-worker');
+    },
+    isPortInUse: async (port) => probeTcpPortOpen(port),
     waitForDatabaseReady: async () => {
       for (let i = 0; i < 30; i++) {
         const res = spawnSync(
@@ -203,7 +212,7 @@ function createRealRuntimeDeps(mergedEnv) {
       }
     },
     seedBaselineIfEmpty: async () => {
-      const countRaw = execChecked(
+      const stateRow = execChecked(
         'docker',
         composeArgs([
           'exec',
@@ -217,14 +226,22 @@ function createRealRuntimeDeps(mergedEnv) {
           '-t',
           '-A',
           '-c',
-          'SELECT COUNT(*) FROM public.exams;',
+          "SELECT (SELECT COUNT(*) FROM public.exams)::text || ',' || (SELECT COUNT(*) FROM public.questions)::text || ',' || (SELECT COUNT(*) FROM public.question_answer_keys WHERE is_current = true)::text;",
         ]),
         { env: childEnv }
       ).trim();
-      if (Number(countRaw) > 0) {
+
+      const [examsCount, questionsCount, keysCount] = stateRow.split(',').map(Number);
+      if (examsCount > 0 && questionsCount > 0 && keysCount === 0) {
+        throw new Error(
+          'Database is in an inconsistent partial state (questions exist without current answer keys). Run `npm run dev:reset -- --yes` to restore a clean local database.'
+        );
+      }
+      if (examsCount > 0 && questionsCount > 0) {
         return { seeded: false };
       }
-      const seedSql = fs.readFileSync(path.join(repoRoot, 'supabase', 'seed.sql'), 'utf8');
+
+      const seedSql = fs.readFileSync(seedBaselineFile, 'utf8');
       execChecked(
         'docker',
         composeArgs(['exec', '-T', 'postgres', 'psql', '-U', 'postgres', '-d', pgDb, '-v', 'ON_ERROR_STOP=1']),
@@ -232,32 +249,82 @@ function createRealRuntimeDeps(mergedEnv) {
       );
       return { seeded: true };
     },
+    reloadPostgrestSchema: async () => {
+      execChecked(
+        'docker',
+        composeArgs([
+          'exec',
+          '-T',
+          'postgres',
+          'psql',
+          '-U',
+          'postgres',
+          '-d',
+          pgDb,
+          '-v',
+          'ON_ERROR_STOP=1',
+          '-c',
+          "NOTIFY pgrst, 'reload schema'; NOTIFY pgrst, 'reload config';",
+        ]),
+        { env: childEnv }
+      );
+      const headers = {
+        apikey: mergedEnv.NEXT_PUBLIC_SUPABASE_ANON_KEY || '',
+        Authorization: `Bearer ${mergedEnv.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''}`,
+      };
+      for (let i = 0; i < 15; i++) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${gatewayPort}/rest/v1/exams?select=id&limit=1`, { headers });
+          if (res.ok) return;
+        } catch {
+          // Retry briefly for PostgREST schema reload
+        }
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      throw new Error('PostgREST schema cache did not expose public.exams after migration.');
+    },
+    readSessionState: () => {
+      if (!fs.existsSync(stateFile)) return null;
+      try {
+        return JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      } catch {
+        return null;
+      }
+    },
+    writeSessionState: (state) => {
+      ensureDirs();
+      fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8');
+    },
+    clearSessionState: () => {
+      fs.rmSync(stateFile, { force: true });
+    },
     preparePythonVenv: async () => {
       const ingestionDir = path.join(repoRoot, 'ingestion');
       const venvDir = path.join(ingestionDir, '.venv');
-      const venvPython = path.join(venvDir, 'bin', 'python');
-      const venvPip = path.join(venvDir, 'bin', 'pip');
+      const { pythonBin, pipBin } = resolvePythonVenvPaths(venvDir, process.platform);
 
-      if (!fs.existsSync(venvPython)) {
-        execChecked('python3', ['-m', 'venv', venvDir], { cwd: ingestionDir, stdio: 'inherit' });
+      if (!fs.existsSync(pythonBin)) {
+        const pyExe = process.platform === 'win32' ? 'python' : 'python3';
+        execChecked(pyExe, ['-m', 'venv', venvDir], { cwd: ingestionDir, stdio: 'inherit' });
       }
 
       const verifyRes = spawnSync(
-        venvPython,
+        pythonBin,
         ['-c', 'import google.genai, pdf2image, PIL, pydantic, psycopg2, httpx, pytest'],
         { cwd: ingestionDir, encoding: 'utf8', stdio: 'pipe' }
       );
       if (verifyRes.status !== 0) {
-        execChecked(venvPip, ['install', '-r', 'requirements.txt'], {
+        execChecked(pipBin, ['install', '-r', 'requirements.txt'], {
           cwd: ingestionDir,
           stdio: 'inherit',
         });
       }
 
-      const popplerCheck = spawnSync('which', ['pdftoppm'], { stdio: 'pipe' });
-      const pdfInfoCheck = spawnSync('which', ['pdfinfo'], { stdio: 'pipe' });
+      const whichCmd = process.platform === 'win32' ? 'where' : 'which';
+      const popplerCheck = spawnSync(whichCmd, ['pdftoppm'], { stdio: 'pipe' });
+      const pdfInfoCheck = spawnSync(whichCmd, ['pdfinfo'], { stdio: 'pipe' });
       const hasHostPoppler = popplerCheck.status === 0 && pdfInfoCheck.status === 0;
-      return { pythonBin: venvPython, hasHostPoppler };
+      return { pythonBin, hasHostPoppler };
     },
     spawnManagedProcess: async (spec) => {
       const logFile = path.join(logDir, `${spec.name}.log`);
@@ -297,7 +364,6 @@ function createRealRuntimeDeps(mergedEnv) {
     },
     signalPid: (pid, signal) => {
       try {
-        // Kill process group on Unix so npm/next child processes terminate together cleanly.
         if (process.platform !== 'win32') {
           try {
             process.kill(-pid, signal);
@@ -346,9 +412,19 @@ function createRealRuntimeDeps(mergedEnv) {
     },
     readLogsTail: (service, lines = 25) => {
       const logFile = path.join(logDir, `${service}.log`);
-      if (!fs.existsSync(logFile)) return '';
-      const all = fs.readFileSync(logFile, 'utf8').split(/\r?\n/);
-      return all.slice(-lines).join('\n');
+      if (fs.existsSync(logFile)) {
+        const all = fs.readFileSync(logFile, 'utf8').split(/\r?\n/);
+        return all.slice(-lines).join('\n');
+      }
+      if (service === 'worker' && getManagedContainersRunning().has('ingestion-worker')) {
+        const res = spawnSync(
+          'docker',
+          composeArgs(['logs', '--tail', String(lines), 'ingestion-worker'], true),
+          { env: childEnv, encoding: 'utf8', stdio: 'pipe' }
+        );
+        return (res.stdout || res.stderr || '').trim();
+      }
+      return '';
     },
   };
 }

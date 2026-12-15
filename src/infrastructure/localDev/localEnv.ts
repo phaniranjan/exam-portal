@@ -290,6 +290,24 @@ function signHs256Jwt(payload: Record<string, unknown>, secret: string): string 
   return `${data}.${sig}`;
 }
 
+export function resolvePythonVenvPaths(
+  venvDir: string,
+  platform: NodeJS.Platform = process.platform
+): { readonly pythonBin: string; readonly pipBin: string } {
+  const sep = platform === 'win32' ? '\\' : '/';
+  const normalizedDir = venvDir.replace(/[\\/]+$/, '');
+  if (platform === 'win32') {
+    return {
+      pythonBin: `${normalizedDir}${sep}Scripts${sep}python.exe`,
+      pipBin: `${normalizedDir}${sep}Scripts${sep}pip.exe`,
+    };
+  }
+  return {
+    pythonBin: `${normalizedDir}${sep}bin${sep}python`,
+    pipBin: `${normalizedDir}${sep}bin${sep}pip`,
+  };
+}
+
 export function buildLocalDevEnvTemplate(options?: { geminiApiKey?: string }): string {
   const jwtSecret = crypto.randomBytes(32).toString('hex');
   const studentSessionSecret = crypto.randomBytes(32).toString('hex');

@@ -6,6 +6,23 @@ import {
 
 export type ManagedServiceName = 'worker' | 'web';
 
+export type StatusReasonCode =
+  | 'FULL_STACK_HEALTHY'
+  | 'HEALTHY_WORKER_SKIPPED'
+  | 'DOCKER_UNAVAILABLE'
+  | 'DATABASE_UNAVAILABLE'
+  | 'SUPABASE_UNAVAILABLE'
+  | 'WORKER_UNAVAILABLE'
+  | 'WEB_UNAVAILABLE'
+  | 'PARTIALLY_RUNNING'
+  | 'STOPPED';
+
+export interface LocalSessionState {
+  readonly skipWorker: boolean;
+  readonly workerMode: 'host' | 'docker' | 'skipped';
+  readonly updatedAt: string;
+}
+
 export interface ReadyProbeResult {
   readonly ok: boolean;
   readonly status?: number;
@@ -27,11 +44,18 @@ export interface LocalRuntimeDeps {
   readonly composeUpInfra: () => Promise<void>;
   readonly composeStop: (removeVolumes: boolean) => Promise<void>;
   readonly composeStartWorker: () => Promise<void>;
+  readonly composeStopWorker?: () => Promise<void>;
+  readonly isDockerInfraRunning?: () => boolean;
+  readonly isDockerWorkerRunning?: () => boolean;
   readonly isPortInUse: (port: number) => Promise<boolean>;
   readonly waitForDatabaseReady: () => Promise<{ ok: boolean; reason?: string }>;
   readonly waitForSupabaseGatewayReady: () => Promise<{ ok: boolean; reason?: string }>;
   readonly runMigrations: () => Promise<void>;
   readonly seedBaselineIfEmpty: () => Promise<{ seeded: boolean }>;
+  readonly reloadPostgrestSchema?: () => Promise<void>;
+  readonly readSessionState?: () => LocalSessionState | null;
+  readonly writeSessionState?: (state: LocalSessionState) => void;
+  readonly clearSessionState?: () => void;
   readonly preparePythonVenv: () => Promise<{ pythonBin: string; hasHostPoppler: boolean }>;
   readonly spawnManagedProcess: (spec: ManagedProcessSpec) => Promise<{ pid: number }>;
   readonly readManagedPid: (name: ManagedServiceName) => number | null;
@@ -53,6 +77,7 @@ export interface DevUpResult {
   readonly status: 'RUNNING';
   readonly startedProcesses: ManagedServiceName[];
   readonly reusedProcesses: ManagedServiceName[];
+  readonly reusedContainers: string[];
   readonly workerMode: 'host' | 'docker' | 'skipped';
   readonly seededBaseline: boolean;
   readonly urls: {
@@ -65,11 +90,18 @@ export interface DevUpResult {
 
 export interface DevStatusResult {
   readonly overall: 'HEALTHY' | 'DEGRADED' | 'STOPPED';
+  readonly reasonCode: StatusReasonCode;
   readonly services: {
     readonly docker: boolean;
     readonly postgres: boolean;
     readonly supabaseGateway: boolean;
-    readonly worker: { readonly running: boolean; readonly ready: boolean; readonly pid: number | null };
+    readonly worker: {
+      readonly running: boolean;
+      readonly ready: boolean;
+      readonly skipped: boolean;
+      readonly mode: 'host' | 'docker' | 'skipped' | 'unknown';
+      readonly pid: number | null;
+    };
     readonly web: { readonly running: boolean; readonly ready: boolean; readonly pid: number | null };
   };
 }
@@ -157,22 +189,40 @@ export async function runDevUp(
 
   const existingWorkerPid = getLiveManagedPid(deps, 'worker');
   const existingWebPid = getLiveManagedPid(deps, 'web');
+  const dockerInfraRunning = deps.isDockerInfraRunning?.() ?? false;
+  const dockerWorkerRunning = deps.isDockerWorkerRunning?.() ?? false;
 
   // Guard against unowned port conflicts before starting or modifying containers/processes.
+  if (!dockerInfraRunning) {
+    if (await deps.isPortInUse(validation.ports.postgres)) {
+      failSafely(
+        `Port conflict on ${validation.ports.postgres} (PostgreSQL). Stop the conflicting process or change LOCAL_PG_PORT.`,
+        deps.env
+      );
+    }
+    if (await deps.isPortInUse(validation.ports.supabaseGateway)) {
+      failSafely(
+        `Port conflict on ${validation.ports.supabaseGateway} (Supabase HTTP gateway). Stop the conflicting process or change LOCAL_SUPABASE_PORT.`,
+        deps.env
+      );
+    }
+  }
   if (existingWebPid === null && (await deps.isPortInUse(validation.ports.web))) {
     failSafely(
       `Port conflict on ${validation.ports.web} (Next.js web). Stop the process using port ${validation.ports.web} or change LOCAL_WEB_PORT.`,
       deps.env
     );
   }
-  if (!skipWorker && existingWorkerPid === null && (await deps.isPortInUse(validation.ports.worker))) {
-    const workerHealth = await deps.probeHttpReady('worker').catch(() => ({ ok: false }));
-    if (!workerHealth.ok) {
-      failSafely(
-        `Port conflict on ${validation.ports.worker} (ingestion worker). Stop the conflicting process or change INGESTION_HEALTH_PORT.`,
-        deps.env
-      );
-    }
+  if (
+    !skipWorker &&
+    existingWorkerPid === null &&
+    !dockerWorkerRunning &&
+    (await deps.isPortInUse(validation.ports.worker))
+  ) {
+    failSafely(
+      `Port conflict on ${validation.ports.worker} (ingestion worker). Stop the conflicting process or change INGESTION_HEALTH_PORT.`,
+      deps.env
+    );
   }
 
   await deps.composeUpInfra();
@@ -203,11 +253,25 @@ export async function runDevUp(
   }
 
   const seedResult = await deps.seedBaselineIfEmpty();
+  if (deps.reloadPostgrestSchema) {
+    await deps.reloadPostgrestSchema();
+  }
 
   const startedProcesses: ManagedServiceName[] = [];
   const reusedProcesses: ManagedServiceName[] = [];
+  const reusedContainers: string[] = [];
   const newlySpawned: Array<{ name: ManagedServiceName; pid: number }> = [];
+  let newlyStartedDockerWorker = false;
   const poll = options.waitForReady ?? waitForProbe;
+
+  async function rollbackNewlyStarted(): Promise<void> {
+    for (const item of [...newlySpawned].reverse()) {
+      await stopPidGracefully(deps, item.name, item.pid);
+    }
+    if (newlyStartedDockerWorker && deps.composeStopWorker) {
+      await deps.composeStopWorker().catch(() => {});
+    }
+  }
 
   let workerMode: 'host' | 'docker' | 'skipped' = 'skipped';
   if (!skipWorker) {
@@ -216,6 +280,21 @@ export async function runDevUp(
       options.workerRuntime ||
       ((deps.env.LOCAL_WORKER_RUNTIME as 'auto' | 'host' | 'docker' | undefined) ?? 'auto');
 
+    const useHostWorker =
+      requestedRuntime === 'host' || (requestedRuntime === 'auto' && venvInfo.hasHostPoppler);
+
+    if (useHostWorker && dockerWorkerRunning) {
+      failSafely(
+        `Port ${validation.ports.worker} mode conflict: worker-docker container is currently running. Stop it via 'npm run dev:down' before starting host worker mode.`,
+        deps.env
+      );
+    }
+    if (!useHostWorker && existingWorkerPid !== null) {
+      failSafely(
+        `Port ${validation.ports.worker} mode conflict: host worker process (PID ${existingWorkerPid}) is currently running. Stop it via 'npm run dev:down' before starting docker worker mode.`,
+        deps.env
+      );
+    }
     if (requestedRuntime === 'host' && !venvInfo.hasHostPoppler) {
       failSafely(
         'LOCAL_WORKER_RUNTIME=host requires poppler-utils (pdftoppm/pdfinfo) on PATH. Install poppler-utils or use auto/docker mode.',
@@ -223,7 +302,7 @@ export async function runDevUp(
       );
     }
 
-    if (existingWorkerPid !== null) {
+    if (useHostWorker && existingWorkerPid !== null) {
       const workerProbe = await poll(() => deps.probeHttpReady('worker'), 3, 100);
       if (workerProbe.ok) {
         reusedProcesses.push('worker');
@@ -233,10 +312,17 @@ export async function runDevUp(
       }
     }
 
-    if (!reusedProcesses.includes('worker')) {
-      const useHostWorker =
-        requestedRuntime === 'host' || (requestedRuntime === 'auto' && venvInfo.hasHostPoppler);
+    if (!useHostWorker && dockerWorkerRunning) {
+      const dockerProbe = await poll(() => deps.probeHttpReady('worker'), 3, 100);
+      if (dockerProbe.ok) {
+        reusedContainers.push('ingestion-worker');
+        workerMode = 'docker';
+      } else if (deps.composeStopWorker) {
+        await deps.composeStopWorker();
+      }
+    }
 
+    if (!reusedProcesses.includes('worker') && !reusedContainers.includes('ingestion-worker')) {
       if (useHostWorker) {
         workerMode = 'host';
         const spawned = await deps.spawnManagedProcess({
@@ -259,14 +345,13 @@ export async function runDevUp(
       } else {
         workerMode = 'docker';
         await deps.composeStartWorker();
+        newlyStartedDockerWorker = true;
       }
 
       const workerProbe = await poll(() => deps.probeHttpReady('worker'));
       if (!workerProbe.ok) {
-        for (const item of newlySpawned) {
-          await stopPidGracefully(deps, item.name, item.pid);
-        }
         const tail = deps.readLogsTail('worker', 25);
+        await rollbackNewlyStarted();
         failSafely(
           `Python ingestion worker failed readiness check: ${workerProbe.reason || `HTTP ${workerProbe.status}`}${tail ? `\n${tail}` : ''}`,
           deps.env
@@ -299,10 +384,8 @@ export async function runDevUp(
 
     const webProbe = await poll(() => deps.probeHttpReady('web'));
     if (!webProbe.ok) {
-      for (const item of newlySpawned.reverse()) {
-        await stopPidGracefully(deps, item.name, item.pid);
-      }
       const tail = deps.readLogsTail('web', 25);
+      await rollbackNewlyStarted();
       failSafely(
         `Next.js application failed /api/ready probe: ${webProbe.reason || `HTTP ${webProbe.status}`}${tail ? `\n${tail}` : ''}`,
         deps.env
@@ -310,10 +393,17 @@ export async function runDevUp(
     }
   }
 
+  deps.writeSessionState?.({
+    skipWorker,
+    workerMode,
+    updatedAt: new Date().toISOString(),
+  });
+
   return {
     status: 'RUNNING',
     startedProcesses,
     reusedProcesses,
+    reusedContainers,
     workerMode,
     seededBaseline: seedResult.seeded,
     urls: {
@@ -327,31 +417,71 @@ export async function runDevUp(
 
 export async function runDevStatus(deps: LocalRuntimeDeps): Promise<DevStatusResult> {
   const docker = (await deps.checkDockerAvailable()).ok;
+  const session = deps.readSessionState?.() ?? null;
   const postgres = docker ? (await deps.waitForDatabaseReady()).ok : false;
   const supabaseGateway = docker ? (await deps.waitForSupabaseGatewayReady()).ok : false;
 
   const workerPid = getLiveManagedPid(deps, 'worker');
+  const dockerWorkerRunning = docker ? (deps.isDockerWorkerRunning?.() ?? false) : false;
   const workerProbe = await deps.probeHttpReady('worker').catch(() => ({ ok: false }));
-  const workerRunning = workerPid !== null || workerProbe.ok;
+  const workerRunning = workerPid !== null || dockerWorkerRunning || workerProbe.ok;
+  const workerSkipped = Boolean(session?.skipWorker) && !workerRunning;
 
   const webPid = getLiveManagedPid(deps, 'web');
   const webProbe = await deps.probeHttpReady('web').catch(() => ({ ok: false }));
   const webRunning = webPid !== null || webProbe.ok;
 
+  const detectedWorkerMode: 'host' | 'docker' | 'skipped' | 'unknown' = workerSkipped
+    ? 'skipped'
+    : dockerWorkerRunning
+      ? 'docker'
+      : workerPid !== null
+        ? 'host'
+        : session?.workerMode ?? 'unknown';
+
   let overall: 'HEALTHY' | 'DEGRADED' | 'STOPPED' = 'STOPPED';
-  if (postgres && supabaseGateway && webProbe.ok && workerProbe.ok) {
-    overall = 'HEALTHY';
-  } else if (docker && (postgres || supabaseGateway || webRunning || workerRunning)) {
+  let reasonCode: StatusReasonCode = 'STOPPED';
+
+  if (!docker) {
+    overall = 'STOPPED';
+    reasonCode = 'DOCKER_UNAVAILABLE';
+  } else if (!postgres && !supabaseGateway && !webRunning && !workerRunning) {
+    overall = 'STOPPED';
+    reasonCode = 'DATABASE_UNAVAILABLE';
+  } else if (!postgres) {
     overall = 'DEGRADED';
+    reasonCode = 'DATABASE_UNAVAILABLE';
+  } else if (!supabaseGateway) {
+    overall = 'DEGRADED';
+    reasonCode = 'SUPABASE_UNAVAILABLE';
+  } else if (!webProbe.ok) {
+    overall = 'DEGRADED';
+    reasonCode = webRunning || workerRunning ? 'WEB_UNAVAILABLE' : 'PARTIALLY_RUNNING';
+  } else if (workerSkipped) {
+    overall = 'HEALTHY';
+    reasonCode = 'HEALTHY_WORKER_SKIPPED';
+  } else if (!workerProbe.ok) {
+    overall = 'DEGRADED';
+    reasonCode = 'WORKER_UNAVAILABLE';
+  } else {
+    overall = 'HEALTHY';
+    reasonCode = 'FULL_STACK_HEALTHY';
   }
 
   return {
     overall,
+    reasonCode,
     services: {
       docker,
       postgres,
       supabaseGateway,
-      worker: { running: workerRunning, ready: workerProbe.ok, pid: workerPid },
+      worker: {
+        running: workerRunning,
+        ready: workerProbe.ok,
+        skipped: workerSkipped,
+        mode: detectedWorkerMode,
+        pid: workerPid,
+      },
       web: { running: webRunning, ready: webProbe.ok, pid: webPid },
     },
   };
@@ -369,6 +499,7 @@ export async function runDevDown(deps: LocalRuntimeDeps): Promise<DevDownResult>
     }
   }
   await deps.composeStop(false);
+  deps.clearSessionState?.();
   return {
     stoppedProcesses,
     composeStopped: true,
@@ -409,6 +540,9 @@ export async function runDevReset(
 
   await deps.runMigrations();
   const seed = await deps.seedBaselineIfEmpty();
+  if (deps.reloadPostgrestSchema) {
+    await deps.reloadPostgrestSchema();
+  }
   return {
     status: 'RESET_COMPLETE',
     seededBaseline: seed.seeded,

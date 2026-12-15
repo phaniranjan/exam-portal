@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   buildLocalDevEnvTemplate,
   redactLocalSecrets,
+  resolvePythonVenvPaths,
   validateLocalEnvironment,
   type LocalEnvInput,
 } from '@/src/infrastructure/localDev/localEnv';
@@ -13,6 +14,7 @@ import {
   runDevStatus,
   runDevUp,
   type LocalRuntimeDeps,
+  type LocalSessionState,
 } from '@/src/infrastructure/localDev/localRuntime';
 
 const repoRoot = process.cwd();
@@ -45,10 +47,16 @@ function createFakeRuntimeDeps(overrides: Partial<LocalRuntimeDeps> = {}): {
   deps: LocalRuntimeDeps;
   calls: string[];
   signalsSent: Array<{ pid: number; signal: string }>;
+  state: { session: LocalSessionState | null; dockerWorkerRunning: boolean; infraRunning: boolean };
 } {
   const calls: string[] = [];
   const signalsSent: Array<{ pid: number; signal: string }> = [];
   const pids = new Map<string, number>();
+  const state: { session: LocalSessionState | null; dockerWorkerRunning: boolean; infraRunning: boolean } = {
+    session: null,
+    dockerWorkerRunning: false,
+    infraRunning: false,
+  };
 
   const deps: LocalRuntimeDeps = {
     env: validLocalEnv(),
@@ -58,13 +66,23 @@ function createFakeRuntimeDeps(overrides: Partial<LocalRuntimeDeps> = {}): {
     }),
     composeUpInfra: vi.fn(async () => {
       calls.push('compose:up-infra');
+      state.infraRunning = true;
     }),
     composeStop: vi.fn(async (removeVolumes: boolean) => {
       calls.push(removeVolumes ? 'compose:down-volumes' : 'compose:stop');
+      state.dockerWorkerRunning = false;
+      state.infraRunning = false;
     }),
     composeStartWorker: vi.fn(async () => {
       calls.push('compose:start-worker');
+      state.dockerWorkerRunning = true;
     }),
+    composeStopWorker: vi.fn(async () => {
+      calls.push('compose:stop-worker');
+      state.dockerWorkerRunning = false;
+    }),
+    isDockerInfraRunning: vi.fn(() => state.infraRunning),
+    isDockerWorkerRunning: vi.fn(() => state.dockerWorkerRunning),
     isPortInUse: vi.fn(async () => false),
     waitForDatabaseReady: vi.fn(async () => {
       calls.push('db:ready');
@@ -80,6 +98,16 @@ function createFakeRuntimeDeps(overrides: Partial<LocalRuntimeDeps> = {}): {
     seedBaselineIfEmpty: vi.fn(async () => {
       calls.push('db:seed-if-empty');
       return { seeded: true };
+    }),
+    reloadPostgrestSchema: vi.fn(async () => {
+      calls.push('db:reload-pgrst');
+    }),
+    readSessionState: vi.fn(() => state.session),
+    writeSessionState: vi.fn((next) => {
+      state.session = next;
+    }),
+    clearSessionState: vi.fn(() => {
+      state.session = null;
     }),
     preparePythonVenv: vi.fn(async () => {
       calls.push('python:prepare-venv');
@@ -116,7 +144,7 @@ function createFakeRuntimeDeps(overrides: Partial<LocalRuntimeDeps> = {}): {
     ...overrides,
   };
 
-  return { deps, calls, signalsSent };
+  return { deps, calls, signalsSent, state };
 }
 
 describe('Unified Local Development Environment (TDD)', () => {
@@ -351,6 +379,120 @@ describe('Unified Local Development Environment (TDD)', () => {
     expect(parsed.ports.postgres).toBe(54322);
     expect(out).not.toContain(env.SUPABASE_SERVICE_ROLE_KEY!);
     expect(out).not.toContain(env.GEMINI_API_KEY!);
+  });
+
+  it('resolves Python venv executables accurately across Linux/WSL and Windows platforms', () => {
+    expect(resolvePythonVenvPaths('/repo/ingestion/.venv', 'linux')).toEqual({
+      pythonBin: '/repo/ingestion/.venv/bin/python',
+      pipBin: '/repo/ingestion/.venv/bin/pip',
+    });
+    expect(resolvePythonVenvPaths('C:\\repo\\ingestion\\.venv', 'win32')).toEqual({
+      pythonBin: 'C:\\repo\\ingestion\\.venv\\Scripts\\python.exe',
+      pipBin: 'C:\\repo\\ingestion\\.venv\\Scripts\\pip.exe',
+    });
+  });
+
+  it('reuses healthy worker-docker containers, rolls back failed worker-docker starts, and blocks 8081 mode conflicts', async () => {
+    const { deps, calls } = createFakeRuntimeDeps({
+      preparePythonVenv: vi.fn(async () => ({
+        pythonBin: '/repo/ingestion/.venv/bin/python',
+        hasHostPoppler: false,
+      })),
+    });
+
+    const up1 = await runDevUp(deps);
+    expect(up1.workerMode).toBe('docker');
+    expect(calls.filter((c) => c === 'compose:start-worker')).toHaveLength(1);
+    expect(calls).toContain('db:reload-pgrst');
+
+    // Idempotent repeat: healthy worker container is reused without rebuilding/restarting
+    const up2 = await runDevUp(deps);
+    expect(up2.reusedContainers).toContain('ingestion-worker');
+    expect(calls.filter((c) => c === 'compose:start-worker')).toHaveLength(1);
+
+    // Prevent host worker startup on 8081 while docker worker is active
+    await expect(runDevUp(deps, { workerRuntime: 'host' })).rejects.toThrow(/8081|worker-docker|conflict/i);
+
+    // Failed docker worker readiness rolls back composeStopWorker
+    const dockerFail = createFakeRuntimeDeps({
+      preparePythonVenv: vi.fn(async () => ({
+        pythonBin: '/repo/ingestion/.venv/bin/python',
+        hasHostPoppler: false,
+      })),
+      probeHttpReady: vi.fn(async (svc) =>
+        svc === 'worker' ? { ok: false, status: 503, reason: 'Worker container crashed' } : { ok: true, status: 200 }
+      ),
+    });
+    await expect(runDevUp(dockerFail.deps, { waitForReady: (fn) => fn() })).rejects.toThrow(/Worker container crashed/);
+    expect(dockerFail.calls).toContain('compose:stop-worker');
+  });
+
+  it('detects foreign port conflicts on Postgres (54322) and Supabase gateway (54321) before starting infra', async () => {
+    const pgBusy = createFakeRuntimeDeps({
+      isPortInUse: vi.fn(async (port) => port === 54322),
+    });
+    await expect(runDevUp(pgBusy.deps)).rejects.toThrow(/54322/);
+    expect(pgBusy.deps.composeUpInfra).not.toHaveBeenCalled();
+
+    const gwBusy = createFakeRuntimeDeps({
+      isPortInUse: vi.fn(async (port) => port === 54321),
+    });
+    await expect(runDevUp(gwBusy.deps)).rejects.toThrow(/54321/);
+    expect(gwBusy.deps.composeUpInfra).not.toHaveBeenCalled();
+  });
+
+  it('accurately distinguishes full healthy, worker-skipped healthy, worker-failed, DB-down, Supabase-down, and stopped states', async () => {
+    // 1. Worker intentionally skipped via --skip-worker -> HEALTHY
+    const skipped = createFakeRuntimeDeps({
+      probeHttpReady: vi.fn(async (svc) => (svc === 'web' ? { ok: true, status: 200 } : { ok: false, status: 503 })),
+    });
+    await runDevUp(skipped.deps, { skipWorker: true, waitForReady: (fn) => fn() });
+    const stSkipped = await runDevStatus(skipped.deps);
+    expect(stSkipped.overall).toBe('HEALTHY');
+    expect(stSkipped.reasonCode).toBe('HEALTHY_WORKER_SKIPPED');
+    expect(stSkipped.services.worker.skipped).toBe(true);
+
+    // 2. Worker failed when NOT skipped -> DEGRADED / WORKER_UNAVAILABLE
+    const workerDown = createFakeRuntimeDeps({
+      probeHttpReady: vi.fn(async (svc) => (svc === 'web' ? { ok: true, status: 200 } : { ok: false, status: 503 })),
+    });
+    const stWorkerDown = await runDevStatus(workerDown.deps);
+    expect(stWorkerDown.overall).toBe('DEGRADED');
+    expect(stWorkerDown.reasonCode).toBe('WORKER_UNAVAILABLE');
+
+    // 3. Database unavailable -> DEGRADED / DATABASE_UNAVAILABLE
+    const dbDown = createFakeRuntimeDeps({
+      waitForDatabaseReady: vi.fn(async () => ({ ok: false, reason: 'pg down' })),
+      waitForSupabaseGatewayReady: vi.fn(async () => ({ ok: false, reason: 'gw down' })),
+      probeHttpReady: vi.fn(async () => ({ ok: false })),
+    });
+    const stDbDown = await runDevStatus(dbDown.deps);
+    expect(stDbDown.overall).toBe('STOPPED');
+    expect(stDbDown.reasonCode).toBe('DATABASE_UNAVAILABLE');
+
+    // 4. DB up, Supabase gateway unavailable -> DEGRADED / SUPABASE_UNAVAILABLE
+    const supaDown = createFakeRuntimeDeps({
+      waitForSupabaseGatewayReady: vi.fn(async () => ({ ok: false, reason: 'storage 503' })),
+      probeHttpReady: vi.fn(async () => ({ ok: false })),
+    });
+    const stSupaDown = await runDevStatus(supaDown.deps);
+    expect(stSupaDown.overall).toBe('DEGRADED');
+    expect(stSupaDown.reasonCode).toBe('SUPABASE_UNAVAILABLE');
+  });
+
+  it('provides a post-024 idempotent local seed script satisfying answer-key and paper provenance constraints', () => {
+    const seedPath = path.join(repoRoot, 'infra/local/seed-baseline.sql');
+    expect(existsSync(seedPath)).toBe(true);
+    const sql = readFileSync(seedPath, 'utf8');
+    expect(sql).toContain('BEGIN;');
+    expect(sql).toContain('COMMIT;');
+    expect(sql).toContain('HISTORICAL_OFFICIAL');
+    expect(sql).toContain('SEED_IMPORT');
+    expect(sql).toContain('public.question_versions');
+    expect(sql).toContain('public.question_answer_keys');
+    expect(sql).toContain('public.test_paper_questions');
+    expect(sql).toContain('ON CONFLICT');
+    expect(sql).not.toMatch(/DO UPDATE/i);
   });
 });
 
