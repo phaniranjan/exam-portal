@@ -4,6 +4,12 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
+    "dev:env:init": "node scripts/local-dev.mjs init-env",
+    "dev:up": "node scripts/local-dev.mjs up",
+    "dev:down": "node scripts/local-dev.mjs down",
+    "dev:status": "node scripts/local-dev.mjs status",
+    "dev:logs": "node scripts/local-dev.mjs logs",
+    "dev:reset": "node scripts/local-dev.mjs reset",
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
