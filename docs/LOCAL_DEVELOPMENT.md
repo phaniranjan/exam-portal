@@ -37,7 +37,7 @@ flowchart LR
 
 | Dependency | Version / Role | Notes |
 | :--- | :--- | :--- |
-| **Node.js & npm** | Node `20+`, npm `10+` | Required for Next.js, TypeScript, Vitest, and CLI orchestrator (`npm ci`). |
+| **Node.js & npm** | Node `20+`, npm `10+` | Required for Next.js, TypeScript, Vitest, and CLI orchestrator (`npm ci`). **Primary tested OS shell:** WSL Ubuntu `bash` (`AGENTS.md` Rule 14); native Windows PowerShell/CMD execution is unverified. |
 | **Docker Engine / Docker Desktop** | Compose v2 (`docker compose`) | Runs PostgreSQL 16, GoTrue Auth, PostgREST, Storage API, Nginx gateway, and optional `worker-docker`. On Windows/WSL run `docker desktop start` if daemon is idle. |
 | **Python 3** | Python `3.11+` (`python3 -m venv`) | Required for `ingestion/.venv` (`pytest`, worker runtime). |
 | **Poppler Utils** *(optional on host)* | `pdftoppm`, `pdfinfo` | Only needed if forcing `LOCAL_WORKER_RUNTIME=host`; otherwise `auto` mode uses Docker's `ingestion-worker`. |
@@ -94,7 +94,8 @@ See [`.env.example`](../.env.example) for the full documented template.
 | `npm run dev:env:init` | Generates `.env.local` (pass `--force` to regenerate). |
 | `npm run dev:up` | Validates `.env.local`, checks ports/Docker, starts Postgres + Supabase core, waits for readiness, applies pending migrations, seeds `supabase/seed.sql` if empty, prepares `ingestion/.venv`, starts Python worker + Next.js, and verifies `/ready` + `/api/ready`. Idempotent on repeat runs. |
 | `npm run dev:up -- --skip-worker` | Starts Postgres + Supabase gateway + migrations + Next.js without requiring `GEMINI_API_KEY` or starting the ingestion worker. |
-| `npm run dev:status` | Reports JSON readiness for Docker, PostgreSQL, Supabase gateway, worker `/ready`, and Next.js `/api/ready`. Exits non-zero if degraded/stopped. |
+| `npm run dev:status` | Reports JSON readiness (`overall` + `reasonCode`: `FULL_STACK_HEALTHY`, `HEALTHY_WORKER_SKIPPED`, `DOCKER_UNAVAILABLE`, `DATABASE_UNAVAILABLE`, `SUPABASE_UNAVAILABLE`, `WORKER_UNAVAILABLE`, `WEB_UNAVAILABLE`, `PARTIALLY_RUNNING`). Intentionally skipped worker (`--skip-worker`) is treated as `HEALTHY`, not `DEGRADED`. |
+| `npm run test:local:integration` | Runs the live Docker integration smoke test (Postgres, GoTrue signup, PostgREST RLS/catalog read, private Storage upload + signed download, migrations `001`–`024`, `/api/ready`, and non-destructive `dev:down`). Requires running Docker daemon. |
 | `npm run dev:logs` | Tails `.local-dev/logs/*.log` and Compose container logs (optionally pass `web`, `worker`, or `infra`, and `-f` / `--follow`). |
 | `npm run dev:down` | Gracefully stops managed Next.js/host-worker PIDs (`SIGTERM`) and stops Compose containers **without** deleting data volumes. |
 | `npm run dev:reset -- --yes` | Destructive local-only reset: verifies loopback-only config, removes local volumes (`down -v`), restarts infra, re-applies all migrations `001`–`024`, and re-seeds baseline sample data. Refuses to run without `--yes`. |
@@ -114,8 +115,9 @@ See [`.env.example`](../.env.example) for the full documented template.
 
 ## 7. Database Migrations & Seed Safety
 
-- Migrations `supabase/migrations/001_*.sql` through `024_*.sql` are compiled via [`scripts/build-staging-migration-batch.mjs`](../scripts/build-staging-migration-batch.mjs) and [`migrationSqlValidator.ts`](../src/infrastructure/db/migrationSqlValidator.ts), enforcing advisory lock `540054001` and SHA-256 checksum validation in `public.schema_migrations`.
-- `npm run dev:up` applies migrations inside the running PostgreSQL 16 container (no host `psql` installation needed) and **only** executes `supabase/seed.sql` when `public.exams` is empty (`COUNT(*) = 0`), preventing silent overwrites of local data.
+- Migrations `supabase/migrations/001_*.sql` through `024_*.sql` are compiled via [`scripts/build-staging-migration-batch.mjs`](../scripts/build-staging-migration-batch.mjs) and [`migrationSqlValidator.ts`](../src/infrastructure/db/migrationSqlValidator.ts), enforcing advisory lock `540054001` and SHA-256 checksum validation in `public.schema_migrations`, followed by `NOTIFY pgrst, 'reload schema'` so PostgREST exposes new tables/RPCs immediately.
+- `npm run dev:up` applies migrations inside the running PostgreSQL 16 container (no host `psql` installation needed) and uses [`infra/local/seed-baseline.sql`](../infra/local/seed-baseline.sql) (`ON CONFLICT DO NOTHING` inside one atomic transaction creating the AISSEE paper, `question_versions`, `question_answer_keys`, and `test_paper_questions` compatible with migrations `002`–`024`) **only** when `public.exams` or `public.questions` is empty—never overwriting existing data and failing safely on inconsistent partial state.
+- **Differences from Hosted Supabase:** Local auth uses `GOTRUE_MAILER_AUTOCONFIRM=true` (no SMTP/Inbucket), Storage uses local file volume (`local_storage_data`) instead of cloud object storage, Realtime WebSockets and Studio UI are omitted intentionally, and `ingestion-worker` cannot run in both `host` and `worker-docker` modes simultaneously on port `8081`.
 - **Migration Checksum Drift:** If an already-applied migration was edited locally on an existing DB volume, `dev:up` fails closed. Either restore the migration file or explicitly reset your local DB with `npm run dev:reset -- --yes`.
 
 ---
