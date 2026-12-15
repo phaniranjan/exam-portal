@@ -41,6 +41,7 @@ services:
       GOTRUE_JWT_SECRET: "${LOCAL_JWT_SECRET:?LOCAL_JWT_SECRET must be set in .env.local}"
       GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
       GOTRUE_MAILER_AUTOCONFIRM: "true"
+      GOTRUE_SECURITY_CAPTCHA_ENABLED: "false"
     healthcheck:
       test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:9999/health || exit 1"]
       interval: 3s
@@ -74,6 +75,7 @@ services:
       SERVICE_KEY: "${SUPABASE_SERVICE_ROLE_KEY:?SUPABASE_SERVICE_ROLE_KEY}"
       POSTGREST_URL: "http://rest:3000"
       PGRST_JWT_SECRET: "${LOCAL_JWT_SECRET:?LOCAL_JWT_SECRET}"
+      AUTH_JWT_SECRET: "${LOCAL_JWT_SECRET:?LOCAL_JWT_SECRET}"
       DATABASE_URL: "postgres://supabase_storage_admin:${LOCAL_PG_PASSWORD:?LOCAL_PG_PASSWORD}@postgres:5432/${LOCAL_PG_DATABASE:-exam_portal_local}"
       FILE_SIZE_LIMIT: "52428800"
       STORAGE_BACKEND: "file"
